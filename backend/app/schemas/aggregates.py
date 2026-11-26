@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import (
     AwareDatetime,
     Field,
+    StrictBool,
     StrictInt,
     field_validator,
     model_serializer,
@@ -58,6 +59,11 @@ class AggregatePreviewRequest(ValidateRequest):
 class CreateAggregateRequest(AggregatePreviewRequest):
     name: str = Field(min_length=1, max_length=200)
     rule_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    auto_cleanup_enabled: StrictBool = False
+
+
+class AutoCleanupSetting(Node):
+    enabled: StrictBool
 
 
 class HistoricalRequest(Node):
@@ -183,6 +189,8 @@ class AutoCleanupSummary(UTCResponse):
     policy_version: Literal["model_history_v1"] | None
     status: Literal["scheduled", "idle", "compacting", "protected", "deferred", "error", "inactive"]
     reason: str | None
+    enabled: bool = False
+    block_reason: Literal["auto_cleanup_disabled", "auto_cleanup_waiting_for_detector"] | None = None
     checked_at: datetime | None
     next_check_at: datetime | None
     reserve_windows: StrictInt | None

@@ -4,7 +4,12 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from ..detection.contracts import ModelConfig, digest, validate_persisted_config
-from ..detection.protection import attempt_bounds, checkpoint_boundary, prepared_boundary
+from ..detection.protection import (
+    checkpoint_boundary,
+    pending_warmup_boundary,
+    prepared_boundary,
+    unplanned_sparse_boundary,
+)
 from .event_time import warmup_indices
 
 POLICY_VERSION = "model_history_v1"
@@ -14,7 +19,8 @@ REASONS = frozenset({"retention_state_missing", "aggregate_inactive", "aggregate
     "aggregate_time_semantics_retired", "cleanup_in_progress", "dependencies_changed",
     "protection_unavailable", "retention_budget", "retention_database_error", "retention_turn_failed",
     "model_history_reserve", "unconsumed_points", "frozen_warmup", "prepared_warmup_continuation",
-    "planned_warmup", "insufficient_warmup_history"})
+    "planned_warmup", "insufficient_warmup_history", "auto_cleanup_disabled",
+    "auto_cleanup_waiting_for_detector"})
 
 
 @dataclass(frozen=True)
@@ -55,13 +61,15 @@ def protection_plan(schedule, detectors, attempts, last_closed, last_present, ch
             if detector["active_attempt_id"] is not None and attempt is None:
                 raise ValueError("warmup_attempt_missing")
             if attempt is not None:
-                first, _last, online = attempt_bounds(detector, schedule, attempt, check_budget)
                 if attempt["status"] == "prepared":
                     earliest, reason = prepared_boundary(detector, schedule, attempt, check_budget), "prepared_warmup_continuation"
                 elif attempt["status"] in {"preparing", "waiting"}:
-                    earliest, reason = min(first, online), "frozen_warmup"
+                    earliest = pending_warmup_boundary(detector, schedule, attempt, check_budget)
+                    reason = "frozen_warmup"
                 else:
                     raise ValueError("checkpoint_missing_after_warmup")
+            elif detector.get("allow_warmup_gaps", False):
+                earliest, reason = unplanned_sparse_boundary(detector, schedule, last_present), "planned_warmup"
             else:
                 plan = warmup_indices(last_present if last_present is not None else -1,
                     schedule["duration_seconds"], detector["step_seconds"], config.sample_size,

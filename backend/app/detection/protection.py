@@ -9,7 +9,13 @@ from datetime import datetime, timedelta
 
 from .checkpoint import affine_transform, matches_ml_carrier, validate_checkpoint
 from .contracts import DetectionError, digest, feature_vector, validate_persisted_config
-from .history import plan_windows
+from .history import (
+    base_indices,
+    coverage_seconds,
+    evaluation_start_index,
+    plan_windows,
+    sparse_search_base,
+)
 from .numeric import Affine
 
 
@@ -29,7 +35,7 @@ def checkpoint_boundary(detector, check_budget):
 
 
 def attempt_bounds(detector, schedule, attempt, check_budget):
-    """Validate the saved grid; return canonical base bounds and online start."""
+    """Validate the saved grid and return canonical bases and the evaluation start."""
     check_budget()
     if attempt["detector_id"] != detector["id"]:
         raise DetectionError("prepared_input_owner_mismatch")
@@ -37,8 +43,10 @@ def attempt_bounds(detector, schedule, attempt, check_budget):
     duration, step = schedule["duration_seconds"], detector["step_seconds"]
     expected = config.minimum_inputs if not detector["accelerated"] else max(
         config.minimum_inputs, 1 + (7 * duration + step - 1) // step)
+    sparse = "window_starts" in plan
     if (any(type(plan[key]) is not int for key in ("count", "step", "duration", "evaluation_start_index"))
-            or plan["count"] != expected or not 0 < expected <= 4096
+            or not 0 < plan["count"] <= 4096
+            or (plan["count"] < config.minimum_inputs if sparse else plan["count"] != expected)
             or plan["duration"] != duration or plan["step"] != step
             or not 0 < step <= duration or not detector["accelerated"] and step != duration):
         raise DetectionError("warmup_plan_invalid")
@@ -48,21 +56,79 @@ def attempt_bounds(detector, schedule, attempt, check_budget):
     unit, anchor = timedelta(seconds=duration), schedule["anchor_utc"]
     distance = cutoff - anchor
     cutoff_index, remainder = divmod(distance, unit)
-    if (remainder or first < anchor or cutoff != first + unit + timedelta(seconds=(expected - 1) * step)
-            or plan["evaluation_start_index"] != max(schedule["online_start_index"], cutoff_index)):
+    mode = detector.get("evaluation_mode", "legacy")
+    accepted = datetime.fromisoformat(plan["accepted_at"]) if mode != "legacy" else None
+    if accepted is not None and accepted.utcoffset() is None:
         raise DetectionError("warmup_plan_invalid")
-    base_first, base_last = (first - anchor) // unit, cutoff_index - 1
+    if detector.get("history_mode") == "manual" and not (
+            detector["history_start_utc"] <= first < cutoff <= detector["history_end_utc"]):
+        raise DetectionError("warmup_plan_invalid")
+    evaluation = evaluation_start_index({"detector": {**detector, "start_requested_at": accepted},
+                                         "schedule": schedule}, plan)
+    if first < anchor or plan["evaluation_start_index"] != evaluation:
+        raise DetectionError("warmup_plan_invalid")
+    if sparse:
+        if not detector.get("allow_warmup_gaps") or len(plan["window_starts"]) != plan["count"]:
+            raise DetectionError("warmup_plan_invalid")
+        windows = list(plan_windows(plan))
+        starts = [left for left, _ in windows]
+        grid_cutoff = datetime.fromisoformat(plan["grid_cutoff"])
+        step_delta = timedelta(seconds=step)
+        if (grid_cutoff.utcoffset() is None or (grid_cutoff - anchor) % unit
+                or starts != sorted(set(starts)) or starts[0] != first or windows[-1][1] != cutoff
+                or cutoff > grid_cutoff or any((grid_cutoff - right) % step_delta for _, right in windows)
+                or grid_cutoff - first > unit + 4095 * step_delta
+                or plan["coverage_seconds"] != coverage_seconds(windows)
+                or (detector["accelerated"] and coverage_seconds(windows) < 8 * duration)):
+            raise DetectionError("warmup_plan_invalid")
+        indices = base_indices(windows, anchor, duration)
+    else:
+        if remainder or cutoff != first + unit + timedelta(seconds=(expected - 1) * step):
+            raise DetectionError("warmup_plan_invalid")
+        indices = list(range((first - anchor) // unit, cutoff_index))
     if "base_closures" in plan:
         identities = plan["base_closures"]
-        if ([row["window_index"] for row in identities] != list(range(base_first, base_last + 1))
+        if ([row["window_index"] for row in identities] != indices
                 or len({row["origin_point_id"] for row in identities}) != len(identities)):
             raise DetectionError("warmup_plan_invalid")
-    return base_first, base_last, plan["evaluation_start_index"]
+    elif sparse:
+        raise DetectionError("warmup_plan_invalid")
+    return indices[0], indices[-1], plan["evaluation_start_index"]
+
+
+def pending_warmup_boundary(detector, schedule, attempt, check_budget):
+    """Protect the bounded search until a self-contained batch is published."""
+    if detector.get("allow_warmup_gaps", False):
+        check_budget()
+        if attempt["detector_id"] != detector["id"]:
+            raise DetectionError("prepared_input_owner_mismatch")
+        unit = timedelta(seconds=schedule["duration_seconds"])
+        cutoff = datetime.fromisoformat(attempt["plan"]["cutoff"])
+        index, remainder = divmod(cutoff - schedule["anchor_utc"], unit)
+        if cutoff != attempt["cutoff"] or index < 0 or remainder:
+            raise DetectionError("warmup_plan_invalid")
+        if attempt["plan"].get("sparse_pending") is True:
+            # No available automatic tail at acceptance means that the first
+            # future search could start anywhere from the beginning of the grid.
+            return sparse_search_base(detector, schedule, index - 1) if index else 0
+        # Earlier releases could write a strict preliminary plan for a sparse
+        # request. Keep both that plan's dependencies and the older search tail.
+        first, _, evaluation = attempt_bounds(detector, schedule, attempt, check_budget)
+        return min(first, evaluation, sparse_search_base(detector, schedule, index - 1))
+    first, _, evaluation = attempt_bounds(detector, schedule, attempt, check_budget)
+    return min(first, evaluation)
+
+
+def unplanned_sparse_boundary(detector, schedule, last):
+    if detector.get("first_start_requested_at") is not None and detector.get("history_mode") != "manual":
+        # An older accepted request may have no persisted search cutoff.
+        return 0
+    return sparse_search_base(detector, schedule, last)
 
 
 def prepared_boundary(detector, schedule, attempt, check_budget):
     """Only an exact valid batch releases the canonical source of preparation."""
-    _, _, online = attempt_bounds(detector, schedule, attempt, check_budget)
+    _, _, evaluation = attempt_bounds(detector, schedule, attempt, check_budget)
     inputs = attempt["inputs"]
     if (attempt["status"] != "prepared" or len(inputs) != attempt["plan"]["count"]
             or attempt["inputs_hash"] != digest(inputs, check_budget=check_budget)):
@@ -75,7 +141,10 @@ def prepared_boundary(detector, schedule, attempt, check_budget):
     rows = []
     for item, (start, end) in zip(inputs, plan_windows(attempt["plan"]), strict=True):
         check_budget()
-        values = feature_vector(item["features"], detector["feature_keys"], item["completeness"])
+        values = feature_vector(item["features"], detector["feature_keys"], item["completeness"],
+                                item.get("evidence"),
+                                include_empty_windows=detector.get("include_empty_windows", True),
+                                allow_empty_incomplete=detector.get("allow_empty_incomplete", False))
         if (item["basis"] != "event_time" or datetime.fromisoformat(item["start"]) != start
                 or datetime.fromisoformat(item["end"]) != end or item.get("quality_reason")
                 or item["exact"] != values or not matches_ml_carrier(
@@ -95,4 +164,4 @@ def prepared_boundary(detector, schedule, attempt, check_budget):
     # affine that merely agrees with a corrupted ml_input field.
     if Affine.fit(rows, check_budget=check_budget) != transform:
         raise DetectionError("prepared_input_transform_mismatch")
-    return online
+    return evaluation

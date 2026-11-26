@@ -27,7 +27,8 @@ class CandidateModel:
                     "checkpoint_settings_mismatch", "checkpoint_runtime_mismatch"}:
                 raise DetectionError("checkpoint_envelope_mismatch") from error
             raise
-        self.request = {"action": "advance", "checkpoint": checkpoint, "config": config,
+        action = "score" if config.get("adaptation_mode") == "fixed" else "advance"
+        self.request = {"action": action, "checkpoint": checkpoint, "config": config,
                         "keys": keys, "rule_hash": rule_hash}
         self.candidate = None
         self.cancel = cancel
@@ -35,7 +36,7 @@ class CandidateModel:
 
     def process(self, values):
         response = checked_response(self.transport.invoke({**self.request, "values": values}, self.cancel))
-        self.candidate = response["checkpoint"]
+        self.candidate = response.get("checkpoint")
         return response["result"]
 
     def checkpoint(self, boundary):
@@ -80,17 +81,17 @@ def calculate(request):
                                         request["rule_hash"], request["rows"])
             timings["warmup_seconds"] = time.monotonic() - initialized
             response = {"checkpoint": checkpoint}
-        elif request["action"] == "advance":
+        elif request["action"] in {"advance", "score"}:
             model = factory.restore(request["checkpoint"], request["config"],
                                     request["keys"], request["rule_hash"])
             restored = time.monotonic()
             result = model.process(request["values"])
             processed = time.monotonic()
-            checkpoint = model.checkpoint("candidate")
-            timings.update(restore_seconds=restored - initialized,
-                process_seconds=processed - restored,
-                checkpoint_seconds=time.monotonic() - processed)
-            response = {"result": result, "checkpoint": checkpoint}
+            timings.update(restore_seconds=restored - initialized, process_seconds=processed - restored)
+            response = {"result": result}
+            if request["action"] == "advance":
+                response["checkpoint"] = model.checkpoint("candidate")
+                timings["checkpoint_seconds"] = time.monotonic() - processed
         else:
             raise DetectionError("model_process_failed")
     except NumericQualityError as error:

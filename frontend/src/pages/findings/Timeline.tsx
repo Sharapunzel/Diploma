@@ -7,8 +7,8 @@ import type {
 } from "../../app/api/findings";
 import { timeBasisHelp, timeBasisLabel } from "../../features/findings/labels";
 import { laneHeight, layoutWindows } from "../../features/findings/windows";
+import { measurement } from "../../shared/format/measurement";
 import { displayZone, localTime } from "../../shared/time/utc";
-import { ColumnLabel } from "./ColumnLabel";
 import styles from "./Findings.module.css";
 
 const colors = [
@@ -45,12 +45,19 @@ function WindowTooltip({ finding }: { finding: FindingRow }) {
         <dd>{localTime(finding.window_end)}</dd>
       </div>
       <div>
+        <dt>Основание времени</dt>
+        <dd>
+          {timeBasisLabel[finding.time_basis]}
+          <small>{timeBasisHelp[finding.time_basis]}</small>
+        </dd>
+      </div>
+      <div>
         <dt>Степень аномальности</dt>
-        <dd>{finding.grade ?? "Нет данных"}</dd>
+        <dd>{measurement(finding.grade)}</dd>
       </div>
       <div>
         <dt>Уверенность оценки</dt>
-        <dd>{finding.confidence ?? "Нет данных"}</dd>
+        <dd>{measurement(finding.confidence)}</dd>
       </div>
     </dl>
   );
@@ -81,18 +88,24 @@ export function Timeline({
     );
 
   const catalog = new Map(detectors.map((item) => [item.detector_id, item]));
-  const present = new Map<string, Set<TimeBasis>>();
-  for (const { finding } of layout.marks) {
+  for (const { finding } of layout.rows.flatMap((row) => row.marks)) {
     const id = finding.detector_id;
     if (!catalog.has(id)) catalog.set(id, finding);
-    if (!present.has(id)) present.set(id, new Set());
-    present.get(id)!.add(finding.time_basis);
   }
   const indexes = new Map(
     [...catalog.keys()].sort().map((id, index) => [id, index]),
   );
   const nameOf = (id: string) =>
     catalog.get(id)?.detector_name || "Имя не сохранено";
+  const trackName = (id: string) => {
+    const name = nameOf(id);
+    return !catalog.get(id)?.detector_name ||
+      [...catalog.keys()].some(
+        (other) => other !== id && nameOf(other) === name,
+      )
+      ? `${name} · ${id.slice(-8)}`
+      : name;
+  };
 
   function swatch(detectorId: string, basis: TimeBasis): CSSProperties {
     const index = indexes.get(detectorId)!;
@@ -107,7 +120,10 @@ export function Timeline({
   }
 
   const span = layout.end - layout.start;
-  const divisions = Math.min(4, Math.max(1, Math.floor(span / 1000)));
+  const divisions = Math.min(
+    Math.max(4, Math.ceil(layout.minWidth / 320)),
+    Math.max(1, Math.floor(span / 1000)),
+  );
   const ticks = Array.from({ length: divisions + 1 }, (_, index) => ({
     position: (index / divisions) * 100,
     label: localTime(
@@ -118,7 +134,10 @@ export function Timeline({
     <>
       <div>Окна находок · {displayZone}</div>
       <div className={styles.timelineScroll}>
-        <div style={{ minWidth: layout.minWidth }}>
+        <div
+          className={styles.timelineFrame}
+          style={{ minWidth: layout.minWidth + 168 }}
+        >
           <div className={styles.axis} aria-hidden="true">
             {ticks.map(({ position, label }) => (
               <span key={position} style={{ left: `${position}%` }}>
@@ -126,79 +145,61 @@ export function Timeline({
               </span>
             ))}
           </div>
-          <div
-            className={styles.windowPlot}
-            style={{ height: Math.max(3, layout.lanes) * laneHeight }}
-          >
-            {ticks.map(({ position }) => (
-              <span
-                key={position}
-                className={styles.gridLine}
-                aria-hidden="true"
-                style={{ left: `${position}%` }}
-              />
-            ))}
-            {layout.marks.map(({ finding, lane, left, width }) => (
-              <Tooltip
-                key={finding.id}
-                title={<WindowTooltip finding={finding} />}
-                trigger={["hover", "focus"]}
-                arrow={false}
-                classNames={{ root: styles.windowTooltip }}
+          {layout.rows.map(({ id, marks, depth }) => (
+            <div
+              key={id}
+              className={styles.detectorTrack}
+              data-detector-track={id}
+            >
+              <div className={styles.trackLabel} title={trackName(id)}>
+                {trackName(id)}
+              </div>
+              <div
+                className={styles.windowPlot}
+                style={{ height: laneHeight + (depth - 1) * 23 }}
               >
-                <button
-                  id={`finding-window-${finding.id}`}
-                  type="button"
-                  className={styles.windowMark}
-                  data-highlighted={highlighted === finding.id || undefined}
-                  aria-label={`Находка: ${nameOf(finding.detector_id)} · ${localTime(finding.window_start)} — ${localTime(finding.window_end)} · К строке таблицы`}
-                  style={{
-                    left: `${left}%`,
-                    width: `${width}%`,
-                    top: lane * laneHeight + 6,
-                    ...swatch(finding.detector_id, finding.time_basis),
-                  }}
-                  onClick={() => onSelect(finding.id)}
-                />
-              </Tooltip>
-            ))}
-          </div>
+                {ticks.map(({ position }) => (
+                  <span
+                    key={position}
+                    className={styles.gridLine}
+                    aria-hidden="true"
+                    style={{ left: `${position}%` }}
+                  />
+                ))}
+                {marks.map(({ finding, lane, left, width }) => (
+                  <Tooltip
+                    key={finding.id}
+                    title={<WindowTooltip finding={finding} />}
+                    trigger={["hover", "focus"]}
+                    arrow={false}
+                    classNames={{ root: styles.windowTooltip }}
+                  >
+                    <button
+                      id={`finding-window-${finding.id}`}
+                      type="button"
+                      className={styles.windowMark}
+                      data-highlighted={highlighted === finding.id || undefined}
+                      aria-label={`Находка: ${nameOf(finding.detector_id)} · ${localTime(finding.window_start)} — ${localTime(finding.window_end)} · К строке таблицы`}
+                      style={{
+                        left: `${left}%`,
+                        width: `${width}%`,
+                        top: lane * 23 + 6,
+                        ...swatch(finding.detector_id, finding.time_basis),
+                      }}
+                      onClick={() => onSelect(finding.id)}
+                    />
+                  </Tooltip>
+                ))}
+              </div>
+            </div>
+          ))}
         </div>
       </div>
-      {layout.marks.length < items.length && (
+      {layout.count < items.length && (
         <p className={styles.description}>
-          Находок без сохранённых границ окна:{" "}
-          {items.length - layout.marks.length}.
+          Находок без сохранённых границ окна: {items.length - layout.count}.
         </p>
       )}
-      <h2 className={styles.timelineLegendTitle}>Детекторы</h2>
-      <ul
-        className={styles.timelineLegend}
-        aria-label="Детекторы и основание времени"
-      >
-        {[...present.keys()].sort().map((id) => (
-          <li key={id}>
-            <strong>{nameOf(id)}</strong>
-            <ul className={styles.timelineLegendEntries}>
-              {[...present.get(id)!]
-                .sort((a, b) => timeBasisOffset[a] - timeBasisOffset[b])
-                .map((basis) => (
-                  <li key={basis}>
-                    <span
-                      className={styles.swatch}
-                      style={swatch(id, basis)}
-                      aria-hidden="true"
-                    />
-                    <ColumnLabel
-                      name={timeBasisLabel[basis]}
-                      help={timeBasisHelp[basis]}
-                    />
-                  </li>
-                ))}
-            </ul>
-          </li>
-        ))}
-      </ul>
     </>
   );
 }

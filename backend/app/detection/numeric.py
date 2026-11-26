@@ -30,6 +30,17 @@ def exact(value: float | Decimal, coordinate: int) -> Decimal:
     return result
 
 
+def variable_history(rows, *, check_budget: Callable[[], None] | None = None):
+    rows = iter(rows)
+    first = next(rows, None)
+    for row in rows:
+        if check_budget is not None:
+            check_budget()
+        if row != first:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class Affine:
     center: tuple[Decimal, ...]

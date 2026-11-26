@@ -480,7 +480,7 @@ export const AggregateCardPage = observer(() => {
                 получает; исходные события сохраняются.
               </p>
             </section>
-            <AutoCleanupPanel store={store} zone={zone} />
+            <AutoCleanupPanel store={store} zone={zone} canWrite={write} />
             <CleanupPanel store={store} write={write} zone={zone} />
             <PointsView
               aggregate={a}

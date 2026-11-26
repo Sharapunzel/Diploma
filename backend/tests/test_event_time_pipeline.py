@@ -84,17 +84,18 @@ def write_event(context, timestamp, *, offset=0, diagnostics=None, value=2**60 +
     return event_id
 
 
-def create(context, anchor, duration=300):
+def create(context, anchor, duration=300, *, auto_cleanup_enabled=False, where=None):
     database, catalog, source_id, _ = context
     body = AggregatePreviewRequest(source_id=source_id,
-        aggregate_rule={"features": [{"key": "n", "name": "Count", "op": "count"},
+        aggregate_rule={"where": where, "features": [{"key": "n", "name": "Count", "op": "count"},
             {"key": "bytes", "name": "Bytes", "op": "sum", "field": "network.bytes"}]},
         schedule={"boundary": anchor, "timezone": "UTC", "duration_seconds": duration},
         window_start_utc=anchor, time_basis="event_time")
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)
         checked = api.validate(body)
-        request = CreateAggregateRequest(**body.model_dump(), name="Event time", rule_hash=checked.rule_hash)
+        request = CreateAggregateRequest(**body.model_dump(), name="Event time", rule_hash=checked.rule_hash,
+                                         auto_cleanup_enabled=auto_cleanup_enabled)
         return api.create(request, UUID(int=1), str(uuid4())), request
 
 
@@ -531,5 +532,364 @@ def test_overlap_verifies_exact_membership_and_reads_one_snapshot(context, mutat
                 assert [i["event_count"] for i in attempt["inputs"]] == counts
                 assert [i["features"][0]["value"] for i in attempt["inputs"]] == counts
                 assert [i["features"][1]["value"] for i in attempt["inputs"]] == [n*(2**60+1) for n in counts]
+    finally:
+        lock.close()
+
+
+@pytest.mark.parametrize("accelerated,num_windows", [(False, 8), (True, 15)])
+def test_history_check_and_preparation_use_same_manual_archive(context, accelerated, num_windows):
+    from app.adapters.detector_lock import DetectorSessionLock
+    from app.detector_composition import build_detector_service
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    database, catalog, _, _ = context
+    anchor = (datetime.now(UTC) - timedelta(days=2)).replace(microsecond=0)
+    card, _ = archive(context, anchor)
+    body = DetectorHistoryRequest(aggregate_id=card.id, accelerated=accelerated,
+        step_seconds=5 if accelerated else None, config={"sample_size": 4, "output_after": 4},
+        history_mode="manual", history_start_utc=anchor + timedelta(seconds=5),
+        history_end_utc=anchor + timedelta(seconds=125), evaluation_mode="custom",
+        evaluation_start_utc=anchor + timedelta(seconds=121))
+    lock = DetectorSessionLock(os.environ["TEST_DATABASE_URL"])
+    try:
+        pid = lock.acquire()
+        assert pid is not None
+        with database.session_factory() as session:
+            owner = build_detector_service(session, catalog).acquire_owner(uuid4(), pid)
+            service = build_detector_service(session, catalog, owner)
+            checked = service.public_history_check(body)
+            assert checked.status == "suitable" and checked.coverage_ok and checked.reason is None
+            assert checked.checked.start_utc == body.history_start_utc
+            assert checked.checked.end_utc == body.history_end_utc
+            assert checked.planned.start_utc == anchor + timedelta(seconds=40)
+            assert checked.planned.end_utc == anchor + timedelta(seconds=120)
+            assert checked.first_evaluation_start_utc == anchor + timedelta(seconds=130)
+            assert checked.required_windows == num_windows
+            assert checked.available[0].start_utc == body.history_start_utc
+            assert checked.available[0].end_utc == body.history_end_utc
+            actor = uuid4()
+            detector = service.command("create", actor, "create", payload={
+                **body.model_dump(mode="json"), "name": "Exact archive"})["detector_id"]
+            service.command("start", actor, "start", detector)
+            service.begin_start(detector)
+            result = service.prepare_warmup(detector)
+            assert result["state"] == "prepared", result
+            plan = result["plan"]
+            assert plan["first_start"] == checked.planned.start_utc.isoformat()
+            assert plan["cutoff"] == checked.planned.end_utc.isoformat()
+            assert plan["count"] == num_windows and plan["evaluation_start_index"] == 13
+            assert [closure["window_index"] for closure in plan["base_closures"]] == list(range(4, 12))
+    finally:
+        lock.close()
+
+
+def test_history_check_distinguishes_constancy_feature_quality_and_coverage(context):
+    from app.detector_composition import build_detector_service
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    database, catalog, _, _ = context
+    anchor = (datetime.now(UTC) - timedelta(days=2)).replace(microsecond=0)
+    for i in range(12):
+        if i != 9:
+            write_event(context, (anchor + timedelta(seconds=10 * i + 1)).isoformat(),
+                offset=i, value=1 if i < 4 else "invalid" if i == 11 else i)
+    card, _ = create(context, anchor, 10)
+    turns(context, card.id, 60)
+
+    def check(first, last):
+        request = DetectorHistoryRequest(aggregate_id=card.id, config={"sample_size": 2, "output_after": 2},
+            include_empty_windows=True,
+            history_mode="manual", history_start_utc=anchor + timedelta(seconds=first),
+            history_end_utc=anchor + timedelta(seconds=last))
+        with database.session_factory() as session:
+            return build_detector_service(session, catalog).public_history_check(request)
+
+    result = check(0, 40)
+    assert result.coverage_ok and result.reason.code == "constant_history"
+    assert check(40, 80).status == "suitable"
+    assert check(60, 100).status == "suitable"
+    result = check(80, 120)
+    assert result.coverage_ok and result.reason.code == "history_quality"
+    assert result.affected_feature == "bytes" and result.affected_window.start_utc == anchor + timedelta(seconds=110)
+    too_short = check(1, 40)
+    assert not too_short.coverage_ok and too_short.reason.code == "warmup_period_insufficient"
+
+
+@pytest.mark.parametrize("allow_empty_incomplete", [False, True])
+def test_history_check_does_not_treat_filtered_out_events_as_empty_snapshot(context, allow_empty_incomplete):
+    from app.detector_composition import build_detector_service
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    database, catalog, _, _ = context
+    anchor = (datetime.now(UTC) - timedelta(days=2)).replace(microsecond=0)
+    for index, value in [(0, 15), (2, 1), (3, 42)]:
+        write_event(context, (anchor + timedelta(seconds=index * 10 + 1)).isoformat(),
+                    offset=index, value=value)
+    card, _ = create(context, anchor, 10, where={"op": "gt", "field": "network.bytes", "value": 10})
+    turns(context, card.id, 25)
+    body = DetectorHistoryRequest(aggregate_id=card.id, config={"sample_size": 2, "output_after": 2},
+        include_empty_windows=True, allow_empty_incomplete=allow_empty_incomplete,
+        history_mode="manual", history_start_utc=anchor, history_end_utc=anchor + timedelta(seconds=40))
+    with database.session_factory() as session:
+        aggregates = build_aggregate_service(session, catalog)
+        empty, filtered = (aggregates.point_at(card.id, index) for index in (1, 2))
+        assert empty.event_count == filtered.event_count == 0
+        assert empty.evidence_refs["membership_count"] == 0
+        assert filtered.evidence_refs["membership_count"] == 1
+        assert empty.features[1].value is filtered.features[1].value is None
+        result = build_detector_service(session, catalog).public_history_check(body)
+        assert result.status == "suitable" and result.coverage_ok and result.zeroed_windows == 2
+        excluded_empty = build_detector_service(session, catalog).public_history_check(
+            body.model_copy(update={"include_empty_windows": False}))
+        assert excluded_empty.reason.code == "empty_window_excluded"
+        assert excluded_empty.affected_window.start_utc == empty.start_utc
+        assert any(window.start_utc == filtered.start_utc for window in excluded_empty.selected)
+
+
+@pytest.mark.parametrize("accelerated", [False, True])
+def test_confirmed_empty_input_is_zero_only_for_detector(context, accelerated):
+    from app.adapters.detector_lock import DetectorSessionLock
+    from app.detection.protection import prepared_boundary
+    from app.detector_composition import build_detector_service
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    database, catalog, _, _ = context
+    anchor = (datetime.now(UTC) - timedelta(days=2)).replace(microsecond=0)
+    for index in (0, 1, 2, 5, 6, 7):
+        write_event(context, (anchor + timedelta(seconds=index * 10 + 1)).isoformat(),
+                    offset=index, value=index + 1)
+    card, _ = create(context, anchor, 10)
+    turns(context, card.id, 45)
+    body = DetectorHistoryRequest(aggregate_id=card.id, config={"sample_size": 4, "output_after": 4},
+        include_empty_windows=True,
+        accelerated=accelerated, step_seconds=5 if accelerated else None, history_mode="manual",
+        history_start_utc=anchor, history_end_utc=anchor + timedelta(seconds=80))
+    lock = DetectorSessionLock(os.environ["TEST_DATABASE_URL"])
+    try:
+        pid = lock.acquire()
+        assert pid is not None
+        with database.session_factory() as session:
+            owner = build_detector_service(session, catalog).acquire_owner(uuid4(), pid)
+            detectors = build_detector_service(session, catalog, owner)
+            assert detectors.public_history_check(body).status == "suitable"
+            actor = uuid4()
+            identity = detectors.command("create", actor, "create", payload={
+                **body.model_dump(mode="json"), "name": "Confirmed empty window"})["detector_id"]
+            detectors.command("start", actor, "start", identity)
+            detectors.begin_start(identity)
+            result = detectors.prepare_warmup(identity)
+            assert result["state"] == "prepared", result
+            attempt = detectors.repository.attempt(result["attempt_id"])
+            empty = [item for item in attempt["inputs"] if item["evidence"]["membership_count"] == 0]
+            assert empty and all(item["exact"] == [0, 0] for item in empty)
+            assert all(item["features"][1]["value"] is None for item in empty)
+            assert all(item["features"][1]["reason"] == "no_values" for item in empty)
+            saved = detectors.repository.read_context(identity)
+            assert prepared_boundary(saved["detector"], saved["schedule"], attempt, lambda: None) == 8
+            point = build_aggregate_service(session, catalog).point_at(card.id, 3)
+            assert point.features[1].value is None and point.features[1].reason == "no_values"
+    finally:
+        lock.close()
+
+
+@pytest.mark.parametrize("accelerated", [False, True])
+def test_gapped_history_keeps_the_preview_selection_and_exact_dependencies(context, accelerated):
+    from app.adapters.detector_lock import DetectorSessionLock
+    from app.detection.history import plan_windows
+    from app.detection.protection import prepared_boundary
+    from app.detector_composition import build_detector_service
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    database, catalog, _, _ = context
+    anchor = (datetime.now(UTC) - timedelta(days=2)).replace(microsecond=0)
+    for index in (*range(6), *range(10, 16)):
+        write_event(context, (anchor + timedelta(seconds=10 * index + 5)).isoformat(),
+                    offset=index, value=index + 1)
+    card, _ = create(context, anchor, 10)
+    turns(context, card.id, 65)
+    body = DetectorHistoryRequest(aggregate_id=card.id, config={"sample_size": 4, "output_after": 4},
+        accelerated=accelerated, step_seconds=5 if accelerated else None, history_mode="manual",
+        history_start_utc=anchor, history_end_utc=anchor + timedelta(seconds=160))
+    lock = DetectorSessionLock(os.environ["TEST_DATABASE_URL"])
+    try:
+        pid = lock.acquire()
+        assert pid is not None
+        with database.session_factory() as session:
+            owner = build_detector_service(session, catalog).acquire_owner(uuid4(), pid)
+            service = build_detector_service(session, catalog, owner)
+            strict = service.public_history_check(body)
+            assert strict.status == "unsuitable" and strict.reason.code == "empty_window_excluded"
+
+            gapped = body.model_copy(update={"allow_warmup_gaps": True})
+            preview = service.public_history_check(gapped)
+            assert preview.status == "suitable", preview
+            assert preview.eligible_windows >= preview.required_windows == 8
+            assert any(item.reason.code == "empty_window_excluded" for item in preview.exclusions)
+            assert len(preview.available) == 1  # Computed empty points exist in the history.
+            assert any(left.end_utc < right.start_utc for left, right in zip(preview.selected, preview.selected[1:]))
+            automatic = gapped.model_copy(update={"history_mode": "automatic", "history_start_utc": None,
+                                                "history_end_utc": None})
+            assert service.public_history_check(automatic).selected == preview.selected
+            if accelerated:
+                recent = gapped.model_copy(update={"history_start_utc": anchor + timedelta(seconds=100)})
+                short = service.public_history_check(recent)
+                assert short.eligible_windows >= short.required_windows
+                assert short.reason.code == "insufficient_actual_coverage"
+                assert short.eligible_coverage_seconds == 60 < short.required_coverage_seconds == 80
+                assert preview.eligible_coverage_seconds == 80 and preview.eligible_windows > 8
+
+            actor = uuid4()
+            identity = service.command("create", actor, "create-gapped", payload={
+                **gapped.model_dump(mode="json"), "name": "Gapped warmup"})["detector_id"]
+            service.command("start", actor, "start-gapped", identity)
+            service.begin_start(identity)
+            result = service.prepare_warmup(identity)
+            assert result["state"] == "prepared", result
+            assert list(plan_windows(result["plan"])) == [(w.start_utc, w.end_utc) for w in preview.selected]
+            assert result["plan"]["evaluation_start_index"] == 16
+            attempt = service.repository.attempt(result["attempt_id"])
+            saved = service.repository.read_context(identity)
+            assert prepared_boundary(saved["detector"], saved["schedule"], attempt, lambda: None) == 16
+            assert {row["window_index"] for row in result["plan"]["base_closures"]}.isdisjoint({7, 8})
+        with database.session_factory() as session:
+            service = build_detector_service(session, catalog, owner)
+            assert service.prepare_warmup(identity)["attempt_id"] == result["attempt_id"]
+            assert service.public_card(identity).allow_warmup_gaps is True
+    finally:
+        lock.close()
+
+
+@pytest.mark.parametrize("allow_warmup_gaps", [False, True])
+def test_history_check_reserves_nothing_and_start_checks_cleaned_payload_again(context, allow_warmup_gaps):
+    from app.adapters.detector_lock import DetectorSessionLock
+    from app.detector_composition import build_detector_service
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    database, catalog, _, _ = context
+    anchor = (datetime.now(UTC) - timedelta(days=2)).replace(microsecond=0)
+    card, _ = archive(context, anchor)
+    actor = uuid4()
+    body = DetectorHistoryRequest(aggregate_id=card.id, config={"sample_size": 4, "output_after": 4},
+        history_mode="manual", history_start_utc=anchor, history_end_utc=anchor + timedelta(seconds=80),
+        allow_warmup_gaps=allow_warmup_gaps)
+    lock = DetectorSessionLock(os.environ["TEST_DATABASE_URL"])
+    try:
+        pid = lock.acquire()
+        assert pid is not None
+        with database.session_factory() as session:
+            owner = build_detector_service(session, catalog).acquire_owner(uuid4(), pid)
+            detectors = build_detector_service(session, catalog, owner)
+            assert detectors.public_history_check(body).status == "suitable"
+            aggregates = build_aggregate_service(session, catalog)
+            aggregates.aggregate_command(card.id, actor, "pause", "pause")
+            cleanup = aggregates.aggregate_command(card.id, actor, "cleanup", "cleanup", 0)
+            turns(context, card.id, 40)
+            assert aggregates.cleanup_operation(card.id, cleanup.cleanup_operation_id).status == "succeeded"
+            aggregates.aggregate_command(card.id, actor, "unpause", "unpause")
+            detector = detectors.command("create", actor, "create", payload={
+                **body.model_dump(mode="json"), "name": "Cleaned archive"})["detector_id"]
+            detectors.command("start", actor, "start", detector)
+            detectors.begin_start(detector)
+            reason = "insufficient_history" if allow_warmup_gaps else "warmup_history_cleaned"
+            assert detectors.prepare_warmup(detector)["reason"] == reason
+            state = detectors.public_card(detector)
+            assert state.execution_state == "failed"
+            assert state.reason.code == ("history_insufficient" if allow_warmup_gaps else reason)
+            assert state.history_start_utc == body.history_start_utc and state.warmup is None
+            checked = detectors.public_history_check(body)
+            assert checked.reason.code == state.reason.code
+            assert not checked.coverage_ok and checked.available == []
+            assert checked.selected == []
+            assert checked.exclusions and checked.exclusions[0].reason.code == "warmup_history_cleaned"
+    finally:
+        lock.close()
+
+
+def test_gapped_start_waits_for_unfinished_history_and_preserves_the_start_request(context):
+    from app.adapters.detector_lock import DetectorSessionLock
+    from app.detector_composition import build_detector_service
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    database, catalog, _, _ = context
+    now = datetime.now(UTC).replace(microsecond=0)
+    anchor = now - timedelta(days=2)
+    card, _ = archive(context, anchor)
+    body = DetectorHistoryRequest(aggregate_id=card.id, config={"sample_size": 4, "output_after": 4},
+        history_mode="manual", history_start_utc=anchor, history_end_utc=now + timedelta(minutes=1),
+        allow_warmup_gaps=True)
+    lock = DetectorSessionLock(os.environ["TEST_DATABASE_URL"])
+    try:
+        pid = lock.acquire()
+        assert pid is not None
+        with database.session_factory() as session:
+            owner = build_detector_service(session, catalog).acquire_owner(uuid4(), pid)
+            service = build_detector_service(session, catalog, owner)
+            checked = service.public_history_check(body)
+            assert checked.reason.code == "warmup_history_pending" and checked.affected_window
+            actor = uuid4()
+            identity = service.command("create", actor, "create-wait", payload={
+                **body.model_dump(mode="json"), "name": "Waiting for a running calculation"})["detector_id"]
+            start = service.command("start", actor, "start-wait", identity)
+            service.begin_start(identity)
+            assert service.prepare_warmup(identity) == {"state": "waiting", "reason": "warmup_history_pending"}
+            waiting = service.public_card(identity)
+            assert waiting.execution_state == "starting" and waiting.model_state == "waiting"
+            assert waiting.start_request_id == start["start_request_id"]
+            assert waiting.reason.code == checked.reason.code
+            assert service.prepare_warmup(identity)["state"] == "waiting"
+            assert service.public_card(identity).revision == waiting.revision
+    finally:
+        lock.close()
+
+
+def test_automatic_history_growth_preserves_incompatible_custom_evaluation_time(context):
+    from app.adapters.detector_lock import DetectorSessionLock
+    from app.detector_composition import build_detector_service
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    database, catalog, _, _ = context
+    anchor = (datetime.now(UTC) - timedelta(days=2)).replace(microsecond=0)
+    duration = 600
+
+    def add_windows(indices):
+        for index in indices:
+            event_time = anchor + timedelta(seconds=duration * index + 1)
+            write_event(context, event_time.isoformat(), offset=index, value=index + 1)
+
+    add_windows(range(8))
+    card, _ = create(context, anchor, duration)
+    turns(context, card.id, 40)
+    chosen = anchor + timedelta(seconds=duration * 8)
+    body = DetectorHistoryRequest(aggregate_id=card.id, config={"sample_size": 4, "output_after": 4},
+        evaluation_mode="custom", evaluation_start_utc=chosen)
+    actor = uuid4()
+    lock = DetectorSessionLock(os.environ["TEST_DATABASE_URL"])
+    try:
+        pid = lock.acquire()
+        assert pid is not None
+        with database.session_factory() as session:
+            owner = build_detector_service(session, catalog).acquire_owner(uuid4(), pid)
+            api = build_detector_service(session, catalog, owner)
+            original = api.public_history_check(body)
+            assert original.status == "suitable" and original.evaluation_reason is None
+            assert original.first_evaluation_start_utc == chosen
+            detector = api.command("create", actor, "create", payload={
+                **body.model_dump(mode="json"), "name": "Custom date"})["detector_id"]
+
+            add_windows(range(8, 16))
+            turns(context, card.id, 60)
+            changed = api.public_history_check(body)
+            assert changed.status == "suitable"
+            assert changed.planned.end_utc == anchor + timedelta(seconds=duration * 16)
+            assert changed.evaluation_reason.code == "evaluation_before_warmup"
+            assert changed.first_evaluation_start_utc is None
+
+            api.command("start", actor, "start", detector)
+            api.begin_start(detector)
+            assert api.prepare_warmup(detector)["reason"] == "evaluation_before_warmup"
+            current = api.public_card(detector)
+            assert current.evaluation_start_utc == chosen
+            assert current.first_evaluation_start_utc is None
+            assert current.reason.code == "evaluation_before_warmup"
     finally:
         lock.close()

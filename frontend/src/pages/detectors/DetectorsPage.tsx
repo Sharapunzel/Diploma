@@ -1,19 +1,55 @@
 import { useEffect, useState } from "react";
-import { Button, Empty, Input, Modal, Pagination, Select, Table } from "antd";
+import {
+  Alert,
+  Button,
+  Empty,
+  Input,
+  Modal,
+  Pagination,
+  Select,
+  Table,
+} from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { observer } from "mobx-react-lite";
 import { Link } from "react-router-dom";
 import { useStores } from "../../app/providers/StoresProvider";
 import { executionStates, type DetectorSummary } from "../../app/api/detectors";
 import { exact } from "../../app/api/aggregateJson";
+import { measurement } from "../../shared/format/measurement";
 import {
   executions,
   models,
   aggregateStates,
   reasonText,
 } from "../../features/detectors/labels";
-import { DetectorError, Flame, Time } from "./Parts";
+import { CommandFeedback, DetectorError, Flame, Time } from "./Parts";
+import { DetectorActions } from "./DetectorActions";
 import styles from "./Detectors.module.css";
+import management from "./DetectorManagement.module.css";
+
+const DetectorRowActions = observer(
+  ({ detector }: { detector: DetectorSummary }) => {
+    const { detectors } = useStores();
+    const store = detectors.card(detector.id);
+    const list = detectors.list;
+    const refresh = () => void list.refreshAfterCommand(store, detector);
+    return (
+      <div className={styles.cell}>
+        <DetectorActions
+          detector={detector}
+          store={store}
+          onSettled={refresh}
+        />
+        <CommandFeedback
+          store={store}
+          showSuccess={false}
+          onSettled={refresh}
+          onRead={() => void list.load()}
+        />
+      </div>
+    );
+  },
+);
 
 export const DetectorsPage = observer(() => {
   const { detectors, session } = useStores();
@@ -33,11 +69,12 @@ export const DetectorsPage = observer(() => {
     setFilters(null);
   }, [s, session.version]);
   const loading = s.lifecycle.isPending("load");
+  const canWrite = session.has("detectors.write");
   const columns: ColumnsType<DetectorSummary> = [
     {
       title: "Детектор",
       key: "name",
-      width: 230,
+      width: 185,
       render: (_, d) => (
         <div className={styles.inline}>
           <Link to={`/detectors/${d.id}`}>{d.name}</Link>
@@ -48,7 +85,7 @@ export const DetectorsPage = observer(() => {
     {
       title: "Агрегат / источник",
       key: "aggregate",
-      width: 240,
+      width: 200,
       render: (_, d) => (
         <div className={styles.cell}>
           <span>
@@ -61,9 +98,7 @@ export const DetectorsPage = observer(() => {
               : "Прежнее время доступности"}
             {d.aggregate_execution_mode === "retired"
               ? " · Прежний расчёт остановлен"
-              : d.aggregate_paused
-                ? " · Пауза агрегата"
-                : ""}
+              : ""}
           </span>
         </div>
       ),
@@ -71,22 +106,31 @@ export const DetectorsPage = observer(() => {
     {
       title: "Исполнение / модель",
       key: "state",
-      width: 210,
+      width: 188,
       render: (_, d) => (
         <div className={styles.cell}>
           <span>{executions[d.execution_state]}</span>
           <span>{models[d.model_state]}</span>
+          {d.aggregate_paused && d.aggregate_execution_mode === "current" && (
+            <span>
+              {d.execution_state === "running" ||
+              d.execution_state === "starting" ||
+              d.execution_state === "requested"
+                ? "Ожидает возобновления агрегата"
+                : "Пауза агрегата"}
+            </span>
+          )}
         </div>
       ),
     },
     {
       title: "Последние окна",
       key: "windows",
-      width: 280,
+      width: 228,
       render: (_, d) => (
         <div className={styles.cell}>
           <span>
-            Потреблено:{" "}
+            Обработано:{" "}
             <Time value={d.last_consumed?.end_utc ?? null} zone="UTC" />
           </span>
           <span>
@@ -99,12 +143,13 @@ export const DetectorsPage = observer(() => {
     {
       title: "Отставание / причина",
       key: "lag",
-      width: 260,
+      width: 220,
       render: (_, d) => (
         <div className={styles.cell}>
           <span>Окон: {exact(d.backlog)}</span>
           <span>
-            Задержка: {exact(d.lag_seconds)}
+            Задержка:{" "}
+            {measurement(d.lag_seconds === null ? null : exact(d.lag_seconds))}
             {d.lag_seconds !== null && " с"}
           </span>
           {d.reason && <span>{reasonText(d.reason, d.execution_state)}</span>}
@@ -112,10 +157,17 @@ export const DetectorsPage = observer(() => {
       ),
     },
   ];
+  if (canWrite)
+    columns.push({
+      title: "Действия",
+      key: "actions",
+      width: 214,
+      render: (_, detector) => <DetectorRowActions detector={detector} />,
+    });
   return (
     <div className={styles.page}>
       <div className={styles.toolbar}>
-        {session.has("detectors.write") && (
+        {canWrite && (
           <Link to="/detectors/new">
             <Button type="primary">Создать детектор</Button>
           </Link>
@@ -131,34 +183,44 @@ export const DetectorsPage = observer(() => {
           Обновить
         </Button>
       </div>
+      {s.notice && (
+        <Alert
+          type="success"
+          role="status"
+          message={s.notice}
+          closable
+          onClose={() => s.clearNotice()}
+        />
+      )}
       <section className={styles.panel} aria-label="Список детекторов">
         {s.error !== null && (
           <DetectorError error={s.error} onRetry={() => void s.load()} />
         )}
-        <Table<DetectorSummary>
-          className={styles.detectorsTable}
-          size="small"
-          bordered
-          rowKey="id"
-          columns={columns}
-          dataSource={s.items}
-          loading={loading}
-          pagination={false}
-          scroll={{ x: 1220 }}
-          locale={{
-            emptyText: (
-              <Empty
-                description={
-                  s.error
-                    ? "Список недоступен"
-                    : s.aggregate || s.execution
-                      ? "По фильтрам ничего не найдено"
-                      : "Детекторов пока нет"
-                }
-              />
-            ),
-          }}
-        />
+        <div className={management.tableScroll}>
+          <Table<DetectorSummary>
+            className={management.detectorsTable}
+            tableLayout="auto"
+            rowKey="id"
+            columns={columns}
+            dataSource={s.items}
+            loading={loading}
+            pagination={false}
+            scroll={{ x: canWrite ? 1235 : 1021 }}
+            locale={{
+              emptyText: (
+                <Empty
+                  description={
+                    s.error
+                      ? "Список недоступен"
+                      : s.aggregate || s.execution
+                        ? "По фильтрам ничего не найдено"
+                        : "Детекторов пока нет"
+                  }
+                />
+              ),
+            }}
+          />
+        </div>
         <div className={styles.tablePagination}>
           <Pagination
             current={s.offset / s.limit + 1}

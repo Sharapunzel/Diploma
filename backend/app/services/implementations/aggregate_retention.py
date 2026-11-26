@@ -60,6 +60,16 @@ class AggregateRetentionService:
         self.uow.commit()
         return result
 
+    def _clear_blocker(self, aggregate, schedule, state, budget):
+        reason = inactive_reason(aggregate, schedule)
+        if reason is not None:
+            return reason
+        if not state.enabled:
+            return "auto_cleanup_disabled"
+        if not self.repository.retention_has_running_detector(aggregate.id, budget):
+            return "auto_cleanup_waiting_for_detector"
+        return None
+
     def maintain(self, aggregate_id):
         # Reserve the last fraction for a bounded diagnostic transaction. Both
         # budgets share the original entry time, not a renewed per-portion clock.
@@ -79,7 +89,7 @@ class AggregateRetentionService:
                 pending = state.pending_closure_id
                 expected = lifecycle(aggregate, schedule)
                 expected_pending = (pending, state.pending_phase, state.pending_cursor)
-                reason = inactive_reason(aggregate, schedule)
+                reason = self._clear_blocker(aggregate, schedule, state, work) if pending is None else None
                 plan, headers, candidate_id = None, None, None
                 protection_error = False
                 if pending is None and reason is None:
@@ -127,9 +137,15 @@ class AggregateRetentionService:
                 return self._save(state, work)
             state.last_checked_at, state.retry_count = now, 0
             state.authorization_txid = None
+            # Setting changes and detector transitions serialize on this schedule.
+            # The RR plan alone cannot authorize a clear after either one changes.
+            blocker = self._clear_blocker(aggregate, schedule, state, work)
+            if blocker is not None:
+                state.status = "deferred" if blocker == "cleanup_in_progress" else "inactive"
+                state.reason, state.next_check_at = blocker, now + timedelta(seconds=CHECK_SECONDS)
+                return self._save(state, work)
             if reason is not None:
-                state.status = "deferred" if reason == "cleanup_in_progress" else "inactive"
-                state.reason, state.next_check_at = reason, now + timedelta(seconds=CHECK_SECONDS)
+                state.status, state.reason, state.next_check_at = "deferred", "dependencies_changed", now
                 return self._save(state, work)
             if protection_error:
                 state.status, state.reason, state.next_check_at = "protected", "protection_unavailable", now + timedelta(seconds=CHECK_SECONDS)

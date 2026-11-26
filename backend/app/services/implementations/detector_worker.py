@@ -97,7 +97,7 @@ class DetectorWorker:
             expected = None
             try:
                 reading = time.monotonic()
-                context = service.state(identity)
+                context = service.worker_state(identity)
                 observation["state_seconds"] = time.monotonic() - reading
                 expected = context
                 detector = context["detector"]
@@ -110,7 +110,7 @@ class DetectorWorker:
                     self._phase("accepting_start", 35)
                     return service.begin_start(identity)
                 if detector["execution_state"] == "starting":
-                    if detector["checkpoint"] is not None:
+                    if detector["has_checkpoint"]:
                         self._phase("resuming", 35)
                         return service.resume(identity)
                     if context.get("warmup", {}).get("status") == "prepared":

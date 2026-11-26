@@ -98,6 +98,16 @@ def working_closure_gate(database):
         yield proof
 
 
+def use_physical_retention_clock(repository):
+    physical_now = repository.now
+    add_state = repository.add_retention_state
+
+    def add_retention_state(aggregate, _now, enabled=False):
+        return add_state(aggregate, physical_now(), enabled)
+
+    repository.add_retention_state = add_retention_state
+
+
 def prepare_auto_history(database, catalog, actor, connection_id):
     """Seed only the live auto scenario, through the real atomic writer."""
     from app.aggregate_composition import build_aggregate_service
@@ -151,9 +161,7 @@ def prepare_auto_history(database, catalog, actor, connection_id):
         # in both real workers. It fixes a contiguous history/online boundary;
         # SQL, writer commits, classification and budgets remain real.
         assert datetime.now(UTC) < bootstrap, "Auto seed exceeded its existing 60s startup budget"
-        physical_now = service.repository.now
-        add_state = service.repository.add_retention_state
-        service.repository.add_retention_state = lambda aggregate, _now: add_state(aggregate, physical_now())
+        use_physical_retention_clock(service.repository)
         service.repository.now = lambda: bootstrap
         body = AggregatePreviewRequest(source_id=identity, aggregate_rule={"features": [
             {"key": "events", "name": "Число событий", "op": "count"}]},

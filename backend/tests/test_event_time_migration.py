@@ -71,10 +71,19 @@ def test_populated_retirement_replay_and_old_writer_fences(legacy_database, basi
     body = CreateAggregateRequest(source_id=source, aggregate_rule=rule,
         schedule={"boundary": anchor, "timezone": "UTC", "duration_seconds": 300},
         window_start_utc=anchor, time_basis=basis, name="Before upgrade", rule_hash="f" * 64)
-    document = body.model_dump(mode="json")
-    document["time_basis"] = basis or "availability_at"
-    for feature in document["aggregate_rule"]["features"]:
-        feature.pop("percentile", None)
+    # Seed the request shape written by 0020, independently of the current DTO.
+    boundary = anchor.isoformat().replace("+00:00", "Z")
+    document = {
+        "source_id": str(source),
+        "aggregate_rule": {"where": None, "features": [
+            {**rule["features"][0], "field": None, "where": None, "expr": None},
+        ]},
+        "schedule": {"boundary": boundary, "timezone": "UTC", "duration_seconds": 300},
+        "window_start_utc": boundary,
+        "time_basis": basis or "availability_at",
+        "name": body.name,
+        "rule_hash": body.rule_hash,
+    }
     fingerprint = hashlib.sha256(json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     checkpoint = {"body": {"private": "preserve byte-for-byte", "exact": 2**60 + 1}, "sha256": "a" * 64}
     inputs = [{"features": [{"key": "n", "value": 2**60 + 1, "reason": None,
@@ -149,8 +158,10 @@ def test_populated_retirement_replay_and_old_writer_fences(legacy_database, basi
             assert error.value.code == "legacy_calculation_removed"
     finally:
         db.dispose()
+    with engine.connect() as connection:
+        revision = connection.scalar(text("SELECT version_num FROM alembic_version"))
     refused = migrate("downgrade", "0020_detector_commands", check=False)
     assert refused.returncode != 0 and "explicit data-preserving migration" in refused.stderr
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0025_findings_read"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == revision
         assert connection.scalar(text("SELECT checkpoint FROM logs.detectors WHERE id=:id"), {"id": detector}) == checkpoint

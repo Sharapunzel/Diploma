@@ -50,6 +50,7 @@ export class DraftStore {
   localError = "";
   success = "";
   dirty = false;
+  autoCleanupEnabled = false;
   unknownCreate = false;
   invalidNodes = new Set<string>();
   lifecycle = new RequestLifecycle();
@@ -89,6 +90,7 @@ export class DraftStore {
     this.unknownCreate = true;
     this.copyState = this.copyId ? "ready" : "none";
     this.name = intent.body.name;
+    this.autoCleanupEnabled = intent.body.auto_cleanup_enabled ?? false;
     this.source = intent.body.source_id;
     this.boundary = intent.body.schedule.boundary;
     this.timezone = intent.body.schedule.timezone;
@@ -200,6 +202,16 @@ export class DraftStore {
     } catch {
       /* Keep a JSON syntax error until the document is corrected. */
     }
+  }
+  setAutoCleanup(enabled: boolean) {
+    if (
+      !this.editable ||
+      this.unknownCreate ||
+      this.lifecycle.isPending("create")
+    )
+      return;
+    this.autoCleanupEnabled = enabled;
+    this.dirty = true;
   }
   setInvalid(id: string, invalid: boolean) {
     if (invalid) {
@@ -394,19 +406,23 @@ export class DraftStore {
       }
     });
   }
+  private createBody(ruleHash: string): CreateInput {
+    return {
+      ...this.input(),
+      name: this.name,
+      window_start_utc: this.window,
+      time_basis: "event_time",
+      rule_hash: ruleHash,
+      auto_cleanup_enabled: this.autoCleanupEnabled,
+    };
+  }
   async create(): Promise<Aggregate | undefined> {
     if (this.busy || !this.editable || (!this.unknownCreate && !this.canCreate))
       return;
-    const body: CreateInput =
+    const body =
       this.unknownCreate && this.retry
         ? this.retry.body
-        : {
-            ...this.input(),
-            name: this.name,
-            window_start_utc: this.window,
-            time_basis: "event_time",
-            rule_hash: this.validation!.rule_hash,
-          };
+        : this.createBody(this.validation!.rule_hash);
     const signature = printAggregate(body);
     if (!this.unknownCreate && this.retry?.signature !== signature)
       this.retry = { body: clone(body), signature, key: crypto.randomUUID() };
@@ -424,13 +440,11 @@ export class DraftStore {
           // A replay can confirm an older intent after the user edited the draft.
           const currentBody = (() => {
             try {
-              return printAggregate({
-                ...this.input(),
-                name: this.name,
-                window_start_utc: this.window,
-                time_basis: "event_time",
-                rule_hash: this.validation?.rule_hash ?? retry.body.rule_hash,
-              });
+              return printAggregate(
+                this.createBody(
+                  this.validation?.rule_hash ?? retry.body.rule_hash,
+                ),
+              );
             } catch {
               return "";
             }

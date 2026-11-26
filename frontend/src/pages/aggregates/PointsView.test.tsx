@@ -8,12 +8,15 @@ import {
   within,
 } from "@testing-library/react";
 import { runInAction } from "mobx";
-import type { Aggregate, Point } from "../../app/api/aggregates";
+import type { Point } from "../../app/api/aggregates";
 import { parseAggregate } from "../../app/api/aggregateJson";
 import { AppStores } from "../../app/stores/AppStores";
 import { StoresProvider } from "../../app/providers/StoresProvider";
 import { PointsView } from "./PointsView";
-import { uncomputedPointFixture } from "../../app/api/aggregateTestData";
+import {
+  aggregateFixture,
+  uncomputedPointFixture,
+} from "../../app/api/aggregateTestData";
 
 const owned: AppStores[] = [];
 afterEach(() => {
@@ -94,7 +97,10 @@ function setup(
     stores.session.state = "authenticated";
     stores.api.request = request as typeof stores.api.request;
   });
-  const aggregate = { id: "aggregate" } as Aggregate;
+  const aggregate = aggregateFixture({
+    id: "aggregate",
+    aggregate_rule: { features: [{ key: "n", name: "Число событий" }] },
+  });
   const draw = (props: typeof initial) => (
     <StoresProvider stores={stores}>
       <PointsView aggregate={aggregate} zone="UTC" refresh={0} {...props} />
@@ -128,6 +134,7 @@ it("discards confirmed-cleaned cached payload even when refreshing the remaining
   const { request, rerender } = setup([
     point("cleared", 0, "9007199254740993"),
   ]);
+  expect(await screen.findByTitle("Число событий")).toBeTruthy();
   await screen.findByRole("button", { name: "Выбрать точку cleared" });
   fireEvent.click(
     screen.getByRole("button", { name: "Выбрать точку cleared" }),

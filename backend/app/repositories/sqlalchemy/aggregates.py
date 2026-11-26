@@ -103,12 +103,12 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
     def by_key(self, key):
         return self.session.scalar(select(Aggregate).where(Aggregate.request_key == key))
 
-    def add(self, aggregate, schedule):
+    def add(self, aggregate, schedule, auto_cleanup_enabled=False):
         self.session.add(schedule)
         self.session.flush()
         self.session.add(aggregate)
         self.session.flush()
-        self.add_retention_state(aggregate, aggregate.created_at)
+        self.add_retention_state(aggregate, aggregate.created_at, auto_cleanup_enabled)
 
     def get(self, aggregate_id):
         return self.session.get(Aggregate, aggregate_id)

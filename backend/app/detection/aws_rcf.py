@@ -11,8 +11,8 @@ from decimal import Decimal
 from pathlib import Path
 
 from .checkpoint import MAX_BYTES, validate_execution_checkpoint
-from .contracts import DetectionError, ModelConfig, canonical, digest
-from .numeric import Affine
+from .contracts import DetectionError, canonical, digest, validate_persisted_config
+from .numeric import Affine, variable_history
 from .runtime_identity import validate_runtime
 
 _lock = threading.Lock()
@@ -122,9 +122,9 @@ class AwsModel:
 class AwsModelFactory:
     def warmup(self, config, keys, rule_hash, rows):
         jpype, identity = runtime()
-        config = ModelConfig(**config)
+        config = validate_persisted_config(config)
         affine = Affine.fit(rows)
-        if all(same == rows[0] for same in rows):
+        if not variable_history(rows):
             raise DetectionError("constant_history")
         builder = jpype.JClass("com.amazon.randomcutforest.parkservices.ThresholdedRandomCutForest").builder()
         cls = jpype.JClass
@@ -132,7 +132,7 @@ class AwsModelFactory:
             .forestMode(cls("com.amazon.randomcutforest.config.ForestMode").STANDARD)
             .transformMethod(cls("com.amazon.randomcutforest.config.TransformMethod").NONE)
             .numberOfTrees(config.trees).sampleSize(config.sample_size).outputAfter(config.output_after)
-            .randomSeed(config.seed).timeDecay(1 / config.sample_size)
+            .randomSeed(config.seed).timeDecay(config.sampling_decay)
             .transformDecay(1 / config.sample_size).parallelExecutionEnabled(False)
             .internalShinglingEnabled(True).storeSequenceIndexesEnabled(False)
             .centerOfMassEnabled(False).boundingBoxCacheFraction(1.0).initialAcceptFraction(1.0)
@@ -144,8 +144,13 @@ class AwsModelFactory:
         model.setLowerThreshold(.8)
         model.setInitialThreshold(1.5)
         adapted = AwsModel(config, keys, rule_hash, affine, [], model, identity)
-        for row in rows:
-            adapted.process(row)
+        try:
+            for row in rows:
+                adapted.process(row)
+        except cls("java.lang.IllegalStateException") as error:
+            if str(error.getMessage()) != "out of space":
+                raise
+            raise DetectionError("rcf_warmup_capacity") from error
         if model.getForest().getTotalUpdates() < config.minimum_inputs or not model.getForest().isOutputReady():
             raise DetectionError("model_not_ready")
         return adapted.checkpoint("warmup")
@@ -166,7 +171,7 @@ class AwsModelFactory:
                                    jpype.JLong(config["seed"]))
             if int(model.getForest().getTotalUpdates()) != body["updates"]:
                 raise DetectionError("checkpoint_updates")
-            return AwsModel(ModelConfig(**config), keys, rule_hash, transform,
+            return AwsModel(validate_persisted_config(config), keys, rule_hash, transform,
                             body["history"], model, identity)
         except DetectionError:
             raise

@@ -29,17 +29,28 @@ export function layoutWindows(findings: FindingRow[]) {
     Math.max(720, Math.ceil((span / shortest) * minimumHitWidth)),
   );
   const minimumHitDuration = (minimumHitWidth / minWidth) * span;
-  const occupiedUntil: number[] = [];
-  const marks = windows.map(({ finding, start: left, end: right }) => {
-    let lane = occupiedUntil.findIndex((until) => until <= left);
-    if (lane < 0) lane = occupiedUntil.length;
-    occupiedUntil[lane] = Math.max(right, left + minimumHitDuration);
-    return {
-      finding,
-      lane,
-      left: ((left - start) / span) * 100,
-      width: ((right - left) / span) * 100,
-    };
-  });
-  return { marks, start, end, minWidth, lanes: occupiedUntil.length };
+  const grouped = new Map<string, typeof windows>();
+  for (const window of windows) {
+    const group = grouped.get(window.finding.detector_id) ?? [];
+    group.push(window);
+    grouped.set(window.finding.detector_id, group);
+  }
+  const rows = [...grouped.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, group]) => {
+      const occupiedUntil: number[] = [];
+      const marks = group.map(({ finding, start: left, end: right }) => {
+        const available = occupiedUntil.findIndex((until) => until <= left);
+        const lane = available < 0 ? occupiedUntil.length : available;
+        occupiedUntil[lane] = Math.max(right, left + minimumHitDuration);
+        return {
+          finding,
+          lane,
+          left: ((left - start) / span) * 100,
+          width: ((right - left) / span) * 100,
+        };
+      });
+      return { id, marks, depth: occupiedUntil.length };
+    });
+  return { rows, count: windows.length, start, end, minWidth };
 }

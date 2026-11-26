@@ -2,9 +2,9 @@
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from decimal import Decimal
-from typing import Protocol
+from typing import Literal, Protocol
 
 
 class DetectionError(ValueError):
@@ -13,6 +13,11 @@ class DetectionError(ValueError):
 
 class StaleCandidate(DetectionError):
     pass
+
+
+AdaptationMode = Literal["adaptive", "fixed"]
+AdaptationSpeed = Literal["slow", "standard", "fast"]
+ADAPTATION_WEIGHTS = {"slow": 0.5, "standard": 1, "fast": 2}
 
 
 def _normalized(item, check_budget):
@@ -86,7 +91,7 @@ class ModelConfig:
     seed: int = 42
 
     def __post_init__(self):
-        if any(type(v) is not int for v in asdict(self).values()):
+        if any(type(getattr(self, field)) is not int for field in ModelConfig.__dataclass_fields__):
             raise DetectionError("invalid_model_config")
         if min(self.dimensions, self.trees) <= 0 or self.sample_size < 2:
             raise DetectionError("invalid_model_config")
@@ -103,6 +108,14 @@ class ModelConfig:
         return max(2 * self.sample_size, self.output_after + 1)
 
     @property
+    def sampling_decay(self):
+        return 1 / self.sample_size
+
+    @property
+    def adaptive(self):
+        return True
+
+    @property
     def settings(self):
         return {"version": 1, "forestMode": "STANDARD", "transformMethod": "NONE",
             "shingleSize": 1, "precision": "FLOAT_32", "parallelExecutionEnabled": False,
@@ -113,22 +126,71 @@ class ModelConfig:
             "absoluteThreshold": .8, "initialThreshold": 1.5,
             "startNormalization": min(10, max(1, self.output_after - 1)),
             "stopNormalization": 2147483647, "transformDecay": 1 / self.sample_size,
-            "timeDecay": 1 / self.sample_size, "scoringStrategy": "EXPECTED_INVERSE_DEPTH",
+            "timeDecay": self.sampling_decay, "scoringStrategy": "EXPECTED_INVERSE_DEPTH",
             "weights": [1.] * self.dimensions, "nearExpectedIgnore": "release_defaults"}
 
 
+@dataclass(frozen=True)
+class AdaptedModelConfig(ModelConfig):
+    adaptation_mode: AdaptationMode = "adaptive"
+    adaptation_speed: AdaptationSpeed = "standard"
+    time_decay: float | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if (self.adaptation_mode not in ("adaptive", "fixed")
+                or not isinstance(self.adaptation_speed, str) or self.adaptation_speed not in ADAPTATION_WEIGHTS
+                or (not self.adaptive and self.adaptation_speed != "standard")):
+            raise DetectionError("invalid_model_config")
+        expected = ADAPTATION_WEIGHTS[self.adaptation_speed] / self.sample_size
+        if self.time_decay is None:
+            object.__setattr__(self, "time_decay", expected)
+        elif type(self.time_decay) not in (int, float) or self.time_decay != expected:
+            raise DetectionError("checkpoint_config_mismatch")
+
+    @property
+    def sampling_decay(self):
+        return self.time_decay
+
+    @property
+    def adaptive(self):
+        return self.adaptation_mode == "adaptive"
+
+
+def model_config_from_options(options) -> ModelConfig:
+    if options.keys() & {"adaptation_mode", "adaptation_speed", "time_decay"}:
+        return AdaptedModelConfig(**options)
+    return ModelConfig(**options)
+
+
 def validate_persisted_config(value):
-    """Saved state has every asdict field; create-time defaults remain separate."""
-    if not isinstance(value, dict) or set(value) != set(ModelConfig.__dataclass_fields__):
-        raise DetectionError("checkpoint_config_mismatch")
-    return ModelConfig(**value)
+    """Keep the original configuration shape and hash valid for old checkpoints."""
+    if isinstance(value, dict):
+        if value.keys() == ModelConfig.__dataclass_fields__.keys():
+            return ModelConfig(**value)
+        if value.keys() == AdaptedModelConfig.__dataclass_fields__.keys() and value["time_decay"] is not None:
+            return AdaptedModelConfig(**value)
+    raise DetectionError("checkpoint_config_mismatch")
 
 
-def feature_vector(features, keys, completeness):
+def no_values_default(feature):
+    return "value" in feature and feature["value"] is None and feature.get("reason") == "no_values"
+
+
+def feature_vector(features, keys, completeness, evidence=None, *,
+                   include_empty_windows=True, allow_empty_incomplete=False):
+    """Apply admission before building the model input from saved features."""
     from .numeric import exact
 
-    if completeness != "complete":
-        raise DetectionError("coverage:" + completeness)
+    observed = evidence.get("membership_count") if isinstance(evidence, dict) else None
+    known_count = type(observed) is int and observed >= 0
+    empty = known_count and observed == 0
+    if empty and not include_empty_windows:
+        raise DetectionError("empty_window_excluded")
+    if completeness != "complete" and not (
+            completeness in ("unknown", "interrupted") and known_count
+            and (observed > 0 or allow_empty_incomplete)):
+        raise DetectionError(f"coverage:{completeness}")
     if (not isinstance(features, list) or not all(isinstance(f, dict) for f in features)
             or [f.get("key") for f in features] != list(keys)):
         raise DetectionError("feature_order_or_payload")
@@ -136,10 +198,13 @@ def feature_vector(features, keys, completeness):
         raise DetectionError("duplicate_feature")
     values = []
     for i, feature in enumerate(features):
-        if feature.get("reason") or feature.get("invalid_count", 0):
+        value = feature.get("value")
+        if no_values_default(feature):
+            value = 0
+        elif feature.get("reason") or feature.get("invalid_count", 0):
             raise DetectionError(f"feature_quality:{keys[i]}")
-        exact(feature.get("value"), i)
-        values.append(feature["value"])
+        exact(value, i)
+        values.append(value)
     return values
 
 

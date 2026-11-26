@@ -6,6 +6,23 @@ export function calendarInputValue(iso: string) {
   return wall.length === 19 && wall.endsWith(":00") ? wall.slice(0, 16) : wall;
 }
 
+export async function selectAggregateSource(page: Page, sourceId: string) {
+  const response = await page.request.get(`/api/v1/sources/${sourceId}`);
+  expect(response.ok()).toBe(true);
+  const source = (await response.json()) as { id: string; name: string };
+  expect(source.id).toBe(sourceId);
+  const picker = page.getByRole("combobox", {
+    name: "Собственный источник",
+    exact: true,
+  });
+  await picker.click();
+  await picker.fill(source.name);
+  await page
+    .locator(".ant-select-dropdown:visible")
+    .getByTitle(source.name, { exact: true })
+    .click();
+}
+
 /** Representative nonempty screens; functional scenarios are not multiplied by viewport. */
 export async function inspectAggregateScreen(page: Page, name: string) {
   for (const theme of ["light", "dark"] as const) {

@@ -27,7 +27,7 @@ def list_findings(query: Annotated[FindingListQuery, Query()], service: Service)
 
 @router.get("/timeline", response_model=FindingPage)
 def finding_timeline(query: Annotated[FindingListQuery, Query()], service: Service):
-    return service.page(query)
+    return service.page(query, include_contributions=False)
 
 
 @router.get("/detectors", response_model=list[FindingDetector])

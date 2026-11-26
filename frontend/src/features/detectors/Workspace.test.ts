@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiClient, ApiError } from "../../app/api/client";
 import { SessionStore } from "../../app/stores/SessionStore";
-import type { DetectorsApi } from "../../app/api/detectors";
+import type { DetectorsApi, HistoryCheck } from "../../app/api/detectors";
 import type { AggregatesApi } from "../../app/api/aggregates";
 import {
   CommandStore,
@@ -105,8 +105,81 @@ describe("detector command intents", () => {
     expect(s.intent).toBeNull();
     s.dispose();
   });
+  it("retired create key requires a new explicit submission with a fresh key", async () => {
+    const api = service();
+    api.command.mockRejectedValueOnce(
+      new ApiError(409, "detector_create_key_retired"),
+    );
+    const s = new CommandStore(api as unknown as DetectorsApi, null);
+    await s.send("create", {});
+    expect(s.outcome).toBeNull();
+    expect(s.intent).toBeNull();
+    await s.retry();
+    expect(api.command).toHaveBeenCalledTimes(1);
+    await s.send("create", {});
+    expect(api.command).toHaveBeenCalledTimes(2);
+    expect(api.command.mock.calls[1][3]).not.toBe(api.command.mock.calls[0][3]);
+    s.dispose();
+  });
 });
 describe("draft and list", () => {
+  it("keeps only matching history diagnostics and saves a valid draft after a failed check", async () => {
+    const api = { ...service(), history: vi.fn() };
+    const aggregate = {
+      id,
+      state: "active",
+      execution_mode: "current",
+      duration_seconds: 2,
+      paused: false,
+      active_cleanup_id: null,
+    };
+    const aggregates = {
+      list: vi.fn().mockResolvedValue({ items: [aggregate], total: 1 }),
+    };
+    const draft = new DraftStore(
+      api as unknown as DetectorsApi,
+      aggregates as unknown as AggregatesApi,
+    );
+    await draft.catalog();
+    draft.change("aggregateId", id);
+    draft.change("name", "Архив");
+    expect(draft.payload()).toMatchObject({
+      history_mode: "automatic",
+      evaluation_mode: "after_warmup",
+    });
+    const old = deferred<HistoryCheck>();
+    api.history
+      .mockReturnValueOnce(old.promise)
+      .mockRejectedValueOnce(new ApiError(503, "temporary_unavailable"));
+    const outdated = draft.checkHistory();
+    const signal = api.history.mock.calls[0][1] as AbortSignal;
+    draft.selectHistory("manual");
+    draft.change("historyStart", "2026-07-02T00:00:00Z");
+    draft.change("historyEnd", "2026-07-02T00:00:12Z");
+    draft.selectEvaluation("custom");
+    draft.change("evaluationStart", "2026-07-02T00:00:13Z");
+    draft.change("seed", "9223372036854775807");
+    draft.cancelHistory();
+    expect(signal.aborted).toBe(true);
+    await draft.checkHistory();
+    expect(api.history.mock.calls[1][0]).toMatchObject({
+      history_mode: "manual",
+      history_start_utc: "2026-07-02T00:00:00Z",
+      history_end_utc: "2026-07-02T00:00:12Z",
+      evaluation_mode: "custom",
+      evaluation_start_utc: "2026-07-02T00:00:13Z",
+    });
+    expect(exact(api.history.mock.calls[1][0].config.seed)).toBe(
+      "9223372036854775807",
+    );
+    expect(draft.currentHistoryError).toMatchObject({ status: 503 });
+    old.resolve({ status: "suitable" } as HistoryCheck);
+    await outdated;
+    expect(draft.currentHistory).toBeNull();
+    await draft.submit();
+    expect(api.command).toHaveBeenCalledTimes(1);
+    draft.dispose();
+  });
   it("destroys actor intents and draft when session identity changes", () => {
     const client = new ApiClient(),
       session = new SessionStore(client),
@@ -173,6 +246,17 @@ describe("draft and list", () => {
     s.change("name", " RCF ");
     expect(s.payload()?.name).toBe("RCF");
     expect(s.payload()?.step_seconds).toBeNull();
+    const historyKey = s.historyKey;
+    expect(s.payload()?.config).toMatchObject({
+      adaptation_mode: "adaptive",
+      adaptation_speed: "standard",
+    });
+    s.selectAdaptationSpeed("slow");
+    expect(s.payload()?.config.adaptation_speed).toBe("slow");
+    s.selectAdaptationMode("fixed");
+    expect(s.payload()?.config.adaptation_mode).toBe("fixed");
+    expect(s.payload()?.config).not.toHaveProperty("adaptation_speed");
+    expect(s.historyKey).toBe(historyKey);
     s.mode(true);
     s.change("step", "3");
     expect(s.payload()).toBeNull();

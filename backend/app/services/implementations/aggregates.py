@@ -41,6 +41,7 @@ from ...schemas.aggregates import (
     AggregateCard,
     AggregatePreviewRequest,
     ComputedPointCard,
+    CreateAggregateRequest,
     PreviewResult,
     ScheduleInput,
     UncomputedPointCard,
@@ -53,6 +54,22 @@ from .aggregate_snapshot import AggregateSnapshotService
 from .window_schedule import WindowSchedule
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _creation_request_digest(body: CreateAggregateRequest) -> str:
+    document = body.model_dump(mode="json")
+    if not body.auto_cleanup_enabled:
+        document.pop("auto_cleanup_enabled")
+    if body.time_basis is None:
+        document["time_basis"] = "availability_at"
+    # Preserve digests from before the extensions. Other legacy nullable fields
+    # keep their original serialization.
+    rule = document["aggregate_rule"]
+    for feature in [*rule["features"], *rule.get("auxiliary", [])]:
+        if feature.get("percentile") is None:
+            feature.pop("percentile", None)
+    return hashlib.sha256(json.dumps(document, ensure_ascii=False,
+        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def guarded(method):
@@ -247,17 +264,7 @@ class AggregateService:
         self.repository.limits(self.budget_limits, True)
         if not key or len(key) > 200:
             raise DomainError("idempotency_key_required", "Укажите Idempotency-Key до 200 символов", 422)
-        request_document = body.model_dump(mode="json")
-        if body.time_basis is None:
-            request_document["time_basis"] = "availability_at"
-        # Preserve pre-extension idempotency digests as well as rule hashes.
-        # Other legacy nullable fields must retain their original serialization.
-        for feature in [*request_document["aggregate_rule"]["features"],
-                        *request_document["aggregate_rule"].get("auxiliary", [])]:
-            if feature.get("percentile") is None:
-                feature.pop("percentile", None)
-        digest = hashlib.sha256(json.dumps(request_document, ensure_ascii=False,
-            sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        digest = _creation_request_digest(body)
         scoped_key = str(actor) + ":" + key
         self.repository.idempotency_lock(scoped_key)
         previous = self.repository.by_key(scoped_key)
@@ -301,9 +308,26 @@ class AggregateService:
             original_boundary=body.schedule.boundary.isoformat(), timezone=body.schedule.timezone,
             created_at=now, created_by=actor, state="active", request_key=scoped_key,
             request_hash=digest, skipped_ranges=[], semantic_basis="event_time", execution_mode="current")
-        self.repository.add(aggregate, schedule)
+        self.repository.add(aggregate, schedule, body.auto_cleanup_enabled)
         self.uow.commit()
         return self.card(aggregate.id)
+
+    @guarded
+    def set_auto_cleanup(self, aggregate_id, enabled):
+        self.repository.read_budget(5000)
+        aggregate, _ = self._get(aggregate_id, lock=True)
+        if aggregate.state == "deleted":
+            raise DomainError("aggregate_inactive", "Удалённый агрегат недоступен для настройки", 409)
+        state = self.repository.retention_state(aggregate.id, lock=True)
+        if state is None:
+            raise DomainError("retention_state_missing", "Настройка автоочистки недоступна", 409)
+        if state.enabled != enabled:
+            state.enabled = enabled
+            state.next_check_at = self.repository.now()
+            if state.pending_closure_id is None:
+                state.status, state.reason = "scheduled", None
+        self.uow.commit()
+        return self.card(aggregate_id)
 
     def _card(self, aggregate, schedule):
         _, next_at = bounds(schedule.anchor_utc, schedule.duration_seconds, schedule.next_index)

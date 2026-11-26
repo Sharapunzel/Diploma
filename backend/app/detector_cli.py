@@ -36,7 +36,7 @@ def main():
             service = build_detector_service(session, PackagedEcsCatalog.load())
             if args.action == "create":
                 result = service.create(args.id, args.actor, args.name,
-                                        accelerated=args.accelerated, step=args.step)
+                                        accelerated=args.accelerated, step=args.step, evaluation_mode="after_warmup")
             else:
                 result = getattr(service, args.action.replace("-", "_"))(args.id)
             print(json.dumps(result, default=str, ensure_ascii=False))

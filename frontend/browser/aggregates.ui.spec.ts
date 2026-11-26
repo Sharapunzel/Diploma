@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
-import { calendarInputValue } from "./aggregates.visual";
+import { calendarInputValue, selectAggregateSource } from "./aggregates.visual";
 
 const config = process.env.AGGREGATE_BROWSER_CONFIG
   ? (JSON.parse(readFileSync(process.env.AGGREGATE_BROWSER_CONFIG, "utf8")) as {
@@ -940,7 +940,8 @@ test("responsive unified initial-history/online points, pagination, not-ready lo
   });
   await featurePicker.focus();
   await featurePicker.press("ArrowDown");
-  await page.getByText("fraction", { exact: true }).last().click();
+  const featureOptions = page.locator(".ant-select-dropdown:visible");
+  await featureOptions.getByText("Признак 2", { exact: true }).click();
   const plot = page.getByRole("img", {
     name: "График fraction выбранного окна",
     exact: true,
@@ -962,7 +963,7 @@ test("responsive unified initial-history/online points, pagination, not-ready lo
   );
   await featurePicker.focus();
   await featurePicker.press("ArrowDown");
-  await page.getByText("extreme", { exact: true }).last().click();
+  await featureOptions.getByText("Признак 3", { exact: true }).click();
   const extremes = page.getByRole("img", {
     name: "График extreme выбранного окна",
     exact: true,
@@ -1207,13 +1208,7 @@ test("resource errors retain JSON, clipboard fallback, invalid JSON stays editab
   ).toHaveAttribute("aria-required", "true");
   await page.getByLabel("Имя агрегата", { exact: true }).fill("Проверка");
   await expect(vectorBlock).toBeDisabled();
-  await page
-    .getByRole("combobox", { name: "Собственный источник", exact: true })
-    .click();
-  const source = (
-    await (await page.request.get("/api/v1/sources?limit=50&offset=0")).json()
-  ).items.find((s: { id: string }) => s.id === config!.sources[0]);
-  await page.getByTitle(source.name, { exact: true }).click();
+  await selectAggregateSource(page, config!.sources[0]);
   await page.getByLabel("Пояс отображения", { exact: true }).fill("UTC");
   await page.getByLabel("Длительность, секунды", { exact: true }).fill("1");
   await page

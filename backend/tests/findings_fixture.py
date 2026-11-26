@@ -2,6 +2,7 @@
 
 import json
 import os
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -11,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.security import hash_password
 from app.db import Database
+from app.detection.contracts import ModelConfig, digest
 from app.models import (
     AggregateSchedule,
     KafkaConnection,
@@ -19,9 +21,9 @@ from app.models import (
     Source,
     User,
 )
-from app.models.aggregate_history import AggregateClosure
+from app.models.aggregate_history import AggregateClosure, AggregateSnapshot
 from app.models.aggregates import Aggregate
-from app.models.detectors import Detector, Finding
+from app.models.detectors import Detector, DetectorOutcome, Finding
 from app.repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
 
 ADMIN = UUID("00000000-0000-4000-8000-000000000001")
@@ -30,13 +32,23 @@ SOURCE_NAME = "zz-findings-original"
 DETECTOR_NAME = "Сохранённый детектор"
 
 
-def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0):
+def _browser_count_rule(keys, names):
+    return {"features": [{"key": key, "name": name, "op": "count"}
+                         for key, name in zip(keys, names, strict=True)]}
+
+
+def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0, browser: bool = False):
     now = datetime.now(UTC)
     anchor = (now - timedelta(minutes=10)).replace(second=0, microsecond=0)
     lower = anchor + timedelta(microseconds=123456)
     upper = lower + timedelta(seconds=1)
     source, connection, schedule, aggregate = (uuid4() for _ in range(4))
     detector_ids = [uuid4(), uuid4()]
+    detector_names = [f"Текущий детектор {index}" for index in range(len(detector_ids))]
+    model_config = asdict(ModelConfig(dimensions=3))
+    feature_keys, feature_names = ["a", "b", "c"], ["А", "Б", "В"]
+    rule = _browser_count_rule(feature_keys, feature_names) if browser else {"private": True}
+    rule_hash = digest(rule) if browser else "a" * 64
 
     session.add(
         KafkaConnection(id=connection, name="findings-test", bootstrap_servers=["127.0.0.1:1"])
@@ -78,8 +90,8 @@ def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0):
             source_identity=source,
             source_name=SOURCE_NAME,
             source_type="kafka",
-            rule={"private": True},
-            rule_hash="a" * 64,
+            rule=rule,
+            rule_hash=rule_hash,
             original_boundary=anchor.isoformat(),
             timezone="UTC",
             created_at=anchor,
@@ -96,16 +108,17 @@ def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0):
         Detector(
             id=identity,
             aggregate_id=aggregate,
-            name=f"Текущий детектор {index}",
+            name=detector_names[index],
             created_by=actor,
             created_at=anchor,
             updated_at=now,
-            config={"private": True},
-            config_hash="b" * 64,
-            feature_keys=["a", "b", "c"],
-            feature_names=["А", "Б", "В"],
-            rule_hash="a" * 64,
+            config=model_config,
+            config_hash=digest(model_config),
+            feature_keys=feature_keys,
+            feature_names=feature_names,
+            rule_hash=rule_hash,
             state="stopped",
+            execution_state="stopped",
             step_seconds=60,
             checkpoint={"private": True},
         )
@@ -163,8 +176,8 @@ def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0):
             "source_id": str(source),
             "source_name": SOURCE_NAME,
             "feature_keys": ["a", "b", "c"],
-            "exact_values": ["1152921504606846977", "0.000000000000000001", "3"],
-            "expected": ["1152921504606846976.75", "0.1", "0"],
+            "exact_values": ["1152921504606846977", "0.000000000000000001", "0.003"],
+            "expected": ["1152921504606846976.75", "0.1", "0.004"],
             "expected_origin": "aws_rcf",
             "feature_names": ["Счётчик", "Плотность", "Без вклада"],
             "attribution": [3, 1, 0],
@@ -268,12 +281,100 @@ def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0):
         "source_name": SOURCE_NAME,
         "detector_name": DETECTOR_NAME,
         "detectors": [str(identity) for identity in detector_ids],
+        "detector_names": detector_names,
         "findings": saved,
         "start": anchor.isoformat(),
         "stop": (anchor + timedelta(seconds=120)).isoformat(),
         "from": lower.isoformat().replace("+00:00", "Z"),
         "to": (upper + timedelta(microseconds=1)).isoformat().replace("+00:00", "Z"),
     }
+
+
+def seed_activity(session, actor, aggregate_id, *, large=False, close_values=False):
+    aggregate = session.get(Aggregate, aggregate_id)
+    schedule = session.get(AggregateSchedule, aggregate.schedule_id)
+    anchor = schedule.anchor_utc
+    unit = timedelta(seconds=schedule.duration_seconds)
+    model = asdict(ModelConfig(dimensions=2))
+    detector, regular_only = uuid4(), uuid4()
+    for identity, name, consumed in (
+        (detector, "Архив оценок", 6), (regular_only, "Детектор без находок", 0),
+    ):
+        session.add(Detector(id=identity, name=name, aggregate_id=aggregate.id, created_by=actor,
+            created_at=anchor, updated_at=anchor, config=model, config_hash=digest(model),
+            feature_keys=["a", "b"], feature_names=["Число событий", "Размер сообщения"],
+            rule_hash=aggregate.rule_hash, step_seconds=schedule.duration_seconds,
+            state="ready", execution_state="stopped", checkpoint={"private": True},
+            evaluation_start_index=0, consumed_index=consumed, evaluated_index=consumed))
+    session.flush()
+    for index in range(7):
+        left, right = anchor + index * unit, anchor + (index + 1) * unit
+        point_id = uuid4()
+        cleared = index in (5, 6)
+        session.add(AggregateClosure(origin_point_id=point_id, aggregate_id=aggregate.id,
+            schedule_id=schedule.id, source_identity=aggregate.source_identity, window_index=index,
+            start_utc=left, end_utc=right, origin="initial_history", time_basis="event_time",
+            snapshot_reference_at=right, closed_at=right, close_not_before_at=right,
+            payload_state="cleared" if cleared else "present", point_kind="working"))
+        session.flush()
+        if index == 4:
+            session.add(AggregateSnapshot(closure_id=point_id, metadata_json={"membership_count": 0}))
+        grade = 0.75 if index in (2, 6) else 0
+        confidence = 0.83 if grade else 0.61
+        before = [2**60 + 1, 2**60 + 2] if large else [25, 33]
+        actual_a = [*before, 45, None, None, 18, 37][index]
+        actual_b = [31, 24, 29, 30, 20, 31, 27][index]
+        expected = ["30", str(actual_b)] if grade else None
+        if close_values and index == 2:
+            actual_a = "0.003"
+            expected[0] = "0.004"
+        skipped = index == 3
+        features = [{"key": "a", "value": actual_a, "reason": "division_by_zero" if skipped else
+                     "no_values" if index == 4 else None}, {"key": "b", "value": actual_b}]
+        payload = {"start": left.isoformat(), "end": right.isoformat(), "secret": "never-public"}
+        if cleared:
+            payload["compacted"] = True
+        else:
+            payload.update(features=features, result={"grade": grade, "confidence": confidence,
+                "expected": expected, "expected_origin": "aws_rcf" if grade else None, "ml_input": [0, 1]},
+                zeroed_features=["a"] if index == 4 else [],
+                feature_error={"key": "a", "message": "В формуле произошло деление на ноль."} if skipped else None)
+        session.add(DetectorOutcome(id=uuid4(), detector_id=detector, working_point_id=point_id,
+            window_index=index, revision=0, kind="skipped" if skipped else "evaluated",
+            reason="feature_quality:a" if skipped else None, data=payload))
+        if index == 0:
+            session.add(DetectorOutcome(id=uuid4(), detector_id=regular_only, working_point_id=point_id,
+                window_index=index, revision=0, kind="evaluated", reason=None, data=payload))
+        if grade:
+            session.add(Finding(id=uuid4(), detector_id=detector, working_point_id=point_id,
+                created_at=right, data={**payload, "grade": grade, "confidence": confidence,
+                    "time_basis": "event_time", "detector_name": "Архив оценок",
+                    "feature_keys": ["a", "b"], "feature_names": ["Число событий", "Размер сообщения"],
+                    "exact_values": [str(actual_a), str(actual_b)], "expected": expected,
+                    "expected_origin": "aws_rcf", "attribution": [3, 1]}))
+    left, right = anchor + 7 * unit, anchor + 10 * unit
+    session.add(DetectorOutcome(id=uuid4(), detector_id=detector, working_point_id=None,
+        window_index=9, revision=0, kind="skipped", reason="intentional_archive",
+        data={"first_index": 7, "start": left.isoformat(), "end": right.isoformat()}))
+    return {"detector": str(detector), "regular_only": str(regular_only),
+            "start": anchor.isoformat(), "stop": (anchor + 7 * unit).isoformat()}
+
+
+def browser_activity(session, actor, source_id):
+    source = UUID(source_id)
+    anchor = (datetime.now(UTC) - timedelta(days=14)).replace(second=0, microsecond=0)
+    schedule, identity = uuid4(), uuid4()
+    rule = _browser_count_rule(["a", "b"], ["Число событий", "Размер сообщения"])
+    session.add(AggregateSchedule(id=schedule, source_identity=source, anchor_utc=anchor,
+        duration_seconds=600, next_index=10, semantic_basis="event_time", paused=True))
+    session.flush()
+    session.add(Aggregate(id=identity, schedule_id=schedule, name="Архив графика",
+        source_identity=source, source_name=SOURCE_NAME, source_type="kafka", rule=rule,
+        rule_hash=digest(rule), original_boundary=anchor.isoformat(), timezone="UTC", created_at=anchor,
+        created_by=actor, request_key=str(identity), request_hash="b" * 64, state="archived",
+        semantic_basis="event_time", execution_mode="current"))
+    session.flush()
+    return seed_activity(session, actor, identity, close_values=True)
 
 
 def main():
@@ -298,7 +399,8 @@ def main():
                     password_hash=hash_password(os.environ["BROWSER_PASSWORD"]),
                 )
             )
-            config = seed_findings(session, actor, extra_sources=51)
+            config = seed_findings(session, actor, extra_sources=51, browser=True)
+            config["activity"] = browser_activity(session, actor, config["source"])
         print(json.dumps({**config, "guest": guest}))
     finally:
         database.dispose()

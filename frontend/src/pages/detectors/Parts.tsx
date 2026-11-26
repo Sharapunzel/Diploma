@@ -1,46 +1,20 @@
 import { Alert, Button, Tooltip } from "antd";
-import { InfoCircleOutlined } from "@ant-design/icons";
+import { FieldHelp } from "../../shared/ui/FieldHelp";
 import styles from "./Detectors.module.css";
 import { ApiError } from "../../app/api/client";
 import { exact } from "../../app/api/aggregateJson";
-import type { DetectorWindow } from "../../app/api/detectors";
+import type { DetectorWindow, HistoryWarning } from "../../app/api/detectors";
 import { AppRequestError } from "../../app/ui/AppRequestError";
 import { displayTime } from "../../features/aggregates/time";
+import { completenessMessage } from "../../features/aggregates/labels";
 import { reasonText } from "../../features/detectors/labels";
 import type { CommandStore } from "../../features/detectors/Workspace";
 import { observer } from "mobx-react-lite";
-export function FieldHelp({ label, text }: { label: string; text: string }) {
-  return (
-    <Tooltip
-      title={text}
-      trigger={["hover", "focus"]}
-      color="var(--color-surface-solid)"
-      styles={{
-        body: {
-          color: "var(--color-text)",
-          border: "1px solid var(--color-border)",
-        },
-      }}
-    >
-      <button
-        type="button"
-        className={styles.infoButton}
-        aria-label={`Справка: ${label}`}
-        onClick={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-        }}
-      >
-        <InfoCircleOutlined aria-hidden="true" />
-      </button>
-    </Tooltip>
-  );
-}
 export function FieldLabel({ label, help }: { label: string; help: string }) {
   return (
     <span className={styles.inline}>
       {label}
-      <FieldHelp label={label} text={help} />
+      <FieldHelp name={label} text={help} />
     </span>
   );
 }
@@ -78,31 +52,43 @@ export function DetectorError({
 }) {
   const e = error instanceof ApiError ? error : null;
   const message =
-    e?.code === "aggregate_time_semantics_retired"
-      ? "Прежний расчёт остановлен. Создайте копию агрегата с событийным временем и отдельный детектор. Прежняя история и модель сохранены."
-      : e?.code === "cleanup_in_progress"
-        ? "История агрегата очищается. Дождитесь завершения в карточке агрегата и обновите состояние перед новым действием."
-        : e?.code === "idempotency_conflict"
-          ? "Ключ команды уже связан с другим действием. Обновите состояние и обратитесь к администратору."
-          : e?.status === 401
-            ? "Сессия завершена. Войдите снова."
-            : e?.status === 403
-              ? "Нет разрешения на действие или проверка сессии не пройдена. Обновите сессию и повторите действие вручную."
-              : e?.status === 404
-                ? "Детектор или агрегат не найден. Вернитесь к списку."
-                : e?.status === 409
-                  ? "Состояние изменилось. Обновите карточку перед новым действием."
-                  : e?.status === 422
-                    ? "Проверьте поля формы и совместимость шага с агрегатом."
-                    : e?.status === 503
-                      ? "Сервис временно недоступен. Обновите состояние перед ручным повтором."
-                      : undefined;
+    e?.code === "detector_create_key_retired"
+      ? "Созданный этой командой детектор уже удалён. Если нужна новая модель, отправьте форму заново."
+      : e?.code === "aggregate_time_semantics_retired"
+        ? "Прежний расчёт остановлен. Создайте копию агрегата с событийным временем и отдельный детектор. Прежняя история и модель сохранены."
+        : e?.code === "cleanup_in_progress"
+          ? "История агрегата очищается. Дождитесь завершения в карточке агрегата и обновите состояние перед новым действием."
+          : e?.code === "idempotency_conflict"
+            ? "Ключ команды уже связан с другим действием. Обновите состояние и обратитесь к администратору."
+            : e?.status === 401
+              ? "Сессия завершена. Войдите снова."
+              : e?.status === 403
+                ? "Нет разрешения на действие или проверка сессии не пройдена. Обновите сессию и повторите действие вручную."
+                : e?.status === 404
+                  ? "Детектор или агрегат не найден. Вернитесь к списку."
+                  : e?.status === 409
+                    ? "Состояние изменилось. Обновите карточку перед новым действием."
+                    : e?.status === 422
+                      ? "Проверьте поля формы и совместимость шага с агрегатом."
+                      : e?.status === 503
+                        ? "Сервис временно недоступен. Обновите состояние перед ручным повтором."
+                        : undefined;
   return <AppRequestError error={error} message={message} onRetry={onRetry} />;
 }
 export const CommandFeedback = observer(
-  ({ store }: { store: CommandStore }) => (
+  ({
+    store,
+    showSuccess = true,
+    onSettled,
+    onRead,
+  }: {
+    store: CommandStore;
+    showSuccess?: boolean;
+    onSettled?: () => void;
+    onRead?: () => void;
+  }) => (
     <>
-      {store.success && (
+      {showSuccess && store.success && (
         <Alert type="success" role="status" message={store.success} />
       )}
       {store.error !== null && <DetectorError error={store.error} />}
@@ -114,13 +100,21 @@ export const CommandFeedback = observer(
           description={
             <>
               <p>
-                Исходные данные и ключ сохранены. Автоматического повтора нет.
+                {store.intent?.action === "delete"
+                  ? "Повтор удаления безопасен и относится к тому же детектору."
+                  : "Исходные данные и ключ сохранены. Автоматического повтора нет."}
               </p>
-              <Button loading={store.busy} onClick={() => void store.retry()}>
+              <Button
+                loading={store.busy}
+                onClick={() => void store.retry().then(onSettled)}
+              >
                 Повторить исходную команду
               </Button>
-              {store.id && (
-                <Button onClick={() => void store.load()}>
+              {store.id && store.intent?.action !== "delete" && (
+                <Button
+                  disabled={store.busy}
+                  onClick={() => void store.load().then(onRead)}
+                >
                   Прочитать текущее состояние
                 </Button>
               )}
@@ -131,7 +125,7 @@ export const CommandFeedback = observer(
       {store.readError !== null && (
         <DetectorError
           error={store.readError}
-          onRetry={() => void store.load()}
+          onRetry={() => void store.load().then(onRead)}
         />
       )}
       {store.outcome === "confirmed" &&
@@ -184,6 +178,7 @@ export function WindowView({
             initial_history: "Начальная история",
             online: "Онлайн",
             legacy: "Прежний сохранённый результат",
+            intentional_archive: "Пропуск при архивировании",
           }[value.origin]
         }
       </dd>
@@ -208,9 +203,67 @@ export function WindowView({
       {value.reason && (
         <>
           <dt>Причина</dt>
-          <dd>{reasonText(value.reason, "history")}</dd>
+          <dd>
+            {value.reason.code === "history_quality"
+              ? value.reason.message
+              : reasonText(value.reason, "history")}
+          </dd>
+        </>
+      )}
+      {value.completeness_reason && (
+        <>
+          <dt>Неполнота исходных событий</dt>
+          <dd>
+            {completenessMessage(value.completeness_reason)}.
+            {value.kind === "evaluated" &&
+              " При сбое сбора часть событий могла не попасть в снимок."}
+          </dd>
+        </>
+      )}
+      {!!value.zeroed_features?.length && (
+        <>
+          <dt>Ноль вместо отсутствующих значений</dt>
+          <dd>{value.zeroed_features.join(", ")}</dd>
         </>
       )}
     </dl>
+  );
+}
+
+export function WarmupWarnings({
+  warnings,
+  zone,
+}: {
+  warnings?: HistoryWarning[];
+  zone: string;
+}) {
+  if (!warnings?.length) return null;
+  const time = new Intl.DateTimeFormat("ru-RU", {
+    timeZone: zone,
+    dateStyle: "short",
+    timeStyle: "medium",
+  });
+  return (
+    <details>
+      <summary>
+        Неполные окна с пригодными значениями ·{" "}
+        {warnings.length.toLocaleString("ru-RU")}
+      </summary>
+      <p>При сбое сбора часть событий могла не попасть в снимок.</p>
+      <ul aria-label={`Окна с предупреждениями, ${zone}`}>
+        {warnings.map((warning) => (
+          <li key={warning.start_utc}>
+            <time dateTime={warning.start_utc}>
+              {time.format(new Date(warning.start_utc))}
+            </time>{" "}
+            —{" "}
+            <time dateTime={warning.end_utc}>
+              {time.format(new Date(warning.end_utc))}
+            </time>
+            . {warning.reasons.map(completenessMessage).join(". ")}.
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }

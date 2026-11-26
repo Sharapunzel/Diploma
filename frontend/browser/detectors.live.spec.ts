@@ -74,6 +74,8 @@ async function create(
   aggregateName = "Браузерный агрегат",
   sample = "8",
   expectedSource = config.source,
+  evaluationMode: "now" | "after_warmup" = "now",
+  includeEmptyWindows = false,
 ) {
   await page.goto("/detectors/new");
   const combo = page.getByRole("combobox", { name: "Активный агрегат" });
@@ -107,6 +109,10 @@ async function create(
     page.getByRole("region", { name: "Выбранный агрегат" }),
   ).toContainText(aggregateName);
   await page.getByLabel("Имя детектора", { exact: true }).fill(name);
+  if (includeEmptyWindows)
+    await page
+      .getByRole("checkbox", { name: "Учитывать периоды без событий" })
+      .check();
   if (accelerated) {
     await page.getByText("Ускоренный прогрев", { exact: true }).click();
     await page.getByLabel("Шаг прогрева, секунды", { exact: true }).fill("1");
@@ -115,6 +121,8 @@ async function create(
   await page.getByLabel("Число деревьев", { exact: true }).fill("20");
   await page.getByLabel("Размер выборки", { exact: true }).fill(sample);
   await page.getByLabel("Порог начала оценки", { exact: true }).fill(sample);
+  if (evaluationMode === "now")
+    await page.getByRole("radio", { name: "Сейчас", exact: true }).check();
   await page
     .getByRole("button", { name: "Создать без запуска", exact: true })
     .click();
@@ -123,6 +131,8 @@ async function create(
   const saved = await card(page, created);
   expect(saved.aggregate_id).toBe(chosen.id);
   expect(saved.source_id).toBe(chosen.source_id);
+  expect(saved.evaluation_mode).toBe(evaluationMode);
+  expect(saved.include_empty_windows).toBe(includeEmptyWindows);
   return created;
 }
 async function card(page: Page, id: string, budget?: Deadline) {
@@ -161,18 +171,28 @@ test("real creation, ordinary warmup, durable stop/resume and independent models
   await login(page);
   const ordinary = await create(page, "Обычный браузерный детектор");
   expect((await card(page, ordinary)).execution_state).toBe("created");
-  await page.reload();
-  await expect(
-    page.getByRole("button", { name: "Запустить", exact: true }),
-  ).toBeVisible();
-  await page.getByRole("button", { name: "Запустить", exact: true }).click();
+  await page.goto("/detectors");
+  const ordinaryRow = page.getByRole("row").filter({
+    has: page.getByRole("link", {
+      name: "Обычный браузерный детектор",
+      exact: true,
+    }),
+  });
+  await ordinaryRow
+    .getByRole("button", { name: "Запустить", exact: true })
+    .click();
   await expect
     .poll(async () => (await card(page, ordinary)).execution_state, {
       timeout: 45_000,
     })
     .toBe("running");
+  await ordinaryRow
+    .getByRole("link", { name: "Обычный браузерный детектор", exact: true })
+    .click();
   await expect(
-    page.getByText("Исполнение разрешено", { exact: true }),
+    page
+      .getByRole("region", { name: "Статус" })
+      .getByText("Оценка окон", { exact: true }),
   ).toBeVisible({ timeout: 10_000 });
   for (const [scheme, width] of [
     ["light", 1280],
@@ -232,13 +252,19 @@ test("real creation, ordinary warmup, durable stop/resume and independent models
   const stopped = await card(page, accelerated);
   const cutoff = stopped.warmup.cutoff;
   const consumed = stopped.last_consumed;
-  // Wait for actual ready aggregate points, rather than assuming elapsed time is evidence.
+  // Before the first evaluation, the warmup cutoff can precede the evaluation grid.
+  const backlogAfter = Date.parse(
+    consumed?.end_utc ?? stopped.first_evaluation_start_utc,
+  );
+  expect(Number.isFinite(backlogAfter)).toBe(true);
+  // Wait for ready points that the resumed detector can actually consume.
   await expect
     .poll(
       async () => {
         const r = await page.request.get(
           `/api/v1/aggregates/${config.aggregate}/points?limit=50&offset=0`,
         );
+        expect(r.ok()).toBeTruthy();
         return (await r.json()).items.filter(
           (p: {
             kind: string;
@@ -251,7 +277,7 @@ test("real creation, ordinary warmup, durable stop/resume and independent models
             p.time_basis === "event_time" &&
             p.origin === "online" &&
             p.completeness === "complete" &&
-            p.end_utc > (consumed?.end_utc ?? cutoff),
+            Date.parse(p.end_utc) > backlogAfter,
         ).length;
       },
       { timeout: 30_000 },
@@ -259,17 +285,30 @@ test("real creation, ordinary warmup, durable stop/resume and independent models
     .toBeGreaterThan(1);
   expect((await card(page, accelerated)).last_consumed).toEqual(consumed);
   expect((await card(page, ordinary)).execution_state).toBe("running");
-  await page.getByRole("button", { name: "Запустить", exact: true }).click();
+  await page.goto("/detectors");
+  const secondRow = page.getByRole("row").filter({
+    has: page.getByRole("link", {
+      name: "Второй независимый детектор",
+      exact: true,
+    }),
+  });
+  await secondRow
+    .getByRole("button", { name: "Возобновить", exact: true })
+    .click();
   await expect
     .poll(async () => (await card(page, accelerated)).execution_state, {
       timeout: 30_000,
     })
     .toBe("running");
   await expect
-    .poll(async () => (await card(page, accelerated)).last_consumed?.end_utc, {
-      timeout: 30_000,
-    })
-    .not.toBe(consumed?.end_utc);
+    .poll(
+      async () =>
+        Date.parse(
+          (await card(page, accelerated)).last_consumed?.end_utc ?? "",
+        ),
+      { timeout: 30_000 },
+    )
+    .toBeGreaterThan(backlogAfter);
   const resumed = await card(page, accelerated);
   expect(resumed.warmup.cutoff).toBe(cutoff);
   expect(resumed.recovery.reason).toBe("manual_resume");
@@ -281,6 +320,66 @@ test("real creation, ordinary warmup, durable stop/resume and independent models
       exact: true,
     }),
   ).toBeVisible();
+  await page.setViewportSize({ width: 1580, height: 980 });
+  await page.screenshot({
+    path: test.info().outputPath("detector-list.png"),
+    fullPage: true,
+    animations: "disabled",
+  });
+  await secondRow
+    .getByRole("button", { name: "Остановить", exact: true })
+    .click();
+  const stopConfirmation = page.getByRole("dialog", {
+    name: "Остановить детектор?",
+  });
+  // Wait for the list to reconcile the stop before sending another command.
+  const listAfterStop = page.waitForResponse(
+    (response) =>
+      response.request().method() === "GET" &&
+      new URL(response.url()).pathname === "/api/v1/detectors",
+  );
+  await stopConfirmation
+    .getByRole("button", { name: "Остановить", exact: true })
+    .click();
+  const stoppedList = await listAfterStop;
+  expect(stoppedList.ok()).toBe(true);
+  expect((await stoppedList.json()).items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: accelerated, execution_state: "stopped" }),
+    ]),
+  );
+  await expect(stopConfirmation).toBeHidden();
+  await expect(
+    secondRow.getByRole("button", { name: "Возобновить", exact: true }),
+  ).toBeEnabled();
+  await secondRow.getByRole("button", { name: "Удалить детектор" }).click();
+  const deletion = page.getByRole("dialog", { name: "Удалить детектор?" });
+  await expect(deletion).toContainText("Второй независимый детектор");
+  await expect(deletion).toContainText("Найденные аномалии останутся");
+  await deletion.getByRole("button", { name: "Отмена", exact: true }).click();
+  await expect(deletion).toBeHidden();
+  expect((await card(page, accelerated)).execution_state).toBe("stopped");
+  await secondRow.getByRole("button", { name: "Удалить детектор" }).click();
+  // A leaving Ant Design loading icon can still contribute to the button's name.
+  const confirmDeletion = deletion
+    .getByRole("button")
+    .filter({ hasText: /^Удалить$/ });
+  await expect(confirmDeletion).toBeEnabled();
+  const removed = page.waitForResponse(
+    (response) =>
+      response.request().method() === "DELETE" &&
+      new URL(response.url()).pathname === `/api/v1/detectors/${accelerated}`,
+  );
+  await confirmDeletion.click();
+  expect((await removed).status()).toBe(204);
+  await expect(secondRow).toHaveCount(0);
+  expect(
+    (await page.request.get(`/api/v1/detectors/${accelerated}`)).status(),
+  ).toBe(404);
+  expect((await card(page, ordinary)).execution_state).toBe("running");
+  expect(
+    (await page.request.get(`/api/v1/aggregates/${config.aggregate}`)).ok(),
+  ).toBeTruthy();
   await page.reload();
   await expect(
     page.getByRole("link", {
@@ -402,6 +501,8 @@ test("insufficient history stays failed until a new explicit start", async ({
     false,
     "Новая история браузера",
     "8",
+    config.source,
+    "after_warmup",
   );
   await page.getByRole("button", { name: "Запустить", exact: true }).click();
   await expect
@@ -954,7 +1055,13 @@ test("automatic history collection preserves reserve, both real warmups and a st
         timeout: budget.remaining(),
       });
       await page
-        .getByRole("button", { name: "Запустить", exact: true })
+        .getByRole("button", {
+          name:
+            (await card(page, identity, budget)).execution_state === "stopped"
+              ? "Возобновить"
+              : "Запустить",
+          exact: true,
+        })
         .click({ timeout: budget.remaining() });
       await expect
         .poll(
@@ -1007,6 +1114,30 @@ test("automatic history collection preserves reserve, both real warmups and a st
     exact: true,
   });
   await expect(panel).toBeVisible();
+  const autoCleanupSwitch = panel.getByRole("switch", {
+    name: "Автоматическая очистка",
+  });
+  expect((await aggregateCard()).auto_cleanup.enabled).toBe(false);
+  await expect(autoCleanupSwitch).not.toBeChecked();
+  await autoCleanupSwitch.click();
+  await expect(autoCleanupSwitch).toBeChecked();
+  await expect(panel).toContainText("Автоочистка ждёт работающего детектора");
+  expect(await oldPointStatus()).toBe(200);
+  // Clock jumps close windows without new events; both models must evaluate them.
+  const includeEmptyWindows = true;
+  const ordinary = await create(
+    page,
+    "Автоистория — обычная модель",
+    false,
+    "Автоматическая история браузера",
+    "256",
+    auto.source,
+    "after_warmup",
+    includeEmptyWindows,
+  );
+  expect(await oldPointStatus()).toBe(200);
+  await start(ordinary);
+  await page.goto(`/aggregates/${auto.aggregate}`);
   // The new auto scenario includes the normal physical 60s maintenance cadence
   // and up to 20s for its bounded work; the poll still returns as soon as GC does.
   await expect.poll(oldPointStatus, { timeout: 80_000 }).toBe(410);
@@ -1022,18 +1153,14 @@ test("automatic history collection preserves reserve, both real warmups and a st
   await page.reload();
   await expect(panel).toContainText("Автоматически очищено точек");
   expect(await oldPointStatus()).toBe(410);
+  const firstIndex = auto.seed_windows;
+  const firstStart = Date.parse(auto.clock_at);
+  expect(collected.next_index).toBe(firstIndex);
 
   // A 512-input warmup uses the policy's actual retained reserve, rather than
   // proving only an eight-input model on an otherwise untested large history.
-  const ordinary = await create(
-    page,
-    "Автоистория — обычная модель",
-    false,
-    "Автоматическая история браузера",
-    "256",
-    auto.source,
-  );
-  await start(ordinary);
+  // Anchor both models on the last retained window, because the aggregate's
+  // controlled clock is independent of real command acceptance time.
   const ordinaryWarm = await card(page, ordinary);
   expect(ordinaryWarm.warmup.eligible_windows).toBeGreaterThanOrEqual(512);
   expect(ordinaryWarm.accelerated_used).toBe(false);
@@ -1044,26 +1171,43 @@ test("automatic history collection preserves reserve, both real warmups and a st
     "Автоматическая история браузера",
     "256",
     auto.source,
+    "after_warmup",
+    includeEmptyWindows,
   );
   await start(accelerated);
   const acceleratedWarm = await card(page, accelerated);
   expect(acceleratedWarm.warmup.eligible_windows).toBeGreaterThanOrEqual(512);
   expect(acceleratedWarm.accelerated_used).toBe(true);
+  for (const trained of [ordinaryWarm, acceleratedWarm]) {
+    expect(firstStart).toBe(
+      Date.parse(auto.anchor) + firstIndex * trained.duration_seconds * 1000,
+    );
+    expect(Date.parse(trained.warmup.cutoff)).toBe(firstStart);
+    expect(Date.parse(trained.first_evaluation_start_utc)).toBe(firstStart);
+    expect(trained.last_consumed).toBeNull();
+    expect(trained.last_evaluated).toBeNull();
+  }
 
   advanceClock(new Date(Date.parse(auto.clock_at) + 4000).toISOString());
   await expect
     .poll(
-      async () => (await card(page, ordinary)).last_evaluated?.index ?? -1,
+      async () =>
+        Promise.all(
+          [ordinary, accelerated].map(
+            async (identity) =>
+              (await card(page, identity)).last_evaluated?.index ?? -1,
+          ),
+        ),
       {
         timeout: 30_000,
       },
     )
-    .toBeGreaterThanOrEqual(520);
+    .toEqual([firstIndex, firstIndex]);
   await stop(ordinary);
   const stopped = await card(page, ordinary);
   expect(stopped.last_consumed.kind).toBe("evaluated");
   const consumed = stopped.last_consumed.index;
-  expect(consumed).toBe(520);
+  expect(consumed).toBe(firstIndex);
   const lastIndex = consumed + 520;
   // Index10 is safely inside B512 at L520 and becomes an early GC candidate
   // after the jump. Observing this selected point exercises real background
@@ -1285,6 +1429,7 @@ test("automatic history collection preserves reserve, both real warmups and a st
         resumed.last_consumed.index + 1,
       );
       expect(resumed.warmup.cutoff).toBe(stopped.warmup.cutoff);
+      expect(Date.parse(resumed.first_evaluation_start_utc)).toBe(firstStart);
       expect(resumed.recovery.reason).toBe("manual_resume");
       expect(resumed.accelerated_used).toBe(false);
       await expect
@@ -1302,6 +1447,9 @@ test("automatic history collection preserves reserve, both real warmups and a st
         .toBe(lastIndex);
       const independentlyRunning = await card(page, accelerated, resume);
       expect(independentlyRunning.execution_state).toBe("running");
+      expect(Date.parse(independentlyRunning.first_evaluation_start_utc)).toBe(
+        firstStart,
+      );
       expect(independentlyRunning.accelerated_used).toBe(true);
     });
     phaseReport("resume", "complete", resume, resumedIndices);

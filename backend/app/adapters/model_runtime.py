@@ -99,11 +99,9 @@ class ModelRuntime:
             if set(response) != {"id", "action", "response", "timings"}:
                 raise DetectionError("model_process_failed")
             result = response["response"]
-            if not (set(result) in ({"checkpoint"}, {"result", "checkpoint"},
-                                   {"error"}, {"numeric_error", "coordinate"})):
-                raise DetectionError("model_process_failed")
-            expected = {"checkpoint"} if request["action"] == "warmup" else {"result", "checkpoint"}
-            if "error" not in result and "numeric_error" not in result and set(result) != expected:
+            expected = {"warmup": {"checkpoint"}, "advance": {"result", "checkpoint"},
+                        "score": {"result"}}.get(request["action"])
+            if expected is None or set(result) not in (expected, {"error"}, {"numeric_error", "coordinate"}):
                 raise DetectionError("model_process_failed")
             timings = response.get("timings")
             if (not isinstance(timings, dict) or not set(timings) <= {

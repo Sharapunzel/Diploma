@@ -21,7 +21,7 @@ from app.services.implementations.detector_history import input_snapshot
 from app.services.implementations.detectors import DetectorService
 
 
-def working_case():
+def working_case(evaluation_mode):
     anchor = datetime(2026, 11, 17, tzinfo=UTC)
     checkpoint = {"body": {"updates": 70}, "unchanged": "checkpoint"}
     context = {"now": anchor + timedelta(seconds=100),
@@ -30,6 +30,7 @@ def working_case():
             "execution_generation": 1, "paused": False, "active_cleanup_id": None},
         "detector": {"id": uuid4(), "execution_state": "running", "state": "ready",
             "checkpoint": checkpoint, "consumed_index": 10, "evaluation_start_index": 10,
+            "evaluation_mode": evaluation_mode,
             "revision": 4, "config_hash": "immutable", "execution_generation": 1,
             "start_request_id": None, "active_attempt_id": None}}
     point = {"id": uuid4(), "window_index": 11,
@@ -46,13 +47,18 @@ def working_case():
     return api, context, point
 
 
-def test_working_uncomputed_is_consumed_without_restoring_or_mutating_the_model():
-    api, context, point = working_case()
+@pytest.mark.parametrize("evaluation_mode", ["legacy", "after_warmup"])
+def test_working_uncomputed_is_consumed_without_restoring_or_mutating_the_model(evaluation_mode):
+    api, context, point = working_case(evaluation_mode)
     checkpoint = deepcopy(context["detector"]["checkpoint"])
     result = api.advance_one(context["detector"]["id"])
     assert result == {"state": "skipped", "reason": "execution_budget_exceeded",
         "point_id": point["id"], "finding": None}
     assert api.models.mock_calls == []
+    schedule = context["schedule"]
+    api.repository.next_working_point.assert_called_once_with(
+        schedule["id"], 10, 10, exact=evaluation_mode != "legacy",
+    )
     _, saved_point, saved_checkpoint, outcome, finding = api.repository.save_transition.call_args.args
     assert saved_point is point and saved_checkpoint == checkpoint
     assert outcome["kind"] == "skipped" and outcome["reason"] == "execution_budget_exceeded"
@@ -63,8 +69,9 @@ def test_working_uncomputed_is_consumed_without_restoring_or_mutating_the_model(
 
 
 @pytest.mark.parametrize("cancel", ["pause", "generation", "archive"])
-def test_working_uncomputed_still_obeys_the_final_lifecycle_fence(cancel):
-    api, context, _ = working_case()
+@pytest.mark.parametrize("evaluation_mode", ["legacy", "after_warmup"])
+def test_working_uncomputed_still_obeys_the_final_lifecycle_fence(cancel, evaluation_mode):
+    api, context, _ = working_case(evaluation_mode)
     current = api.repository.lock_context.return_value
     if cancel == "pause":
         current["schedule"]["paused"] = True

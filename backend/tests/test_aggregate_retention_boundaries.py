@@ -15,7 +15,13 @@ from checkpoint_fixtures import checkpoint_body
 from fastapi.testclient import TestClient
 from sqlalchemy import JSON, Text, delete, event, func, null, select, text, update
 from sqlalchemy.exc import DBAPIError
-from test_aggregate_retention import history, maintain, read_state, settle
+from test_aggregate_retention import (
+    attach_running_checkpoint,
+    history,
+    maintain,
+    read_state,
+    settle,
+)
 from test_aggregate_retention_races import storage_attempt
 from test_event_time_pipeline import context, migrated
 
@@ -149,9 +155,26 @@ def assert_http_cleared(response, point_id):
     assert datetime.fromisoformat(body["details"]["cleared_at"]).utcoffset() == timedelta(0)
 
 
+def test_http_auto_cleanup_setting_can_be_read_back(context, http_lookup_client):
+    card, _ = history(context, count=1)
+    client = http_lookup_client
+    path = f"/api/v1/aggregates/{card.id}"
+    session = client.get("/api/v1/auth/session").json()
+    headers = {"X-CSRF-Token": session["csrf_token"]}
+    assert client.get(path).json()["auto_cleanup"]["enabled"] is False
+    for enabled, reason in [
+        (True, "auto_cleanup_waiting_for_detector"),
+        (False, "auto_cleanup_disabled"),
+    ]:
+        response = client.patch(f"{path}/auto-cleanup", json={"enabled": enabled}, headers=headers)
+        assert response.status_code == 200, response.text
+        actual = client.get(path).json()["auto_cleanup"]
+        assert actual["enabled"] is enabled and actual["block_reason"] == reason
+
+
 def test_http_automatic_clear_returns_410_with_metadata_and_keeps_other_lookup_statuses(context, http_lookup_client):
     client = http_lookup_client
-    card, ids = history(context)
+    card, ids = history(context, automatic=True)
     base = f"/api/v1/aggregates/{card.id}/points"
     old = client.get(f"{base}/{ids[0]}")
     assert old.status_code == 200, old.text
@@ -176,7 +199,7 @@ def test_http_automatic_clear_returns_410_with_metadata_and_keeps_other_lookup_s
 def test_http_lookup_during_automatic_clear_never_combines_present_closure_with_missing_payload(context, http_lookup_client, monkeypatch, lookup):
     db, _, _, _ = context
     client = http_lookup_client
-    card, ids = history(context)
+    card, ids = history(context, automatic=True)
     base = f"/api/v1/aggregates/{card.id}/points"
     path = f"{base}/{ids[0]}" if lookup == "id" else f"{base}/by-index/0"
     before = client.get(path)
@@ -214,7 +237,7 @@ def test_http_lookup_during_automatic_clear_never_combines_present_closure_with_
 
 def test_browser_auto_facts_preserves_outer_rr_and_timeout_during_automatic_clear(context, http_lookup_client, monkeypatch):
     db, _, _, _ = context
-    card, ids = history(context, count=513)
+    card, ids = history(context, count=513, automatic=True)
     base = f"/api/v1/aggregates/{card.id}/points"
     before = http_lookup_client.get(f"{base}/{ids[0]}")
     assert before.status_code == 200, before.text
@@ -276,7 +299,7 @@ def claim_only(context, card, monkeypatch):
 
 def test_transport_preflight_fails_closed_before_any_dependency_headers(context, monkeypatch):
     db, catalog, _, _ = context
-    card, _ = history(context)
+    card, _ = history(context, automatic=True)
     with db.session_factory() as session:
         api = build_aggregate_service(session, catalog)
 
@@ -350,6 +373,7 @@ def transport_models(context, kinds, *, count=16, retained_bytes=128):
                     "rule_hash": model.rule_hash}, config)
                 model.checkpoint = {"body": body, "sha256": digest(body)} if kind == "checkpoint" else {}
                 model.state, model.evaluation_start_index, model.consumed_index = "ready", 0, 15
+                model.execution_state = "running"
             elif kind in {"sql_null", "json_null"}:
                 model.checkpoint = null() if kind == "sql_null" else JSON.NULL
                 model.state = "waiting"
@@ -457,8 +481,10 @@ def test_null_checkpoint_transport_keeps_frozen_attempt_and_rollback(context, mo
 
 
 def test_corrupt_present_checkpoint_does_not_fallback_to_valid_prepared_inputs(context):
-    db, _, _, _ = context
+    db, catalog, _, _ = context
     card, points, _, _ = transport_models(context, ["corrupt"], count=520)
+    with db.session_factory() as session:
+        build_aggregate_service(session, catalog).set_auto_cleanup(card.id, True)
     result = maintain(context, card.id)
     assert result["status"] == "protected" and result["reason"] == "protection_unavailable"
     state = read_state(context, card.id)
@@ -475,6 +501,7 @@ def test_checkpoint_attempt_headers_still_fence_revision_change_after_rr(context
     identity, attempt_id = models["checkpoint"], saved["checkpoint"]["id"]
     with db.session_factory() as session:
         api = build_aggregate_service(session, catalog)
+        api.set_auto_cleanup(card.id, True)
         original, crossed = api.repository.retention_headers, []
 
         def change_after_rr(aggregate_id, budget, lock=False):
@@ -502,7 +529,7 @@ def test_checkpoint_attempt_headers_still_fence_revision_change_after_rr(context
 @pytest.mark.parametrize("field", ["cleared_at", "clear_reason", "clear_policy_version"])
 def test_cleared_provenance_cannot_be_rewritten_even_with_fresh_authority(context, monkeypatch, field):
     db, _, _, _ = context
-    card, ids = history(context)
+    card, ids = history(context, automatic=True)
     claim_only(context, card, monkeypatch)
     with db.session_factory() as session:
         repo = SqlAlchemyAggregateRepository(session)
@@ -561,10 +588,13 @@ def test_active_attempt_delete_is_immediate_and_unlink_reinsert_cannot_hide_aba(
 @pytest.mark.parametrize("fail_then_retry", [False, True])
 def test_manual_fence_release_wakes_pending_auto_gc_atomically(context, monkeypatch, fail_then_retry):
     db, catalog, _, _ = context
-    card, ids = history(context, members=1)
+    card, ids = history(context, members=1, automatic=True)
     claim_only(context, card, monkeypatch)
     with db.session_factory() as session:
         api = build_aggregate_service(session, catalog)
+        running = session.scalar(select(Detector.id).where(
+            Detector.aggregate_id == card.id, Detector.execution_state == "running"))
+        build_detector_service(session, catalog).delete(running)
         receipt = api.aggregate_command(card.id, UUID(int=1), uuid4().hex, "cleanup", 518 if fail_then_retry else 519)
         operation_id = receipt.cleanup_operation_id
     result = maintain(context, card.id)
@@ -753,7 +783,7 @@ def test_missing_required_attempt_read_remains_fail_closed_and_keeps_identity_pi
 def test_corrupt_required_prepared_inputs_are_loaded_validated_and_never_release_source(
     context, monkeypatch
 ):
-    db, _, _, _ = context
+    db, catalog, _, _ = context
     card, points, _, saved = transport_models(context, ["corrupt_prepared"])
     attempt_id = saved["corrupt_prepared"]["id"]
     with db.session_factory() as session:
@@ -777,6 +807,8 @@ def test_corrupt_required_prepared_inputs_are_loaded_validated_and_never_release
                 lambda: None,
             )
         session.rollback()
+        build_aggregate_service(session, catalog).set_auto_cleanup(card.id, True)
+    attach_running_checkpoint(context, card, 16)
     result = maintain(context, card.id)
     assert result["status"] == "protected" and result["reason"] == "protection_unavailable"
     state = read_state(context, card.id)

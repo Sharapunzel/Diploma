@@ -17,6 +17,7 @@ class ExecutionOwner:
 
 
 REASONS = {
+    "empty_window_excluded": "Пустое окно исключено настройкой учёта периодов без событий.",
     "waiting_close_deadline": "Ожидание фиксированного срока закрытия текущего окна.",
     "aggregate_time_semantics_retired": "Прежний расчёт остановлен. Создайте новый событийный агрегат через копию и отдельный детектор.",
     "cleanup_in_progress": "Очистка истории агрегата ещё не завершена.",
@@ -36,11 +37,44 @@ REASONS = {
     "checkpoint_invalid": "Сохранённая модель повреждена или несовместима; новая модель не создаётся.",
     "history_insufficient": "Недостаточно пригодной истории для прогрева. Повторите запуск вручную после накопления данных.",
     "history_quality": "История содержит непригодные значения; проверьте качество признаков.",
+    "warmup_period_insufficient": "В выбранном периоде не помещается требуемый непрерывный ряд. Расширьте период или измените параметры прогрева.",
+    "warmup_canonical_coverage_missing": "В требуемой истории есть разрыв. Выберите период с непрерывным рядом рассчитанных окон.",
+    "warmup_history_cleaned": "Точка в требуемой истории уже очищена. Выберите доступный период прогрева.",
+    "warmup_history_pending": "Требуемые окна ещё не закрыты или не рассчитаны. Дождитесь расчёта или выберите доступный период.",
+    "warmup_membership_source_unavailable": "Состав перекрывающегося окна невозможно восстановить. Выберите другой период или обычный прогрев.",
+    "constant_history": "Все окна дают одинаковый набор значений. Выберите период, в котором значения меняются, или проверьте правило агрегата.",
+    "rcf_warmup_capacity": "Модель RCF не смогла завершить обучение при выбранном размере выборки. Создайте детектор с большей выборкой или другим периодом прогрева.",
+    "insufficient_actual_coverage": "Перекрывающиеся окна охватывают меньше восьми длительностей. Увеличьте охват истории.",
+    "evaluation_before_warmup": "Заданное начало оценок раньше фактического конца прогрева. Выберите более позднее время или другой период прогрева.",
+    "evaluation_in_future": "Выбранное начало оценок позже текущего серверного времени. Проверьте дату и часовой пояс.",
+    "invalid_evaluation_mode": "Выберите действующий способ начала оценок.",
+    "working_point_cleared": "Точка окна ранее очищена. Окно пропущено без оценки.",
+    "intentional_archive": "Расчёт окна намеренно пропущен при архивировании агрегата.",
     "warmup_window_uncomputed": "В истории есть не рассчитанное окно: недостаточно пригодной истории для прогрева.",
     "execution_budget_exceeded": "Окно не рассчитано: исчерпан временной бюджет. Модель пропустила его без обучения и оценки.",
     "resource_limit": "Превышен допустимый ресурсный бюджет.",
     "ownership_lost": "Координатор потерял владение; результат вычисления отменён.",
 }
+
+
+FEATURE_ERRORS = {
+    "division_by_zero": "В формуле произошло деление на ноль.",
+    "invalid_input_type": "Входное значение имеет неподходящий тип.",
+    "missing_operand": "В формуле отсутствует значение операнда.",
+    "non_numeric_operand": "В формулу поступило нечисловое значение.",
+    "non_finite_operand": "Вход формулы выходит за числовой диапазон.",
+    "non_finite_result": "Результат вычисления выходит за числовой диапазон.",
+    "invalid_clamp_bounds": "Нижняя граница ограничения выше верхней.",
+}
+
+
+def feature_error_info(reason, features):
+    if not reason or not reason.startswith("feature_quality:"):
+        return None
+    key = reason.removeprefix("feature_quality:")
+    feature = next((item for item in features if item.get("key") == key), {})
+    message = FEATURE_ERRORS.get(feature.get("reason"), "У признака нет корректного результата.")
+    return {"key": key, "message": message}
 
 
 def safe_reason(reason):
@@ -55,7 +89,8 @@ def safe_reason(reason):
         return "resource_limit"
     if value.startswith(("insufficient", "history_before", "warmup_history", "historical_time_basis", "legacy_coverage")):
         return "history_insufficient"
-    if value.startswith(("coverage:", "feature_", "float32_", "constant_history", "warmup_")):
+    if value.startswith(("coverage:", "feature_", "float32_", "non_numeric:", "non_finite:",
+                         "dimension_mismatch:", "constant_history", "warmup_")):
         return "history_quality"
     return "execution_failed"
 

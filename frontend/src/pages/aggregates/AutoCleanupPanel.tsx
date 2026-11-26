@@ -1,4 +1,4 @@
-import { Button } from "antd";
+import { Button, Switch } from "antd";
 import { observer } from "mobx-react-lite";
 import type { AutoCleanup } from "../../app/api/aggregates";
 import { exact, type Json } from "../../app/api/aggregateJson";
@@ -31,6 +31,9 @@ const explanations: Record<AutoCleanup["status"], string> = {
     "Пауза, архив, удаление или прежнее исполнение запрещают новые автоматические удаления. Уже принятые порции могут завершиться.",
 };
 const reasons: Record<string, string> = {
+  auto_cleanup_disabled: "Автоматическая очистка выключена.",
+  auto_cleanup_waiting_for_detector:
+    "Автоочистка ждёт работающего детектора с прогретой моделью.",
   retention_state_missing: "Служебное состояние хранения отсутствует.",
   aggregate_inactive:
     "Архивный или удалённый агрегат не получает новых автоматических удалений.",
@@ -68,7 +71,15 @@ function known(value: Json) {
   return value === null ? "неизвестно" : exact(value);
 }
 export const AutoCleanupPanel = observer(
-  ({ store, zone }: { store: CardStore; zone: string }) => {
+  ({
+    store,
+    zone,
+    canWrite,
+  }: {
+    store: CardStore;
+    zone: string;
+    canWrite: boolean;
+  }) => {
     const summary = store.card?.auto_cleanup;
     if (!summary) return null;
     return (
@@ -83,12 +94,34 @@ export const AutoCleanupPanel = observer(
           сохраняются. Глубину обычного хранения выбирать не требуется; ручная
           очистка — отдельное действие.
         </p>
-        <p>
-          {statuses[summary.status]}. {explanations[summary.status]}
-        </p>
-        {summary.reason && summary.reason !== "retention_state_missing" && (
-          <p>{reason(summary.reason)}</p>
+        <div className={styles.inlineField}>
+          <Switch
+            aria-label="Автоматическая очистка"
+            checked={summary.enabled ?? false}
+            disabled={
+              !canWrite ||
+              !store.canSetAutoCleanup ||
+              summary.reason === "retention_state_missing" ||
+              summary.enabled === undefined
+            }
+            loading={store.lifecycle.isPending("action")}
+            onChange={(enabled) => void store.setAutoCleanup(enabled)}
+          />
+          Автоматическая очистка
+        </div>
+        {summary.block_reason && (
+          <p role="status">{reason(summary.block_reason)}</p>
         )}
+        {(!summary.block_reason || summary.status === "compacting") && (
+          <p>
+            {statuses[summary.status]}. {explanations[summary.status]}
+          </p>
+        )}
+        {!summary.block_reason &&
+          summary.reason &&
+          summary.reason !== "retention_state_missing" && (
+            <p>{reason(summary.reason)}</p>
+          )}
         {summary.reason === "retention_state_missing" && (
           <p role="alert">
             Служебное состояние хранения отсутствует. Проверку и удаление нельзя

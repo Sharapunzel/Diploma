@@ -4,7 +4,12 @@ from datetime import timedelta
 
 from ...aggregation.event_time import warmup_indices
 from ...detection.contracts import DetectionError
-from ...detection.protection import attempt_bounds, checkpoint_boundary, prepared_boundary
+from ...detection.protection import (
+    checkpoint_boundary,
+    pending_warmup_boundary,
+    prepared_boundary,
+    unplanned_sparse_boundary,
+)
 
 
 class AggregateProtectionService:
@@ -42,14 +47,17 @@ class AggregateProtectionService:
                     if attempt:
                         stored = {key: getattr(schedule, key) for key in
                             ("anchor_utc", "duration_seconds", "online_start_index")}
-                        first, _last, online = attempt_bounds(detector, stored, attempt, budget.check)
                         if attempt["status"] == "prepared":
                             earliest = prepared_boundary(detector, stored, attempt, budget.check)
                             reason = "prepared_warmup_continuation"
                         elif attempt["status"] in {"preparing", "waiting"}:
-                            earliest, reason = min(first, online), "frozen_warmup"
+                            earliest = pending_warmup_boundary(detector, stored, attempt, budget.check)
+                            reason = "frozen_warmup"
                         else:
                             raise ValueError("checkpoint_missing_after_warmup")
+                    elif detector.get("allow_warmup_gaps", False):
+                        stored = {"anchor_utc": schedule.anchor_utc, "duration_seconds": schedule.duration_seconds}
+                        earliest, reason = unplanned_sparse_boundary(detector, stored, last), "planned_warmup"
                     else:
                         config = detector["config"]
                         plan = warmup_indices(last if last is not None else -1,

@@ -57,8 +57,8 @@ const fixture: FindingCard = {
     {
       key: "second",
       name: "Второй",
-      actual: "1",
-      expected: "0.000000000000001",
+      actual: "0.003",
+      expected: "0.004",
       attribution: 1,
     },
     {
@@ -104,7 +104,6 @@ function setup(
     throw new Error(`Unexpected findings request ${path}`);
   });
   stores.api.request = request as typeof stores.api.request;
-  const user = userEvent.setup();
   render(
     <StoresProvider stores={stores}>
       <MemoryRouter>
@@ -112,12 +111,12 @@ function setup(
       </MemoryRouter>
     </StoresProvider>,
   );
-  return { request, user };
+  return { request };
 }
 
 afterEach(cleanup);
 
-it("scales overlapping windows by duration and groups the time bases by detector", () => {
+it("groups windows by detector and explains the time basis on each window", async () => {
   const second = {
     ...fixture,
     id: source,
@@ -145,38 +144,32 @@ it("scales overlapping windows by duration and groups the time bases by detector
   );
   const items = [fixture, second, legacy];
   const { rerender } = render(chart(items));
-  expect(screen.getByRole("heading", { name: "Детекторы" })).toBeTruthy();
-  const legend = screen.getByRole("list", {
-    name: "Детекторы и основание времени",
-  });
-  const secondLegend = within(legend).getByText("Детектор Б").parentElement!;
-  expect(
-    within(secondLegend).getByText("Время события (ECS @timestamp)"),
-  ).toBeTruthy();
-  expect(
-    within(secondLegend).getByText("Время доступности данных"),
-  ).toBeTruthy();
-  fireEvent.click(
-    within(secondLegend).getByRole("button", {
-      name: "Справка: Время доступности данных",
-    }),
-  );
-  expect(screen.getByText(/Когда запись сохранилась/)).toBeTruthy();
+  expect(screen.queryByRole("heading", { name: "Детекторы" })).toBeNull();
+  expect(screen.getByText("Детектор Б")).toBeTruthy();
 
   const mark = (row: FindingRow) =>
     document.getElementById("finding-window-" + row.id)!;
   const first = mark(fixture);
   const middle = mark(second);
   const last = mark(legacy);
+  fireEvent.focus(last);
+  const tooltip = within(await screen.findByRole("tooltip"));
+  expect(tooltip.getByText("Время доступности данных")).toBeTruthy();
+  expect(tooltip.getByText(/Когда запись сохранилась/)).toBeTruthy();
+  fireEvent.blur(last);
   expect(first.getAttribute("aria-label")).not.toMatch(/:\d{2}\.\d+/);
   expect(first.style.width).toBe("40%");
   expect(middle.style.left).toBe("20%");
   expect(middle.style.width).toBe("80%");
   expect(last.style.left).toBe(middle.style.left);
   expect(last.style.width).toBe(middle.style.width);
-  expect(
-    new Set([first.style.top, middle.style.top, last.style.top]).size,
-  ).toBe(3);
+  expect(first.closest("[data-detector-track]")).not.toBe(
+    middle.closest("[data-detector-track]"),
+  );
+  expect(last.closest("[data-detector-track]")).toBe(
+    middle.closest("[data-detector-track]"),
+  );
+  expect(last.style.top).not.toBe(middle.style.top);
   const color = middle.style.backgroundColor;
   expect(color).not.toBe(first.style.backgroundColor);
   expect(color).toBe(last.style.backgroundColor);
@@ -190,8 +183,12 @@ it("scales overlapping windows by duration and groups the time bases by detector
       { ...second, detector_name: fixture.detector_name },
     ]),
   );
-  expect(within(legend).getAllByText(fixture.detector_name!)).toHaveLength(2);
-  expect(legend.textContent).not.toContain(source);
+  expect(
+    screen.getByText(`${fixture.detector_name} · ${id.slice(-8)}`),
+  ).toBeTruthy();
+  expect(
+    screen.getByText(`${fixture.detector_name} · ${source.slice(-8)}`),
+  ).toBeTruthy();
 });
 
 it("shows bare names and explains rows without special evaluation flags", async () => {
@@ -265,14 +262,39 @@ it("jumps to the finding on another table page and back to its window", async ()
   expect(
     screen.getByTitle("2").classList.contains("ant-pagination-item-active"),
   ).toBe(true);
-  const link = await within(table).findByRole("button", {
-    name: fixture.detector_name!,
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(within(table).getByRole("button", { name: "На графике" }));
+    expect(
+      screen.getByTitle("2").classList.contains("ant-pagination-item-active"),
+    ).toBe(true);
+    expect(column.getAttribute("data-highlighted")).toBe("true");
+    expect(document.activeElement).toBe(column);
+    act(() => vi.advanceTimersByTime(1999));
+    expect(column.getAttribute("data-highlighted")).toBe("true");
+    act(() => vi.advanceTimersByTime(1));
+    expect(column.getAttribute("data-highlighted")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("shows saved exact feature values and diagnostic details in a finding", async () => {
+  await act(async () => {
+    setup(fixture, false);
   });
-  fireEvent.click(link);
+  await act(async () => {
+    fireEvent.click(
+      screen.getByRole("button", { name: fixture.detector_name! }),
+    );
+  });
   const dialog = await screen.findByRole("dialog", {
     name: "Подробности находки",
   });
   expect(await within(dialog).findByText("1152921504606846977")).toBeTruthy();
+  expect(within(dialog).getByText("1152921504606846976,75")).toBeTruthy();
+  expect(within(dialog).getByText("0,003", { exact: true })).toBeTruthy();
+  expect(within(dialog).getByText("0,004", { exact: true })).toBeTruthy();
   expect(
     within(dialog)
       .getAllByRole("heading")
@@ -285,7 +307,6 @@ it("jumps to the finding on another table page and back to its window", async ()
     expect.stringMatching(/^Как получена находка/),
     expect.stringMatching(/^Исходные события/),
   ]);
-  expect(within(dialog).getByText("1152921504606846976.75")).toBeTruthy();
   expect(within(dialog).getByText("Запоздалая оценка")).toBeTruthy();
   const flow = within(dialog).getByRole("list", { name: "Поток данных" });
   expect(
@@ -315,27 +336,20 @@ it("jumps to the finding on another table page and back to its window", async ()
     .getAttribute("href")!;
   expect(new URLSearchParams(href.split("?")[1]).get("timestamp_to")).toBe(end);
   fireEvent.click(within(dialog).getByRole("button", { name: /^Закрыть$/ }));
-  expect(
-    screen.getByTitle("2").classList.contains("ant-pagination-item-active"),
-  ).toBe(true);
-  vi.useFakeTimers();
-  try {
-    fireEvent.click(within(table).getByRole("button", { name: "На графике" }));
-    expect(column.getAttribute("data-highlighted")).toBe("true");
-    expect(document.activeElement).toBe(column);
-    act(() => vi.advanceTimersByTime(1999));
-    expect(column.getAttribute("data-highlighted")).toBe("true");
-    act(() => vi.advanceTimersByTime(1));
-    expect(column.getAttribute("data-highlighted")).toBeNull();
-  } finally {
-    vi.useRealTimers();
-  }
 });
 
 it("describes filter fields with keyboard help and keeps their values editable after Escape", async () => {
-  const { user } = setup(fixture, false);
-  fireEvent.click(screen.getByRole("button", { name: /^Фильтры$/ }));
-  const hint = await screen.findByRole("button", {
+  const user = userEvent.setup();
+  await act(async () => {
+    setup(fixture, false);
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /^Фильтры$/ }));
+  });
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Фильтры находок" }),
+  );
+  const hint = dialog.getByRole("button", {
     name: "Справка: Начало периода",
   });
   hint.focus();
@@ -346,13 +360,15 @@ it("describes filter fields with keyboard help and keeps their values editable a
     ),
   ).toBeTruthy();
   expect(hint.getAttribute("aria-expanded")).toBe("true");
-  await user.keyboard("{Escape}");
+  fireEvent.keyDown(hint, { key: "Escape" });
   expect(hint.getAttribute("aria-expanded")).toBe("false");
   fireEvent.change(
-    screen.getByRole("spinbutton", { name: "Степень аномальности, от" }),
+    dialog.getByRole("spinbutton", { name: "Степень аномальности, от" }),
     { target: { value: "0.9" } },
   );
-  fireEvent.click(screen.getByRole("button", { name: "Применить" }));
+  await act(async () => {
+    fireEvent.click(dialog.getByRole("button", { name: "Применить" }));
+  });
   expect(
     await screen.findByText("Находок по выбранным фильтрам нет"),
   ).toBeTruthy();

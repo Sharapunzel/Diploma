@@ -6,6 +6,12 @@ from itertools import product
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import MetaData, func, select
+from sqlalchemy.exc import DBAPIError
+from test_aggregate_retention import history, maintain, read_state
+from test_event_time_migration import legacy_database
+from test_event_time_pipeline import context, create, migrated, turns, write_event
+
 from app.aggregate_composition import build_aggregate_service
 from app.aggregation.event_time import bounds, close_deadline
 from app.core.errors import DomainError
@@ -26,11 +32,6 @@ from app.models import (
     WorkingWindowPoint,
 )
 from app.services.implementations.aggregates import future_index
-from sqlalchemy import MetaData, func, select
-from sqlalchemy.exc import DBAPIError
-from test_aggregate_retention import history, maintain, read_state
-from test_event_time_migration import legacy_database
-from test_event_time_pipeline import context, create, migrated, turns, write_event
 
 __all__ = ["context", "legacy_database", "migrated"]
 
@@ -344,7 +345,7 @@ def test_inactive_manual_cleanup_is_discovered_until_fence_release(context, kind
 @pytest.mark.parametrize("kind", ["paused", "archived"])
 def test_inactive_pending_gc_remains_maintenance_due_without_new_claims(context, kind):
     db, catalog, _, _ = context
-    card, identities = history(context, count=514, members=1)
+    card, identities = history(context, count=514, members=1, automatic=True)
     with db.session_factory() as session:
         api = build_aggregate_service(session, catalog)
         commit = api.uow.commit

@@ -46,6 +46,8 @@ export function FindingFilterDialog({
   loading,
   error,
   onRetry,
+  onSearch,
+  onSelection,
   onCancel,
   onApply,
 }: {
@@ -54,13 +56,18 @@ export function FindingFilterDialog({
   loading: boolean;
   error: unknown;
   onRetry: () => void;
+  onSearch?: (value: string) => void;
+  onSelection: (ids: string[]) => void;
   onCancel: () => void;
   onApply: (value: FindingFilters) => void;
 }) {
   const prefix = useId();
   const [draft, setDraft] = useState(initial);
   const [invalid, setInvalid] = useState("");
-  function update(key: keyof FindingFilters, value: string | undefined) {
+  function update(
+    key: Exclude<keyof FindingFilters, "detector_ids">,
+    value: string | undefined,
+  ) {
     setDraft((old) => {
       const next = { ...old, [key]: value };
       if (value === undefined) delete next[key];
@@ -122,7 +129,7 @@ export function FindingFilterDialog({
             <label htmlFor={prefix + "detector"}>Детектор</label>
             <FieldHelp
               name="Детектор"
-              text="Ограничивает список и таймлайн находками выбранного детектора. Тёзки различаются по UUID."
+              text="Выберите до 50 детекторов. Пустой фильтр показывает все находки. Для графика работы выберите один детектор. Тёзки различаются по UUID."
             />
           </div>
           <Select
@@ -130,18 +137,31 @@ export function FindingFilterDialog({
             className={styles.select}
             aria-label="Детектор"
             allowClear
+            mode="multiple"
+            maxCount={50}
             loading={loading}
             showSearch
-            optionFilterProp="label"
+            onSearch={onSearch}
+            filterOption={(input, option) =>
+              [option?.label, option?.value].some(
+                (text) =>
+                  typeof text === "string" &&
+                  text
+                    .toLocaleLowerCase()
+                    .includes(input.trim().toLocaleLowerCase()),
+              )
+            }
             placeholder="Все детекторы"
-            value={draft.detector_id}
+            value={draft.detector_ids ?? []}
             options={detectors.map((detector) => ({
               value: detector.detector_id,
               label: detectorLabel(detector, detectors),
             }))}
-            onChange={(value: string | undefined) =>
-              update("detector_id", value)
-            }
+            onChange={(detectorIds: string[]) => {
+              setDraft((old) => ({ ...old, detector_ids: detectorIds }));
+              onSelection(detectorIds);
+              setInvalid("");
+            }}
           />
         </div>
         {numeric.map(({ low, high, label, description }) => (

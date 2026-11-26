@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -18,8 +19,9 @@ from app.adapters.model_runtime import ModelRuntime
 from app.aggregate_composition import build_aggregate_service
 from app.db import Database
 from app.detection.aws_rcf import AwsModelFactory
-from app.detection.contracts import DetectionError, StaleCandidate, digest
+from app.detection.contracts import DetectionError, StaleCandidate, canonical, digest
 from app.detection.model_process import BoundedModelFactory
+from app.detection.protection import checkpoint_boundary
 from app.detector_composition import build_detector_service as compose_detector_service
 from app.detector_composition import build_worker_detector_service
 from app.ecs import PackagedEcsCatalog
@@ -65,7 +67,8 @@ def test_formula_output_real_capture_history_working_and_checkpoint(catalog, acc
             service = fixture.detectors(session)
             identity = service.create(card.id, UUID(int=1), "Formula",
                 config={"sample_size": 8, "output_after": 8, "trees": 20},
-                accelerated=accelerated, step=1 if accelerated else None)
+                accelerated=accelerated, step=1 if accelerated else None,
+                include_empty_windows=True)
             service.start(identity)
             service.begin_start(identity)
             result = service.prepare_warmup(identity)
@@ -77,7 +80,8 @@ def test_formula_output_real_capture_history_working_and_checkpoint(catalog, acc
             assert service.warmup(identity) == {"state": "ready"}
             before = service.state(identity)["detector"]["checkpoint"]
             assert before["body"]["keys"] == ["n"]
-        fixture.close_one(card)
+        empty = fixture.close_one(card)
+        assert empty.event_count == 0 and empty.completeness == "complete"
         with fixture.database.session_factory() as session:
             service = fixture.detectors(session)
             assert service.advance_one(identity)["state"] == "evaluated"
@@ -191,16 +195,18 @@ def processed_record(session, setup, index, at):
     return record.id
 
 
-def point(setup, index, value, completeness="complete"):
+def point(setup, index, value, completeness="complete", *, observed=None, feature_reason=None, using=None):
     start = setup.anchor + timedelta(seconds=index * setup.duration)
-    with setup.database.session_factory.begin() as session:
+    with (setup.database.session_factory.begin() if using is None else nullcontext(using)) as session:
         row = WorkingWindowPoint(id=uuid4(), schedule_id=setup.card.schedule_id,
             window_index=index, start_utc=start, end_utc=start + timedelta(seconds=setup.duration),
             scheduled_at=start + timedelta(seconds=setup.duration), actual_started_at=start + timedelta(seconds=setup.duration),
             actual_completed_at=start + timedelta(seconds=setup.duration), event_count=0,
             event_time_min=None, event_time_max=None, completeness=completeness,
-            completeness_reason="synthetic_fixture", evidence_refs={}, time_basis="event_time",
-            features=[{"key": "n", "value": value, "reason": None, "valid_count": 1, "invalid_count": 0}])
+            completeness_reason="synthetic_fixture",
+            evidence_refs={} if observed is None else {"membership_count": observed},
+            time_basis="event_time",
+            features=[{"key": "n", "value": value, "reason": feature_reason, "valid_count": 1, "invalid_count": 0}])
         end = start + timedelta(seconds=setup.duration)
         session.add(AggregateClosure(origin_point_id=row.id, aggregate_id=setup.card.id,
             schedule_id=setup.card.schedule_id, source_identity=setup.source_id, window_index=index,
@@ -220,14 +226,15 @@ def freeze_attempt_clock(service, at):
         setattr(service.repository, name, fixed)
 
 
-def prepared(setup, accelerated=False, timezone=None):
+def prepared(setup, accelerated=False, timezone=None, *, include_empty_windows=True):
     with setup.database.session_factory() as session:
         if timezone:
             session.execute(select(func.set_config("TimeZone", timezone, False)))
         service = build_detector_service(session, setup.catalog)
         detector = service.create(setup.card.id, UUID(int=1), "Test RCF",
                                   config={"sample_size": 16, "output_after": 16, "trees": 20},
-                                  accelerated=accelerated, step=1 if accelerated else None)
+                                  accelerated=accelerated, step=1 if accelerated else None,
+                                  include_empty_windows=include_empty_windows)
         freeze_attempt_clock(service, setup.cutoff)
         result = prepare(service, detector)
         assert result["state"] == "prepared", result
@@ -274,12 +281,78 @@ def test_warmup_and_first_working_finding(setup, accelerated):
     assert stored(setup, identity)["checkpoint"] == checkpoint
 
 
+def test_fixed_model_keeps_warmup_snapshot_across_new_inputs_and_restart(setup):
+    history(setup)
+    with setup.database.session_factory() as session:
+        service = build_detector_service(session, setup.catalog)
+        identity = service.create(setup.card.id, UUID(int=1), "Fixed RCF", config={
+            "sample_size": 16, "output_after": 16, "trees": 20, "adaptation_mode": "fixed",
+            "adaptation_speed": "standard",
+        })
+        freeze_attempt_clock(service, setup.cutoff)
+        assert prepare(service, identity)["state"] == "prepared"
+        assert service.warmup(identity) == {"state": "ready"}
+    original = stored(setup, identity)
+    checkpoint = original["checkpoint"]
+    checkpoint_bytes = canonical(checkpoint).encode()
+    checkpoint_sha = digest(checkpoint)
+
+    for index, value in enumerate((1000, 2, 800, 3, 1000, 1000), start=480):
+        point(setup, index, value)
+
+    runtime = ModelRuntime()
+    try:
+        with setup.database.session_factory() as session:
+            service = compose_detector_service(session, setup.catalog, OWNER,
+                models=BoundedModelFactory(transport=runtime))
+            for _ in range(5):
+                assert service.advance_one(identity)["state"] == "evaluated"
+            last_before_restart = service.state(identity)["detector"]
+            assert last_before_restart["consumed_index"] == 484
+            assert last_before_restart["checkpoint"] == checkpoint
+            assert checkpoint_boundary(last_before_restart, lambda: None) == 485
+            service.stop(identity)
+            protection = build_aggregate_service(session, setup.catalog).cleanup_preview(setup.card.id, 0)
+            assert protection.minimum_keep == 1
+            blocker, = protection.blockers
+            assert blocker.reason == "unconsumed_points" and blocker.protected_start_index == 485
+            assert runtime.pid is not None
+    finally:
+        runtime.close()
+
+    restarted = ModelRuntime()
+    try:
+        with setup.database.session_factory() as session:
+            service = compose_detector_service(session, setup.catalog, OWNER,
+                models=BoundedModelFactory(transport=restarted))
+            service.start(identity)
+            service.begin_start(identity)
+            service.resume(identity)
+            assert service.advance_one(identity)["state"] == "evaluated"
+            assert service.advance_one(identity)["reason"] == "working_point_pending"
+            after = service.state(identity)["detector"]
+            assert after["consumed_index"] == after["evaluated_index"] == 485
+            assert after["active_attempt_id"] == original["active_attempt_id"]
+            assert after["config_hash"] == original["config_hash"]
+            assert canonical(after["checkpoint"]).encode() == checkpoint_bytes
+            assert digest(after["checkpoint"]) == checkpoint_sha
+            outcomes = list(session.scalars(select(DetectorOutcome).where(DetectorOutcome.detector_id == identity)
+                .order_by(DetectorOutcome.window_index)))
+            assert [row.window_index for row in outcomes] == list(range(480, 486))
+            assert outcomes[0].data["result"] == outcomes[4].data["result"] == outcomes[5].data["result"]
+            findings = list(session.scalars(select(Finding).where(Finding.detector_id == identity)))
+            assert len(findings) == len({row.data["window_index"] for row in findings})
+            assert {480, 484, 485} <= {row.data["window_index"] for row in findings}
+    finally:
+        restarted.close()
+
+
 @pytest.mark.parametrize("coverage,value", [("unknown", 0), ("interrupted", 0), ("complete", None)])
 def test_skip_moves_only_consumed_cursor(setup, coverage, value):
     history(setup)
     identity = prepared(setup)
     before = stored(setup, identity)["checkpoint"]
-    point(setup, 480, value, coverage)
+    point(setup, 480, value, coverage, observed=0)
     assert advance(setup, identity)["state"] == "skipped"
     after = stored(setup, identity)
     assert after["consumed_index"] == 480 and after["evaluated_index"] is None
@@ -288,6 +361,188 @@ def test_skip_moves_only_consumed_cursor(setup, coverage, value):
         build_detector_service(session, setup.catalog).stop(identity)
         protection = build_aggregate_service(session, setup.catalog).cleanup_preview(setup.card.id, 0)
         assert protection.minimum_keep == 0 and protection.can_cleanup
+
+
+def test_evaluation_uses_empty_default_and_keeps_incomplete_observation_warning(setup):
+    history(setup)
+    identity = prepared(setup)
+    raw_empty = point(setup, 480, None, observed=0, feature_reason="no_values")
+    raw_interrupted = point(setup, 481, 24, "interrupted", observed=24)
+
+    assert advance(setup, identity)["state"] == "evaluated"
+    assert stored(setup, identity)["checkpoint"]["body"]["history"][-1]["exact"] == ["0"]
+    result = advance(setup, identity)
+    assert result["state"] == "evaluated"
+    with setup.database.session_factory() as session:
+        card = build_detector_service(session, setup.catalog).public_card(identity)
+        assert card.last_evaluated.index == 481
+        assert card.last_evaluated.completeness_reason == "synthetic_fixture"
+        assert card.last_evaluated.start_utc == setup.anchor + timedelta(seconds=481 * setup.duration)
+        assert session.get(WorkingWindowPoint, raw_empty).features[0]["value"] is None
+        assert session.get(WorkingWindowPoint, raw_empty).features[0]["reason"] == "no_values"
+        assert session.get(WorkingWindowPoint, raw_interrupted).features[0]["value"] == 24
+
+
+def test_empty_incomplete_opt_in_changes_evaluation_on_the_same_points(setup):
+    history(setup)
+    disabled = prepared(setup)
+    no_empty = prepared(setup, include_empty_windows=False)
+    with setup.database.session_factory() as session:
+        service = build_detector_service(session, setup.catalog)
+        receipt = service.command("create", UUID(int=1), str(uuid4()), payload={
+            "aggregate_id": setup.card.id, "name": "Include empty incomplete",
+            "config": {"sample_size": 16, "output_after": 16, "trees": 20},
+            "include_empty_windows": True,
+            "allow_empty_incomplete": True,
+        })
+        enabled = receipt["detector_id"]
+        freeze_attempt_clock(service, setup.cutoff)
+        assert prepare(service, enabled)["state"] == "prepared"
+        assert service.warmup(enabled) == {"state": "ready"}
+
+    point(setup, 480, 0, observed=0)
+    assert advance(setup, no_empty)["reason"] == "empty_window_excluded"
+    assert advance(setup, disabled)["state"] == "evaluated"
+    assert advance(setup, enabled)["state"] == "evaluated"
+    before = stored(setup, disabled)["checkpoint"]
+    for index, value, status, reason in (
+        (481, 0, "interrupted", None),
+        (482, None, "unknown", "no_values"),
+    ):
+        raw = point(setup, index, value, status, observed=0, feature_reason=reason)
+        assert advance(setup, no_empty)["reason"] == "empty_window_excluded"
+        assert advance(setup, disabled)["state"] == "skipped"
+        assert advance(setup, enabled)["state"] == "evaluated"
+        assert stored(setup, enabled)["checkpoint"]["body"]["history"][-1]["exact"] == ["0"]
+        with setup.database.session_factory() as session:
+            service = build_detector_service(session, setup.catalog)
+            excluded = service.public_card(disabled)
+            included = service.public_card(enabled)
+            assert excluded.allow_empty_incomplete is False
+            assert excluded.last_consumed.index == index and excluded.last_evaluated.index == 480
+            assert included.allow_empty_incomplete is True
+            assert included.last_evaluated.index == index
+            assert included.last_evaluated.completeness_reason == "synthetic_fixture"
+            saved = session.get(WorkingWindowPoint, raw)
+            assert (saved.completeness, saved.completeness_reason) == (status, "synthetic_fixture")
+            assert (saved.features[0]["value"], saved.features[0]["reason"]) == (value, reason)
+        if index == 481:
+            with setup.database.session_factory() as session:
+                service = build_detector_service(session, setup.catalog)
+                service.stop(enabled)
+                service.start(enabled)
+                assert service.begin_start(enabled) == {"state": "starting"}
+                assert service.resume(enabled) == {"state": "running"}
+    assert stored(setup, disabled)["checkpoint"] == before
+
+
+def test_gapped_rcf_trains_then_explains_division_and_evaluates_no_values(setup):
+    from app.detection.history import plan_windows
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    for index in range(441, 480):
+        divide = index in {470, 475, 479}
+        point(setup, index, None if divide else 1 + index % 3, observed=2,
+              feature_reason="division_by_zero" if divide else None)
+    body = DetectorHistoryRequest(aggregate_id=setup.card.id,
+        config={"sample_size": 16, "output_after": 16, "trees": 20}, allow_warmup_gaps=True,
+        history_mode="manual", history_start_utc=setup.anchor + timedelta(seconds=441),
+        history_end_utc=setup.cutoff)
+    with setup.database.session_factory() as session:
+        service = build_detector_service(session, setup.catalog)
+        checked = service.public_history_check(body)
+        assert checked.status == "suitable" and checked.eligible_windows == 32
+        assert len(checked.exclusions) == 3
+        assert all("деление на ноль" in item.reason.message for item in checked.exclusions)
+        identity = service.command("create", UUID(int=1), str(uuid4()), payload={
+            **body.model_dump(mode="json"), "name": "Train across calculation errors"})["detector_id"]
+        ready = prepare(service, identity)
+        assert ready["state"] == "prepared", ready
+        assert list(plan_windows(ready["plan"])) == [(w.start_utc, w.end_utc) for w in checked.selected]
+        assert ready["plan"]["evaluation_start_index"] == 479
+        assert service.warmup(identity) == {"state": "ready"}
+
+    before = stored(setup, identity)["checkpoint"]
+    assert advance(setup, identity)["state"] == "skipped"
+    skipped = stored(setup, identity)
+    assert skipped["consumed_index"] == 479 and skipped["evaluated_index"] is None
+    assert skipped["checkpoint"] == before
+    raw = point(setup, 480, None, "interrupted", observed=2, feature_reason="no_values")
+    assert advance(setup, identity)["state"] == "evaluated"
+    assert stored(setup, identity)["checkpoint"]["body"]["history"][-1]["exact"] == ["0"]
+    with setup.database.session_factory() as session:
+        service = build_detector_service(session, setup.catalog)
+        assert service.public_card(identity).last_evaluated.zeroed_features == ["n"]
+        assert session.get(WorkingWindowPoint, raw).features[0]["value"] is None
+        reason = session.scalar(select(DetectorOutcome).where(
+            DetectorOutcome.detector_id == identity, DetectorOutcome.window_index == 479))
+        assert "деление на ноль" in reason.data["feature_error"]["message"]
+
+
+@pytest.mark.parametrize("first", [0, 2], ids=["automatic", "manual"])
+def test_sparse_start_keeps_previewed_inputs_during_cleanup(setup, first):
+    from app.detection.history import plan_windows
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    eligible = range(first, first + 8)
+    values = [1 + index % 3 for index in eligible]
+    points = {}
+    options = {"sample_size": 4, "output_after": 4, "trees": 12}
+    with setup.database.session_factory.begin() as session:
+        for index in range(first + 8):
+            points[index] = point(setup, index, 1 + index % 3 if index in eligible else 0,
+                                  observed=int(index in eligible), using=session)
+    with setup.database.session_factory() as session:
+        service = build_detector_service(session, setup.catalog)
+        running = service.create(setup.card.id, UUID(int=1), "Already working",
+                                 config=options, include_empty_windows=True)
+        assert prepare(service, running)["state"] == "prepared"
+        assert service.warmup(running) == {"state": "ready"}
+    last = 599
+    with setup.database.session_factory.begin() as session:
+        for index in range(first + 8, last + 1):
+            point(setup, index, 0, observed=0, using=session)
+
+    period = ({"history_mode": "manual", "history_start_utc": setup.anchor + timedelta(seconds=first),
+               "history_end_utc": setup.anchor + timedelta(seconds=last + 1)} if first else {})
+    request = DetectorHistoryRequest(aggregate_id=setup.card.id, config=options, allow_warmup_gaps=True, **period)
+    with setup.database.session_factory() as session:
+        service = build_detector_service(session, setup.catalog)
+        aggregates = build_aggregate_service(session, setup.catalog)
+        preview = service.public_history_check(request)
+        assert preview.status == "suitable" and preview.eligible_windows == 8
+        identity = service.command("create", UUID(int=1), str(uuid4()), payload={
+            **request.model_dump(mode="json"), "name": "Sparse RCF"})["detector_id"]
+        service.start(identity)
+        active = service.state(identity)["detector"]["active_attempt_id"]
+        pending = service.repository.attempt(active)
+        assert pending["status"] == "preparing" and pending["plan"]["sparse_pending"]
+        assert not pending["inputs"]
+        service.stop(identity)
+        service.stop(running)
+        protection = aggregates.cleanup_preview(setup.card.id, 0)
+        blocker = next(item for item in protection.blockers if item.detector_id == identity)
+        assert blocker.protected_start_index == first
+        service.start(running)
+        service.begin_start(running)
+        service.resume(running)
+        service.start(identity)
+        assert service.state(identity)["detector"]["active_attempt_id"] == active
+        aggregates.set_auto_cleanup(setup.card.id, True)
+        turn = aggregates.maintain(setup.card.id)
+        assert turn["status"] != "error", turn
+        summary = aggregates.card(setup.card.id).auto_cleanup
+        assert last - summary.reserve_windows + 1 > eligible[-1]
+        assert summary.keep_from_index == summary.protected_from_index == first
+        assert all(session.get(WorkingWindowPoint, points[index]) is not None for index in eligible)
+
+        service.begin_start(identity)
+        selected = service.prepare_warmup(identity)
+        assert selected["state"] == "prepared", selected
+        assert list(plan_windows(selected["plan"])) == [(window.start_utc, window.end_utc) for window in preview.selected]
+        attempt = service.repository.attempt(selected["attempt_id"])
+        assert [row["exact"] for row in attempt["inputs"]] == [[value] for value in values]
+        assert service.warmup(identity) == {"state": "ready"}
 
 
 def uncomputed_point(setup, index):
@@ -910,7 +1165,7 @@ def test_real_event_time_aggregate_preserves_finding_facts(setup):
         assert result["finding"]["time_basis"]=="event_time" and result["finding"]["start"]==start.isoformat()
 
 
-def overlapping_history(setup, accelerated=True, fault=None):
+def overlapping_history(setup, accelerated=True, fault=None, *, empty_interval=None):
     from app.aggregation.event_time import warmup_indices
     from app.models import KafkaCheckpoint, ParsedLog, ProcessedKafkaRecord, SourceInterruption
     from app.repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
@@ -922,6 +1177,8 @@ def overlapping_history(setup, accelerated=True, fault=None):
         session.execute(select(func.set_config("TimeZone", "America/New_York", False)))
         writer = SqlAlchemyProcessingRepository(session)
         for second in range(int((end-start).total_seconds())):
+            if empty_interval is not None and second in empty_interval:
+                continue
             when = start + timedelta(seconds=second)
             for _ in range(1 + second % 3):
                 index = len(events)
@@ -966,6 +1223,77 @@ def overlapping_history(setup, accelerated=True, fault=None):
 
 @pytest.mark.parametrize("setup", ["overlap"], indirect=True)
 @pytest.mark.parametrize("accelerated", [False, True])
+def test_empty_incomplete_opt_in_changes_preview_and_warmup(setup, accelerated):
+    from app.detection.protection import prepared_boundary
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    plan, _, _, _ = overlapping_history(setup, accelerated, fault="stop",
+                                         empty_interval=range(20, 40))
+    with setup.database.session_factory() as session:
+        service = build_detector_service(session, setup.catalog)
+        body = DetectorHistoryRequest(aggregate_id=setup.card.id,
+            config={"sample_size": 16, "output_after": 16, "trees": 20},
+            include_empty_windows=True,
+            accelerated=accelerated, step_seconds=1 if accelerated else None,
+            history_mode="manual", history_start_utc=setup.anchor, history_end_utc=setup.cutoff)
+        check = service.public_history_check(body)
+        assert check.status == "unsuitable" and check.coverage_ok
+        assert check.reason.code == "history_quality" and check.warnings
+        assert "В сохранённом снимке окна нет событий" in check.reason.message
+        identity = service.create(setup.card.id, UUID(int=1), "Empty interrupted",
+            config=body.config.model_dump(), accelerated=accelerated, step=body.step_seconds,
+            include_empty_windows=True)
+        result = prepare(service, identity)
+        assert result["state"] == "waiting" and result["reason"] == "coverage:interrupted"
+        assert result["plan"] == plan and stored(setup, identity)["checkpoint"] is None
+        attempt = service.repository.attempt(result["attempt_id"])
+        rejected = next(item for item in attempt["inputs"] if item.get("quality_reason"))
+        assert datetime.fromisoformat(rejected["start"]) == check.affected_window.start_utc
+        assert rejected["evidence"]["membership_count"] == 0
+        assert rejected["features"][0]["value"] == 0 and "ml_input" not in rejected
+        assert not session.scalar(select(func.count()).select_from(Finding).where(Finding.detector_id == identity))
+
+        enabled_body = body.model_copy(update={"allow_empty_incomplete": True})
+        enabled_check = service.public_history_check(enabled_body)
+        assert enabled_check.status == "suitable" and enabled_check.coverage_ok
+        assert enabled_check.required == check.required
+        assert any(warning.start_utc == check.affected_window.start_utc
+                   and "known_source_or_processing_stop" in warning.reasons
+                   for warning in enabled_check.warnings)
+        actor, key = UUID(int=1), str(uuid4())
+        payload = {**enabled_body.model_dump(mode="json"), "name": "Include empty interrupted"}
+        created = service.command("create", actor, key, payload=payload)
+        no_empty = body.model_copy(update={"include_empty_windows": False})
+        without_empty = service.public_history_check(no_empty)
+        assert without_empty.reason.code == "empty_window_excluded"
+        assert without_empty.affected_window == check.affected_window
+        excluded = service.command("create", actor, str(uuid4()), payload={
+            **no_empty.model_dump(mode="json"), "name": "Exclude all empty windows"})["detector_id"]
+        rejected_default = prepare(service, excluded)
+        assert rejected_default["state"] == "waiting" and rejected_default["reason"] == "empty_window_excluded"
+
+    with setup.database.session_factory() as session:
+        service = build_detector_service(session, setup.catalog)
+        enabled = created["detector_id"]
+        assert service.command("create", actor, key, payload=payload) == created
+        assert service.public_card(enabled).allow_empty_incomplete is True
+        freeze_attempt_clock(service, setup.cutoff)
+        ready = prepare(service, enabled)
+        assert ready["state"] == "prepared", ready
+        assert {field: ready["plan"][field] for field in plan} == plan
+        attempt = service.repository.attempt(ready["attempt_id"])
+        accepted = next(item for item in attempt["inputs"] if item["start"] == rejected["start"])
+        assert accepted["completeness"] == rejected["completeness"]
+        assert accepted["features"] == rejected["features"] and accepted["exact"] == [0]
+        assert "known_source_or_processing_stop" in accepted["warning_reasons"]
+        context = service.repository.read_context(enabled)
+        assert prepared_boundary(context["detector"], context["schedule"], attempt, lambda: None) == 48
+        assert service.warmup(enabled) == {"state": "ready"}
+        assert service.public_card(enabled).accelerated_used is accelerated
+
+
+@pytest.mark.parametrize("setup", ["overlap"], indirect=True)
+@pytest.mark.parametrize("accelerated", [False, True])
 def test_real_checkpoint_and_saved_inputs_survive_automatic_source_gc_restart(setup, accelerated, monkeypatch):
     """Core storage/restart proof; elapsed-time worker/load is a separate live gate."""
     from sqlalchemy.exc import DBAPIError
@@ -989,6 +1317,9 @@ def test_real_checkpoint_and_saved_inputs_survive_automatic_source_gc_restart(se
         ready = prepare(service, identity)
         assert ready["state"] == "prepared", ready
         prepared_revision = service.state(identity)["detector"]["revision"]
+        aggregate = build_aggregate_service(session, setup.catalog)
+        assert aggregate.set_auto_cleanup(setup.card.id, True).auto_cleanup.block_reason == "auto_cleanup_waiting_for_detector"
+        assert aggregate.maintain(setup.card.id)["reason"] == "auto_cleanup_waiting_for_detector"
         assert service.warmup(identity) == {"state": "ready"}
         published = service.state(identity)["detector"]
         assert published["revision"] == prepared_revision + 1
@@ -1005,7 +1336,6 @@ def test_real_checkpoint_and_saved_inputs_survive_automatic_source_gc_restart(se
         validation_seconds = time.monotonic() - validation_started
         print({"checkpoint_validation_seconds": validation_seconds, "accelerated": accelerated})
         assert validation_seconds < .85
-        service.stop(identity)
         model = service.state(identity)["detector"]
         checkpoint = copy.deepcopy(model["checkpoint"])
         saved = copy.deepcopy(service.repository.attempt(model["active_attempt_id"]))
@@ -1045,8 +1375,10 @@ def test_real_checkpoint_and_saved_inputs_survive_automatic_source_gc_restart(se
             .where(AggregateMembership.closure_id.in_(bases))).all()) == members
         assert session.scalar(select(func.count()).select_from(ParsedLog).where(ParsedLog.source_id == setup.source_id)) == len(events)
         service = build_detector_service(session, setup.catalog)
+        service.stop(identity)
         current = service.state(identity)["detector"]
         assert current["execution_state"] == "stopped" and current["checkpoint"] == checkpoint
+        assert aggregate.card(setup.card.id).auto_cleanup.block_reason == "auto_cleanup_waiting_for_detector"
         assert service.repository.attempt(current["active_attempt_id"]) == saved
         assert current["consumed_index"] is current["evaluated_index"] is None
         # A fresh service uses the real mapper/runtime to restore the unchanged
@@ -1080,9 +1412,10 @@ def test_ordinary_history_never_repairs_unknown_canonical_batch_with_new_evidenc
         identity=service.create(setup.card.id,UUID(int=1),"No fresh fallback",config={"sample_size":16,"output_after":16,"trees":20})
         service.history.aggregates.event_statistics=lambda *_:pytest.fail("ordinary history recalculated raw")
         result=prepare(service,identity)
-        assert result["state"]=="waiting" and result["reason"]=="coverage:interrupted"
+        assert result["state"] == "prepared"
         attempt=service.repository.attempt(result["attempt_id"])
         assert attempt["plan"]==plan and all(i["completeness"]=="interrupted" for i in attempt["inputs"])
+        assert all(i["warning_reasons"] == ["known_source_or_processing_stop"] for i in attempt["inputs"])
         before=copy.deepcopy(attempt["inputs"])
     if arrival!="missing":
         with setup.database.session_factory.begin() as session:
@@ -1244,18 +1577,28 @@ def test_history_readiness_and_snapshot_are_fenced_before_write(setup, phase, ac
     ("interrupted", "known_source_or_processing_stop"),
 ])
 def test_history_saved_quality_is_not_promoted_by_optional_new_reports(setup,fault,reason):
+    from app.schemas.detectors import DetectorHistoryRequest
+
     plan,_,_,_=overlapping_history(setup, fault=fault if fault in {"backlog","retention","interrupted"} else None)
     with setup.database.session_factory() as session:
         service=build_detector_service(session,setup.catalog)
+        checked = service.public_history_check(DetectorHistoryRequest(aggregate_id=setup.card.id,
+            config={"sample_size": 16, "output_after": 16, "trees": 20}, accelerated=True, step_seconds=1,
+            history_mode="manual", history_start_utc=setup.anchor, history_end_utc=setup.cutoff))
+        assert checked.status == "suitable" and checked.coverage_ok
         identity=service.create(setup.card.id,UUID(int=1),"Saved quality",config={"sample_size":16,"output_after":16,"trees":20},accelerated=True,step=1)
         result=prepare(service,identity)
-        assert result["state"]==("waiting" if fault in {"backlog","retention","interrupted"} else "prepared"),result
+        assert result["state"] == "prepared", result
         attempt=service.repository.attempt(result["attempt_id"])
         assert attempt["plan"]==plan
-        if result["state"]=="waiting":
-            assert attempt["inputs"]==[] and stored(setup,identity)["checkpoint"] is None
+        if fault in {"backlog", "retention", "interrupted"}:
+            assert all(i["completeness"] != "complete" and i["warning_reasons"] for i in attempt["inputs"])
+            assert len(checked.warnings) == len(attempt["inputs"])
+            assert checked.warnings[0].start_utc == datetime.fromisoformat(attempt["inputs"][0]["start"])
+            assert checked.warnings[0].reasons == attempt["inputs"][0]["warning_reasons"]
         else:
-            assert all(i["completeness"]=="complete" for i in attempt["inputs"])
+            assert all(i["completeness"] == "complete" for i in attempt["inputs"])
+            assert not checked.warnings
 
 
 @pytest.mark.parametrize("setup", ["overlap"], indirect=True)
@@ -1399,8 +1742,8 @@ def test_failed_or_interrupted_initial_start_needs_manual_retry(setup):
         prepare(service, identity)
         service.warmup(identity)
         failed = service.state(identity)["detector"]
-        assert failed["execution_state"] == "failed" and failed["failure_code"] == "history_quality"
-        assert failed["last_failure"]["code"] == "history_quality"
+        assert failed["execution_state"] == "failed" and failed["failure_code"] == "constant_history"
+        assert failed["last_failure"]["code"] == "constant_history"
         assert failed["last_failure"]["start_request_id"] == str(failed["start_request_id"])
         service.recover(identity)
         assert service.state(identity)["detector"] == failed

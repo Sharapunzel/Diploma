@@ -12,6 +12,7 @@ from ....schemas.aggregates import (
     AggregateFieldPage,
     AggregatePage,
     AggregatePreviewRequest,
+    AutoCleanupSetting,
     CleanupOperation,
     CleanupProtection,
     CleanupRequest,
@@ -79,6 +80,11 @@ def list_aggregates(service: Service, _: Read, limit: int = Query(50, ge=1, le=1
 @router.get("/{aggregate_id}", response_model=AggregateCard)
 def card(aggregate_id: UUID, service: Service, _: Read):
     return service.card(aggregate_id)
+
+
+@router.patch("/{aggregate_id}/auto-cleanup", response_model=AggregateCard)
+def set_auto_cleanup(aggregate_id: UUID, body: AutoCleanupSetting, service: Service, _: Write):
+    return service.set_auto_cleanup(aggregate_id, body.enabled)
 
 
 @router.get("/{aggregate_id}/points", response_model=PointPage)

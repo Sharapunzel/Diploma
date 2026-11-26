@@ -7,6 +7,12 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from event_time_fixtures import delete_aggregate
+from fastapi import Depends
+from fastapi.testclient import TestClient
+from psycopg.errors import UniqueViolation
+from sqlalchemy import event, func, select, text
+
 from app.adapters.detector_lock import DetectorSessionLock
 from app.aggregate_composition import build_aggregate_service
 from app.config import Settings
@@ -14,6 +20,7 @@ from app.core.errors import DomainError
 from app.core.security import hash_password
 from app.db import Database, get_session
 from app.dependencies import get_detector_service
+from app.detection.contracts import digest
 from app.detector_composition import build_detector_service
 from app.ecs import PackagedEcsCatalog
 from app.main import create_app
@@ -31,11 +38,7 @@ from app.models import (
     User,
     WorkingWindowPoint,
 )
-from event_time_fixtures import delete_aggregate
-from fastapi import Depends
-from fastapi.testclient import TestClient
-from psycopg.errors import UniqueViolation
-from sqlalchemy import event, func, select, text
+from app.repositories.sqlalchemy.detectors import SqlAlchemyDetectorRepository
 
 ADMIN = UUID("00000000-0000-4000-8000-000000000001")
 GUEST = UUID("00000000-0000-4000-8000-000000000002")
@@ -94,7 +97,11 @@ def test_replay_survives_opposite_commands_and_new_service(database, catalog, ag
     identity = created["detector_id"]
     assert command(database, catalog, actor, "create", "create", payload=body(aggregate,
         config={"trees": 100, "sample_size": 256, "output_after": 256, "seed": 42},
-        accelerated=False, step_seconds=None)) == created
+        accelerated=False, step_seconds=None, allow_empty_incomplete=False)) == created
+    with pytest.raises(DomainError) as error:
+        command(database, catalog, actor, "create", "create",
+                payload=body(aggregate, allow_empty_incomplete=True))
+    assert error.value.code == "idempotency_conflict"
     started = command(database, catalog, actor, "start", "start", identity)
     stopped = command(database, catalog, actor, "stop", "stop", identity)
     assert command(database, catalog, actor, "start", "start", identity) == started
@@ -193,6 +200,53 @@ def login(database, client, role=ADMIN):
     return identity, {"X-CSRF-Token": client.get("/api/v1/auth/session").json()["csrf_token"], "Idempotency-Key": uuid4().hex}
 
 
+def test_activity_reads_exact_event_time_measurements_and_retained_findings(database, aggregate, client):
+    from findings_fixture import seed_activity
+
+    actor, headers = login(database, client)
+    with database.session_factory.begin() as session:
+        fixture = seed_activity(session, actor, aggregate, large=True)
+    url = f'/api/v1/detectors/{fixture["detector"]}/activity'
+    params = {"timestamp_from": fixture["start"], "timestamp_to": fixture["stop"]}
+    response = client.get(url, params=params)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["feature"] == "a" and [item["key"] for item in data["features"]] == ["a", "b"]
+    items = data["items"]
+    assert [item["index"] for item in items] == list(range(7))
+    assert items[0]["actual"] == items[0]["expected"] == "1152921504606846977"
+    assert items[1]["actual"] == "1152921504606846978"
+    assert items[2]["anomalous"] and (items[2]["actual"], items[2]["expected"]) == ("45", "30")
+    assert items[2]["expected_origin"] == "aws_rcf" and items[2]["confidence"] == 0.83
+    assert items[2]["finding_id"] is not None and items[0]["finding_id"] is None
+    assert items[3]["kind"] == "skipped" and "деление на ноль" in items[3]["reason"]
+    assert items[4]["zeroed"] and items[4]["actual"] == "0"
+    assert items[4]["empty_window"] and not items[0]["empty_window"]
+    assert items[5]["kind"] == "unavailable" and items[5]["actual"] is None and items[5]["confidence"] is None
+    assert items[6]["anomalous"] and items[6]["actual"] == "37"
+    assert "never-public" not in response.text and "ml_input" not in response.text and "checkpoint" not in response.text
+    second = client.get(url, params={**params, "feature": "b", "limit": 2}).json()
+    assert [row["index"] for row in second["items"]] == [5, 6] and second["next_before"] == "5"
+    older = client.get(url, params={**params, "feature": "b", "before": "5"}).json()["items"]
+    assert older[2]["anomalous"] and older[2]["actual"] == older[2]["expected"] == "29"
+    focused = client.get(url, params={**params, "focus_at": items[2]["start_utc"], "limit": 2}).json()
+    assert [row["index"] for row in focused["items"]] == [1, 2]
+    assert client.get(url, params={**params, "feature": "missing"}).status_code == 422
+    clipped = client.get(url, params={"timestamp_from": items[2]["start_utc"],
+                                     "timestamp_to": items[4]["start_utc"]}).json()
+    assert [row["index"] for row in clipped["items"]] == [2, 3]
+    stop = datetime.fromisoformat(fixture["stop"])
+    range_response = client.get(url, params={"timestamp_from": stop.isoformat(),
+        "timestamp_to": (stop + timedelta(seconds=10)).isoformat()}).json()["items"]
+    assert range_response[0]["index"] == 9 and range_response[0]["kind"] == "skipped"
+    normal = client.get(f'/api/v1/detectors/{fixture["regular_only"]}/activity', params=params).json()
+    assert len(normal["items"]) == 1 and not normal["items"][0]["anomalous"]
+    assert client.post("/api/v1/auth/logout", headers=headers).status_code == 200
+    login(database, client, GUEST)
+    assert client.get(url, params=params).status_code == 403
+    assert client.get("/api/v1/findings", params=params).status_code == 200
+
+
 def test_real_http_auth_csrf_permissions_and_openapi(database, catalog, aggregate, client):
     url = "/api/v1/detectors"
     assert client.get(url).status_code == 401
@@ -200,6 +254,7 @@ def test_real_http_auth_csrf_permissions_and_openapi(database, catalog, aggregat
     actor, headers = login(database, client)
     assert client.post(url, json=body(aggregate), headers={"Idempotency-Key": "no-csrf"}).status_code == 403
     assert client.post(url, json=body(aggregate), headers={**headers, "X-CSRF-Token": "wrong"}).status_code == 403
+    assert client.post(url, json=body(aggregate, allow_empty_incomplete="false"), headers=headers).status_code == 422
     response = client.post(url, json=body(aggregate), headers=headers)
     assert response.status_code == 201, response.text
     created = response.json()
@@ -207,6 +262,8 @@ def test_real_http_auth_csrf_permissions_and_openapi(database, catalog, aggregat
     assert client.post(url, json=body(aggregate), headers=headers).json() == created
     card = client.get(f"{url}/{identity}").json()
     assert card["execution_state"] == "created" and card["model_state"] == "waiting"
+    assert card["allow_empty_incomplete"] is False
+    assert card["include_empty_windows"] is False and card["allow_warmup_gaps"] is False
     assert card["backlog"] is None and card["lag_seconds"] is None and card["warmup"] is None
     assert card["feature_keys"] == ["n"] and card["config"]["dimensions"] == 1
     assert client.post(f"{url}/{identity}/start", headers=headers).status_code == 202
@@ -229,6 +286,36 @@ def test_real_http_auth_csrf_permissions_and_openapi(database, catalog, aggregat
     assert client.get(url).status_code == 403
 
 
+def test_adaptation_http_preserves_old_create_receipts(database, catalog, aggregate, client):
+    url = "/api/v1/detectors"
+    actor, headers = login(database, client)
+    key = headers["Idempotency-Key"]
+    old_payload = body(aggregate, accelerated=False, step_seconds=None,
+                       config={"trees": 100, "sample_size": 256, "output_after": 256, "seed": 42})
+    with database.session_factory() as session:
+        identity = build_detector_service(session, catalog).create(aggregate, actor, old_payload["name"])
+    with database.session_factory.begin() as session:
+        SqlAlchemyDetectorRepository(session).receipt(actor, "create", key,
+            digest({"target": str(aggregate), "payload": old_payload}), identity)
+
+    assert client.post(url, json=body(aggregate), headers=headers).json()["detector_id"] == str(identity)
+    default = body(aggregate, config={"adaptation_mode": "adaptive", "adaptation_speed": "standard"})
+    assert client.post(url, json=default, headers=headers).json()["detector_id"] == str(identity)
+    old_config = client.get(f"{url}/{identity}").json()["config"]
+    assert (old_config["adaptation_mode"], old_config["adaptation_speed"], old_config["time_decay"]) == (
+        "adaptive", "standard", 1 / 256)
+    fast = body(aggregate, config={"adaptation_speed": "fast"})
+    assert client.post(url, json=fast, headers=headers).status_code == 409
+    new_headers = {**headers, "Idempotency-Key": "adaptation-fast"}
+    created = client.post(url, json=fast, headers=new_headers)
+    assert created.status_code == 201, created.text
+    assert client.post(url, json=fast, headers=new_headers).json() == created.json()
+    assert client.post(url, json=default, headers=new_headers).status_code == 409
+    config = client.get(f"{url}/{created.json()['detector_id']}").json()["config"]
+    assert (config["adaptation_mode"], config["adaptation_speed"], config["time_decay"]) == (
+        "adaptive", "fast", 2 / 256)
+
+
 @pytest.mark.parametrize("changes", [
     {"name": " "}, {"name": "n" * 201}, {"accelerated": 1}, {"step_seconds": True},
     {"step_seconds": 1}, {"accelerated": True}, {"accelerated": True, "step_seconds": 11},
@@ -236,11 +323,32 @@ def test_real_http_auth_csrf_permissions_and_openapi(database, catalog, aggregat
     {"config": {"trees": True}}, {"config": {"sample_size": 1}}, {"config": {"trees": 0}},
     {"config": {"seed": 2**63}}, {"config": {"trees": 2**40}}, {"config": {"dimensions": 1}},
     {"owner": "x"}, {"dimensions": 1}, {"config": {"output_after": 5000}},
+    {"config": {"adaptation_mode": "fixed", "adaptation_speed": "fast"}},
+    {"config": {"time_decay": 0.1}},
 ])
 def test_strict_http_creation(database, aggregate, client, changes):
     _, headers = login(database, client)
     response = client.post("/api/v1/detectors", json=body(aggregate, **changes), headers=headers)
     assert response.status_code == 422, response.text
+
+
+def test_history_check_http_requires_permission_and_never_creates(database, aggregate, client):
+    url = "/api/v1/detectors/history-check"
+    payload = {"aggregate_id": str(aggregate), "config": {"seed": -(2**63)}}
+    assert client.post(url, json=payload).status_code == 401
+    _, headers = login(database, client, GUEST)
+    assert client.post(url, json=payload, headers=headers).status_code == 403
+    assert client.post("/api/v1/auth/logout", headers=headers).status_code == 200
+    _, headers = login(database, client)
+    assert client.post(url, json=payload).status_code == 403
+    response = client.post(url, json=payload, headers={"X-CSRF-Token": headers["X-CSRF-Token"]})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert (result["status"], result["reason"]["code"]) == ("unsuitable", "history_insufficient")
+    assert result["required_windows"] == 512 and result["available"] == [] and not result["coverage_ok"]
+    assert client.post(url, json={**payload, "history_mode": "manual"}, headers=headers).status_code == 422
+    with database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(Detector).where(Detector.aggregate_id == aggregate)) == 0
 
 
 def test_http_filters_errors_keys_and_safe_envelope(database, aggregate, client):
@@ -342,8 +450,10 @@ def test_command_migration_preserves_old_data_and_roles(database, aggregate):
 
 
 def test_diagnostics_warmup_windows_recovery_and_timezone(database, catalog, aggregate):
-    identity = command(database, catalog, uuid4(), "create", "diagnostics", payload=body(
-        aggregate, accelerated=True, step_seconds=1))["detector_id"]
+    # The archive-skipping projection is the compatibility path for saved plans.
+    with database.session_factory() as session:
+        identity = build_detector_service(session, catalog).create(
+            aggregate, uuid4(), "Detector", accelerated=True, step=1)
     with database.session_factory.begin() as session:
         d = session.get(Detector, identity)
         a = session.get(Aggregate, aggregate)

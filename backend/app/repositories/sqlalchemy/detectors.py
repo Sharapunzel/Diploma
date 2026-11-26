@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from functools import wraps
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, case, func, select, text
+from sqlalchemy import JSON, DateTime, case, delete, func, or_, select, text
 from sqlalchemy.orm import defer
 
 from ...detection.contracts import DetectionError, StaleCandidate, digest
@@ -21,6 +21,7 @@ from ...models import (
     Aggregate,
     AggregateClosure,
     AggregateSchedule,
+    AggregateSnapshot,
     Detector,
     DetectorCommand,
     DetectorCoordinator,
@@ -30,6 +31,7 @@ from ...models import (
     Finding,
     WorkingWindowPoint,
 )
+from ...models.detectors import DeletedDetectorCreateKey
 
 
 def snapshot(row):
@@ -38,6 +40,10 @@ def snapshot(row):
 
 def utc(value):
     return value.astimezone(UTC) if isinstance(value, datetime) else value
+
+
+def create_key_hash(actor, key):
+    return digest([str(actor), key])
 
 
 def single_flush(method):
@@ -78,23 +84,114 @@ class SqlAlchemyDetectorRepository:
         self.session.flush()
         return snapshot(row)
 
-    def public_page(self, limit, offset, aggregate_id=None, execution_state=None):
+    def deleted_create_key(self, actor, key):
+        return self.session.get(DeletedDetectorCreateKey, create_key_hash(actor, key)) is not None
+
+    def delete(self, detector_id):
+        aggregate_id = self.session.scalar(select(Detector.aggregate_id).where(Detector.id == detector_id))
+        if aggregate_id is None:
+            return
+        self.aggregate_context(aggregate_id, True)
+        detector = self.session.scalar(select(Detector).where(Detector.id == detector_id).with_for_update())
+        if detector is None:
+            return
+        if detector.active_attempt_id is not None:
+            detector.active_attempt_id = None
+            detector.revision += 1
+            self.session.flush()
+        keys = self.session.execute(select(DetectorCommand.actor_id, DetectorCommand.key).where(
+            DetectorCommand.detector_id == detector_id, DetectorCommand.action == "create"))
+        self.session.add_all(DeletedDetectorCreateKey(key_hash=create_key_hash(actor, key)) for actor, key in keys)
+        for model in (DetectorCommand, DetectorRecovery, DetectorOutcome, DetectorWarmup):
+            self.session.execute(delete(model).where(model.detector_id == detector_id))
+        self.session.delete(detector)
+        self.session.flush()
+
+    def public_page(self, limit, offset, aggregate_id=None, execution_state=None, name=None):
         conditions = []
         if aggregate_id is not None:
             conditions.append(Detector.aggregate_id == aggregate_id)
         if execution_state is not None:
             conditions.append(Detector.execution_state == execution_state)
+        if name:
+            match = Detector.name.icontains(name, autoescape=True)
+            try:
+                identity = UUID(name)
+            except ValueError:
+                conditions.append(match)
+            else:
+                conditions.append(or_(match, Detector.id == identity))
         total = self.session.scalar(select(func.count()).select_from(Detector).where(*conditions))
         ids = self.session.scalars(select(Detector.id).where(*conditions).order_by(
             Detector.created_at.desc(), Detector.id.desc()).limit(limit).offset(offset))
         return [self.public_context(identity) for identity in list(ids)], total
+
+    def activity_context(self, detector_id):
+        self.session.execute(select(func.set_config("statement_timeout", "5000", True)))
+        row = self.session.execute(select(Detector.feature_keys, Detector.feature_names,
+            Aggregate.rule["features"].label("aggregate_features"),
+            AggregateSchedule.anchor_utc, AggregateSchedule.duration_seconds).select_from(Detector)
+            .join(Aggregate, Detector.aggregate_id == Aggregate.id)
+            .join(AggregateSchedule, Aggregate.schedule_id == AggregateSchedule.id)
+            .where(Detector.id == detector_id)).mappings().first()
+        if row is None:
+            raise DetectionError("detector_context_not_found")
+        return {key: utc(value) for key, value in row.items()}
+
+    def activity_rows(self, detector_id, coordinate, first, last, before, limit):
+        outcome, closure, finding = DetectorOutcome, AggregateClosure, Finding
+        feature = outcome.data["features"][coordinate]
+        result = outcome.data["result"]
+        stored = finding.data
+        membership = func.coalesce(AggregateSnapshot.metadata_json["membership_count"].astext,
+            stored["quality"]["snapshot"]["membership_count"].astext)
+        cleared = closure.payload_state == "cleared"
+        def retained(from_finding, from_outcome):
+            return case((cleared, from_finding), else_=func.coalesce(from_finding, from_outcome))
+        query = select(outcome.window_index.label("index"), outcome.kind, outcome.reason,
+            func.coalesce(closure.start_utc, outcome.data["start"].astext.cast(DateTime(timezone=True))).label("start_utc"),
+            func.coalesce(closure.end_utc, outcome.data["end"].astext.cast(DateTime(timezone=True))).label("end_utc"),
+            outcome.data["first_index"].astext.label("range_start"),
+            outcome.data["compacted"].as_boolean().label("compacted"),
+            cleared.label("cleared"),
+            feature["value"].astext.label("raw"), feature["reason"].astext.label("feature_reason"),
+            outcome.data["zeroed_features"].label("zeroed_features"),
+            outcome.data["feature_error"]["message"].astext.label("error_message"),
+            finding.id.label("finding_id"),
+            membership.label("membership_count"),
+            stored["exact_values"][coordinate].astext.label("finding_actual"),
+            stored["zeroed_features"].label("finding_zeroed"),
+            retained(stored["expected"][coordinate].astext, result["expected"][coordinate].astext).label("expected"),
+            retained(stored["expected_origin"].astext, result["expected_origin"].astext).label("expected_origin"),
+            func.coalesce(stored["grade"].astext, result["grade"].astext).label("grade"),
+            retained(stored["confidence"].astext, result["confidence"].astext).label("confidence")
+        ).select_from(outcome).outerjoin(closure, closure.origin_point_id == outcome.working_point_id
+        ).outerjoin(AggregateSnapshot, AggregateSnapshot.closure_id == closure.origin_point_id
+        ).outerjoin(finding, (finding.detector_id == outcome.detector_id)
+                          & (finding.working_point_id == outcome.working_point_id)
+        ).where(outcome.detector_id == detector_id)
+        evaluated_range = query.where(outcome.window_index.between(first, last),
+            or_(closure.time_basis == "event_time", outcome.working_point_id.is_(None)))
+        if before is not None:
+            evaluated_range = evaluated_range.where(outcome.window_index < before)
+        rows = list(self.session.execute(evaluated_range.order_by(
+            outcome.window_index.desc()).limit(limit + 1)).mappings())
+        if before is None:
+            # One archived range may straddle the right boundary of the requested period.
+            following = self.session.execute(query.where(outcome.working_point_id.is_(None),
+                outcome.window_index > last).order_by(outcome.window_index).limit(1)).mappings().first()
+            if following is not None and following["range_start"] and int(following["range_start"]) <= last:
+                rows.insert(0, following)
+        return [{key: utc(value) for key, value in row.items()} for row in rows]
 
     def public_context(self, detector_id):
         # Column projections deliberately never instantiate Detector/its checkpoint.
         columns = [getattr(Detector, key) for key in (
             "id", "aggregate_id", "name", "created_at", "config", "feature_keys", "feature_names",
             "state", "reason", "revision", "accelerated", "step_seconds", "accelerated_used",
+            "include_empty_windows", "allow_empty_incomplete", "allow_warmup_gaps",
             "active_attempt_id", "evaluation_start_index", "consumed_index", "evaluated_index",
+            "history_mode", "history_start_utc", "history_end_utc", "evaluation_mode", "evaluation_start_utc",
             "updated_at", "execution_state", "execution_generation", "start_request_id",
             "start_requested_at", "execution_started_at", "stopped_at", "failure_code", "last_failure")]
         detector = self.session.execute(select(*columns).where(Detector.id == detector_id)).mappings().first()
@@ -107,7 +204,7 @@ class SqlAlchemyDetectorRepository:
             ).where(Aggregate.id == detector["aggregate_id"])).mappings().one()
         schedule = self.session.execute(select(AggregateSchedule.id, AggregateSchedule.anchor_utc,
             AggregateSchedule.duration_seconds, AggregateSchedule.paused, AggregateSchedule.execution_generation,
-            AggregateSchedule.active_cleanup_id, AggregateSchedule.online_start_index
+            AggregateSchedule.active_cleanup_id, AggregateSchedule.online_start_index, AggregateSchedule.next_index
             ).where(AggregateSchedule.id == aggregate["schedule_id"])).mappings().one()
         context = {"detector": detector, "aggregate": dict(aggregate),
             "schedule": {key: utc(value) for key, value in schedule.items()},
@@ -117,6 +214,9 @@ class SqlAlchemyDetectorRepository:
         context["next_start"] = None
         if index is not None:
             base = context["schedule"]["anchor_utc"] + timedelta(seconds=index * schedule["duration_seconds"])
+            if detector["evaluation_mode"] != "legacy":
+                context["next_start"] = base
+                return context
             # Return one UTC boundary, never the full archive history.
             context["next_start"] = utc(self.session.scalar(text("""WITH RECURSIVE boundary(t) AS (
                 SELECT CAST(:base AS timestamptz)
@@ -136,7 +236,8 @@ class SqlAlchemyDetectorRepository:
         row = self.session.execute(text("""SELECT cutoff, plan, status, reason,
             COALESCE((SELECT jsonb_agg(jsonb_build_object(
               'start', i->'start', 'end', i->'end', 'completeness', i->'completeness',
-              'quality_reason', i->'quality_reason') ||
+              'quality_reason', i->'quality_reason', 'warning_reasons', i->'warning_reasons',
+              'zeroed_features', i->'zeroed_features') ||
               CASE WHEN i ? 'ml_input' THEN jsonb_build_object('ml_input', true) ELSE '{}'::jsonb END ||
               CASE WHEN i ? 'exact' THEN jsonb_build_object('exact', true) ELSE '{}'::jsonb END)
               FROM (SELECT value AS i FROM jsonb_array_elements(inputs) WITH ORDINALITY AS x(value,n)
@@ -159,16 +260,23 @@ class SqlAlchemyDetectorRepository:
         aggregation_started = case((AggregateClosure.calculation_status == "uncomputed",
             AggregateClosure.execution["started_at"].astext.cast(DateTime(timezone=True))),
             else_=AggregateClosure.snapshot_reference_at)
+        end = func.coalesce(AggregateClosure.end_utc, DetectorOutcome.data["end"].astext.cast(DateTime(timezone=True)))
         row = self.session.execute(select(DetectorOutcome.window_index.label("index"),
-            DetectorOutcome.kind, DetectorOutcome.reason, AggregateClosure.start_utc,
-            AggregateClosure.end_utc, AggregateClosure.end_utc.label("scheduled_at"),
+            DetectorOutcome.kind, DetectorOutcome.reason,
+            func.coalesce(AggregateClosure.start_utc, DetectorOutcome.data["start"].astext.cast(DateTime(timezone=True))).label("start_utc"),
+            end.label("end_utc"), end.label("scheduled_at"),
             aggregation_started.label("aggregation_started_at"),
             AggregateClosure.closed_at.label("aggregation_completed_at"),
-            AggregateClosure.time_basis, AggregateClosure.origin, AggregateClosure.close_not_before_at,
+            func.coalesce(AggregateClosure.time_basis, "event_time").label("time_basis"),
+            func.coalesce(AggregateClosure.origin, "intentional_archive").label("origin"),
+            AggregateClosure.close_not_before_at,
             DetectorOutcome.data["actual_started_at"].astext.label("evaluation_started_at"),
             DetectorOutcome.data["actual_completed_at"].astext.label("evaluation_completed_at"),
+            DetectorOutcome.data["completeness_reason"].astext.label("completeness_reason"),
+            DetectorOutcome.data["zeroed_features"].label("zeroed_features"),
+            DetectorOutcome.data["feature_error"].label("feature_error"),
             DetectorOutcome.data["late"].as_boolean().label("late")
-            ).join(AggregateClosure, AggregateClosure.origin_point_id == DetectorOutcome.working_point_id).where(
+            ).outerjoin(AggregateClosure, AggregateClosure.origin_point_id == DetectorOutcome.working_point_id).where(
                 DetectorOutcome.detector_id == detector_id, DetectorOutcome.window_index == index)).mappings().first()
         return {key: utc(value) for key, value in row.items()} if row else None
 
@@ -177,6 +285,11 @@ class SqlAlchemyDetectorRepository:
             WorkingWindowPoint.schedule_id == schedule_id, WorkingWindowPoint.window_index >= index
             ).order_by(WorkingWindowPoint.window_index).limit(1)).mappings().first()
         return {key: utc(value) for key, value in row.items()} if row else None
+
+    def working_closure(self, schedule_id, index):
+        row = self.session.scalar(select(AggregateClosure).where(
+            AggregateClosure.schedule_id == schedule_id, AggregateClosure.window_index == index))
+        return snapshot(row) if row else None
 
     def check_owner(self, owner):
         require_owner(owner)
@@ -248,7 +361,7 @@ class SqlAlchemyDetectorRepository:
             self.session.flush()
 
     @single_flush
-    def control(self, context, state, reason=None, new_request=False):
+    def control(self, context, state, reason=None, new_request=False, *, attempt=None, preserve_attempt=False):
         detector = self._row(Detector, context["detector"]["id"], True)
         if detector.revision != context["detector"]["revision"]:
             raise StaleCandidate("stale_detector_candidate")
@@ -257,15 +370,23 @@ class SqlAlchemyDetectorRepository:
         detector.execution_generation += 1
         detector.revision += 1
         detector.updated_at = context["now"]
-        if state == "failed":
-            self._failure(detector, safe_reason(reason), reason)
         if new_request:
             detector.start_request_id = uuid4()
             detector.start_requested_at = context["now"]
+            if detector.first_start_requested_at is None:
+                detector.first_start_requested_at = context["now"]
             if detector.checkpoint is None:
-                prepared = self.session.get(DetectorWarmup, detector.active_attempt_id) if detector.active_attempt_id else None
-                if not prepared or prepared.status != "prepared" or prepared.inputs_hash != digest(prepared.inputs):
-                    detector.active_attempt_id = None
+                if attempt is not None:
+                    attempt["plan"]["start_request_id"] = str(detector.start_request_id)
+                    self.session.add(DetectorWarmup(**attempt))
+                    detector.active_attempt_id = attempt["id"]
+                    detector.state, detector.reason = "warming", None
+                elif not preserve_attempt:
+                    prepared = self.session.get(DetectorWarmup, detector.active_attempt_id) if detector.active_attempt_id else None
+                    if not prepared or prepared.status != "prepared" or prepared.inputs_hash != digest(prepared.inputs):
+                        detector.active_attempt_id = None
+        if state == "failed":
+            self._failure(detector, safe_reason(reason), reason)
         if state == "running":
             detector.execution_started_at = context["now"]
             detector.state, detector.reason = "ready", None
@@ -301,6 +422,31 @@ class SqlAlchemyDetectorRepository:
         detector = self._row(Detector, detector_id)
         return {**self.aggregate_context(detector.aggregate_id), "detector": snapshot(detector)}
 
+    def worker_context(self, detector_id):
+        detector_fields = ("id", "state", "execution_state", "revision", "config_hash", "evaluation_mode",
+            "consumed_index", "evaluated_index", "evaluation_start_index", "start_request_id",
+            "active_attempt_id", "execution_generation")
+        schedule_fields = ("anchor_utc", "duration_seconds", "online_start_index", "paused", "active_cleanup_id")
+        has_checkpoint = case((Detector.execution_state == "starting",
+            Detector.checkpoint.is_not(None) & (Detector.checkpoint != JSON.NULL)), else_=False)
+        row = self.session.execute(select(*(getattr(Detector, key) for key in detector_fields),
+            *(getattr(AggregateSchedule, key) for key in schedule_fields),
+            AggregateSchedule.execution_generation.label("schedule_generation"),
+            Aggregate.execution_mode, Aggregate.skipped_ranges, DetectorWarmup.status.label("warmup_status"),
+            has_checkpoint.label("has_checkpoint"), func.clock_timestamp().label("now"))
+            .select_from(Detector)
+            .join(Aggregate, Detector.aggregate_id == Aggregate.id)
+            .join(AggregateSchedule, Aggregate.schedule_id == AggregateSchedule.id)
+            .outerjoin(DetectorWarmup, Detector.active_attempt_id == DetectorWarmup.id)
+            .where(Detector.id == detector_id)).mappings().first()
+        if row is None:
+            raise DetectionError("detector_context_not_found")
+        return {"detector": {key: row[key] for key in (*detector_fields, "has_checkpoint")},
+                "schedule": {**{key: utc(row[key]) for key in schedule_fields},
+                             "execution_generation": row["schedule_generation"]},
+                "aggregate": {key: row[key] for key in ("execution_mode", "skipped_ranges")},
+                "warmup": {"status": row["warmup_status"]}, "now": utc(row["now"])}
+
     def history_metadata(self, detector_id, attempt_id):
         # One bounded statement pins all metadata used by this history batch.
         row = self.session.execute(select(Detector, Aggregate, AggregateSchedule, DetectorWarmup)
@@ -318,8 +464,10 @@ class SqlAlchemyDetectorRepository:
                  "schedule": snapshot(schedule)}, snapshot(attempt))
 
     def lock_context(self, detector_id):
-        detector = self._row(Detector, detector_id)
-        context = self.aggregate_context(detector.aggregate_id, True)
+        aggregate_id = self.session.scalar(select(Detector.aggregate_id).where(Detector.id == detector_id))
+        if aggregate_id is None:
+            raise DetectionError("detector_context_not_found")
+        context = self.aggregate_context(aggregate_id, True)
         detector = self._row(Detector, detector_id, True)
         return {**context, "detector": snapshot(detector)}
 
@@ -343,12 +491,15 @@ class SqlAlchemyDetectorRepository:
             result.append(data)
         return result
 
-    def next_working_point(self, schedule_id, after_index, evaluation_start_index):
+    def next_working_point(self, schedule_id, after_index, evaluation_start_index, *, exact=False):
         query = select(WorkingWindowPoint).where(
             WorkingWindowPoint.schedule_id == schedule_id,
             WorkingWindowPoint.window_index >= evaluation_start_index)
         if after_index is not None:
             query = query.where(WorkingWindowPoint.window_index > after_index)
+        if exact:
+            index = after_index + 1 if after_index is not None else evaluation_start_index
+            query = query.where(WorkingWindowPoint.window_index == index)
         rows = self._points(query.order_by(WorkingWindowPoint.window_index).limit(1))
         return rows[0] if rows else None
 
@@ -434,10 +585,17 @@ class SqlAlchemyDetectorRepository:
         detector = self._checked(context)
         if detector.state != "ready" or detector.execution_state != "running":
             raise StaleCandidate("detector_not_ready")
-        stored = self._row(WorkingWindowPoint, point["id"])
+        if point.get("payload_state") == "cleared":
+            stored = self.session.get(AggregateClosure, point["id"], populate_existing=True)
+            if stored is None or stored.payload_state != "cleared":
+                raise StaleCandidate("input_identity_changed")
+        else:
+            stored = self._row(WorkingWindowPoint, point["id"])
         if stored.schedule_id != context["schedule"]["id"] or stored.window_index != point["window_index"]:
             raise StaleCandidate("input_identity_changed")
-        detector.checkpoint, detector.consumed_index = checkpoint, point["window_index"]
+        if detector.config.get("adaptation_mode") != "fixed":
+            detector.checkpoint = checkpoint
+        detector.consumed_index = point["window_index"]
         provenance = [snapshot(row) for row in self.session.scalars(select(DetectorRecovery).where(
             DetectorRecovery.detector_id == detector.id,
             DetectorRecovery.first_index <= point["window_index"],
@@ -470,10 +628,21 @@ class SqlAlchemyDetectorRepository:
         self.session.flush()
 
     @single_flush
-    def diagnose(self, context, state, reason):
+    def save_archive_skip(self, context, first_index, last_index, start, end):
+        detector = self._checked(context)
+        detector.consumed_index = last_index
+        data = {"first_index": first_index, "start": start.isoformat(), "end": end.isoformat(), "late": False}
+        outcome = {"kind": "skipped", "reason": "intentional_archive", "data": data}
+        detector.last_consumed_projection = {"point": None, "outcome": {**outcome, "window_index": last_index}}
+        self.session.add(DetectorOutcome(id=uuid4(), detector_id=detector.id, working_point_id=None,
+            window_index=last_index, revision=detector.revision, **outcome))
+        self.session.flush()
+
+    @single_flush
+    def diagnose(self, context, state, reason, *, retry=False):
         detector = self._checked(context)
         detector.state, detector.reason = state, safe_reason(reason)
-        if state in {"error", "waiting"}:
+        if state in {"error", "waiting"} and not retry:
             detector.execution_state, detector.failure_code = "failed", safe_reason(reason)
             self._failure(detector, detector.failure_code, reason)
         self.session.flush()

@@ -1,5 +1,6 @@
 """Permanent selector, fixture and early-failure checks for smoke browser mode."""
 import runpy
+from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -7,8 +8,29 @@ from unittest.mock import Mock
 import pytest
 
 from scripts import browser_test_scenarios as browser
+from scripts.browser_detector_fixture import use_physical_retention_clock
 
 FIXTURE_CONTAINER = "a" * 64
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_auto_history_retention_adapter_uses_repository_flag_and_physical_clock(monkeypatch, enabled):
+    monkeypatch.syspath_prepend(str(browser.ROOT / "backend"))
+    from app.repositories.sqlalchemy.aggregates import SqlAlchemyAggregateRepository
+
+    repository = SqlAlchemyAggregateRepository(Mock())
+    physical = datetime(2026, 11, 26, tzinfo=UTC)
+    logical = physical + timedelta(seconds=60)
+    aggregate = SimpleNamespace(created_at=logical)
+    schedule = object()
+    repository.now = Mock(return_value=physical)
+    add_state = Mock()
+    repository.add_retention_state = add_state
+    use_physical_retention_clock(repository)
+    repository.now = Mock(return_value=logical)
+
+    repository.add(aggregate, schedule, enabled)
+    add_state.assert_called_once_with(aggregate, physical, enabled)
 
 
 def arguments(**changes):

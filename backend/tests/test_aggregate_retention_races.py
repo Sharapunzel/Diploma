@@ -17,7 +17,13 @@ from retention_assertions import (
 )
 from sqlalchemy import event, func, select, update
 from sqlalchemy.exc import DBAPIError
-from test_aggregate_retention import history, maintain, read_state, settle
+from test_aggregate_retention import (
+    attach_running_checkpoint,
+    history,
+    maintain,
+    read_state,
+    settle,
+)
 from test_event_time_pipeline import context, create, migrated, turns, write_event
 
 from app.adapters.detector_lock import DetectorSessionLock
@@ -178,7 +184,7 @@ def test_preparation_progress_is_atomic_with_revision_and_failed_restart_uses_ne
 
 def test_present_pending_claim_is_replanned_without_deleting_or_counting(context):
     db, _, _, _ = context
-    card, ids = history(context)
+    card, ids = history(context, automatic=True)
     with db.session_factory.begin() as session:
         state = session.get(AggregateRetentionState, card.id)
         state.pending_closure_id, state.pending_phase = ids[0], "claim"
@@ -196,7 +202,7 @@ def test_present_pending_claim_is_replanned_without_deleting_or_counting(context
 
 def test_plan_to_preparing_race_replans_without_publishing_cleared_base(context, monkeypatch):
     db, catalog, _, _ = context
-    card, ids = history(context, count=16, first_index=504)
+    card, ids = history(context, count=16, first_index=504, automatic=True)
     with owner(context) as token, db.session_factory() as session:
         service = build_detector_service(session, catalog, token)
         identity = service.create(card.id, UUID(int=1), "Plan publication", config={"sample_size": 8, "output_after": 8})
@@ -224,7 +230,7 @@ def test_plan_to_preparing_race_replans_without_publishing_cleared_base(context,
 
 def test_published_preparing_plan_pins_old_base_after_new_tail(context, monkeypatch):
     db, catalog, _, _ = context
-    card, ids = history(context, count=16, first_index=504)
+    card, ids = history(context, count=16, first_index=504, automatic=True)
     with owner(context) as token, db.session_factory() as session:
         service = build_detector_service(session, catalog, token)
         identity = service.create(card.id, UUID(int=1), "Frozen publication", config={"sample_size": 8, "output_after": 8})
@@ -243,7 +249,7 @@ def test_published_preparing_plan_pins_old_base_after_new_tail(context, monkeypa
             assert result["status"] == "protected", result
             state = read_state(context, card.id)
             assert state["keep_from_index"] == 504 and state["auto_cleared_total"] == 0
-            assert state["protected_by"][0]["reason"] == "frozen_warmup"
+            assert any(row["reason"] == "frozen_warmup" for row in state["protected_by"])
             return original(*args)
         monkeypatch.setattr(service.history, "materialize", race)
         result = service.prepare_warmup(identity)
@@ -256,7 +262,7 @@ def test_published_preparing_plan_pins_old_base_after_new_tail(context, monkeypa
 
 def test_later_initial_history_behind_old_progress_is_found_without_regeneration(context):
     db, catalog, _, _ = context
-    card, ids = history(context, omit_indices={3})
+    card, ids = history(context, omit_indices={3}, automatic=True)
     settle(context, card.id, 7)
     late_history = add_closure(context, card, 3)
     settle(context, card.id, 8)
@@ -272,7 +278,7 @@ def test_later_initial_history_behind_old_progress_is_found_without_regeneration
 @pytest.mark.parametrize("wrong", ["missing", "foreign", "phase", "transaction"])
 def test_membership_authority_is_specific_even_after_logical_clear(context, monkeypatch, wrong):
     db, catalog, _, _ = context
-    card, ids = history(context, members=1)
+    card, ids = history(context, members=1, automatic=True)
     with db.session_factory() as session:
         api = build_aggregate_service(session, catalog)
         commit, first = api.uow.commit, [True]
@@ -387,7 +393,7 @@ def test_missing_state_blocks_manual_delete_and_preserves_existing_fence(context
 
 def test_new_processes_resume_physical_work_without_counter_or_claim_replay(context, monkeypatch):
     db, catalog, _, _ = context
-    card, ids = history(context, members=5001)
+    card, ids = history(context, members=5001, automatic=True)
     with db.session_factory() as session:
         api = build_aggregate_service(session, catalog)
         commit, first = api.uow.commit, [True]
@@ -399,6 +405,8 @@ def test_new_processes_resume_physical_work_without_counter_or_claim_replay(cont
         monkeypatch.setattr(api.uow, "commit", crash_after_claim)
         assert api.maintain(card.id)["pending"]
     initial = read_state(context, card.id)
+    with db.session_factory() as session:
+        build_aggregate_service(session, catalog).set_auto_cleanup(card.id, False)
     program = """import os
 from uuid import UUID
 from app.db import Database
@@ -436,8 +444,9 @@ def test_actual_prepared_inputs_survive_source_release_and_are_reused(context, m
         for second in range(1 + index % 3):
             write_event(context, (anchor + timedelta(seconds=index * 300 + second)).isoformat(), offset=offset, value=index - 500)
             offset += 1
-    card, _ = create(context, anchor, 300)
+    card, _ = create(context, anchor, 300, auto_cleanup_enabled=True)
     turns(context, card.id, 60)
+    attach_running_checkpoint(context, card, 520)
     with owner(context) as token, db.session_factory() as session:
         service = build_detector_service(session, catalog, token)
         identity = service.create(card.id, UUID(int=1), "Saved batch", config={"sample_size": 8, "output_after": 8})
@@ -473,7 +482,7 @@ def test_actual_prepared_inputs_survive_source_release_and_are_reused(context, m
 
 def test_outcome_gc_over_5000_preserves_projection_finding_and_membership_identity(context, monkeypatch):
     db, catalog, _, _ = context
-    card, ids = history(context, members=1)
+    card, ids = history(context, members=1, automatic=True)
     with db.session_factory() as session:
         api = build_aggregate_service(session, catalog)
         commit, first = api.uow.commit, [True]

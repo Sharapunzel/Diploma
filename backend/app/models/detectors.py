@@ -11,6 +11,7 @@ from sqlalchemy import (
     Index,
     Text,
     UniqueConstraint,
+    false,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -23,6 +24,7 @@ class DetectorCommand(Base):
     __tablename__ = "detector_commands"
     __table_args__ = (
         UniqueConstraint("actor_id", "action", "key", name="uq_detector_command_scope"),
+        Index("ix_detector_command_target", "detector_id"),
         CheckConstraint("action IN ('create','start','stop')", name="action_valid"),
         CheckConstraint("length(key) BETWEEN 1 AND 200 AND btrim(key) <> ''", name="key_valid"),
         CheckConstraint("length(fingerprint) = 64", name="fingerprint_valid"),
@@ -40,6 +42,15 @@ class DetectorCommand(Base):
     start_request_id: Mapped[UUID | None] = mapped_column()
 
 
+class DeletedDetectorCreateKey(Base):
+    __tablename__ = "deleted_detector_create_keys"
+    __table_args__ = (
+        CheckConstraint("length(key_hash) = 64", name="key_hash_valid"),
+        {"schema": "logs"},
+    )
+    key_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+
+
 class Detector(Base):
     __tablename__ = "detectors"
     __table_args__ = (
@@ -49,6 +60,11 @@ class Detector(Base):
         CheckConstraint("revision >= 0", name="revision_valid"),
         CheckConstraint("step_seconds > 0", name="step_valid"),
         CheckConstraint("evaluation_start_index IS NULL OR evaluation_start_index >= 0", name="start_valid"),
+        CheckConstraint("(history_mode = 'automatic' AND history_start_utc IS NULL AND history_end_utc IS NULL) OR "
+            "(history_mode = 'manual' AND history_start_utc IS NOT NULL AND history_end_utc IS NOT NULL "
+            "AND history_start_utc < history_end_utc)", name="history_period_valid"),
+        CheckConstraint("(evaluation_mode IN ('legacy','after_warmup','now') AND evaluation_start_utc IS NULL) OR "
+            "(evaluation_mode = 'custom' AND evaluation_start_utc IS NOT NULL)", name="evaluation_mode_valid"),
         Index("ix_detector_aggregate", "aggregate_id"),
         {"schema": "logs"},
     )
@@ -68,6 +84,15 @@ class Detector(Base):
     accelerated: Mapped[bool] = mapped_column(default=False)
     step_seconds: Mapped[int] = mapped_column()
     accelerated_used: Mapped[bool] = mapped_column(default=False)
+    allow_empty_incomplete: Mapped[bool] = mapped_column(server_default=false())
+    include_empty_windows: Mapped[bool] = mapped_column(server_default=false())
+    allow_warmup_gaps: Mapped[bool] = mapped_column(server_default=false())
+    history_mode: Mapped[str] = mapped_column(Text, server_default="automatic")
+    history_start_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    history_end_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    evaluation_mode: Mapped[str] = mapped_column(Text, server_default="legacy")
+    evaluation_start_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    first_start_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     active_attempt_id: Mapped[UUID | None] = mapped_column(ForeignKey(
         "logs.detector_warmups.id", name="fk_detector_active_attempt", use_alter=True,
         deferrable=True, initially="DEFERRED", ondelete="RESTRICT"))
@@ -137,14 +162,19 @@ class DetectorOutcome(Base):
     __tablename__ = "detector_outcomes"
     __table_args__ = (
         Index("uq_detector_outcome_input", "detector_id", "working_point_id", unique=True),
+        Index("ix_detector_outcome_window", "detector_id", "window_index"),
+        Index("uq_detector_outcome_archive_end", "detector_id", "window_index", unique=True,
+            postgresql_where=text("working_point_id IS NULL")),
         Index("ix_outcome_retention_remaining", "working_point_id", "id",
             postgresql_where=text("(data ->> 'compacted')::boolean IS DISTINCT FROM true")),
         CheckConstraint("kind IN ('evaluated','skipped')", name="kind_valid"),
+        CheckConstraint("working_point_id IS NOT NULL OR (kind = 'skipped' AND reason IS NOT NULL "
+            "AND reason = 'intentional_archive')", name="range_outcome_valid"),
         {"schema": "logs"},
     )
     id: Mapped[UUID] = mapped_column(primary_key=True)
     detector_id: Mapped[UUID] = mapped_column(ForeignKey("logs.detectors.id", ondelete="RESTRICT"))
-    working_point_id: Mapped[UUID] = mapped_column(ForeignKey("logs.aggregate_closures.origin_point_id", ondelete="RESTRICT"))
+    working_point_id: Mapped[UUID | None] = mapped_column(ForeignKey("logs.aggregate_closures.origin_point_id", ondelete="RESTRICT"))
     window_index: Mapped[int] = mapped_column(BigInteger)
     revision: Mapped[int] = mapped_column(BigInteger)
     kind: Mapped[str] = mapped_column(Text)
@@ -159,7 +189,7 @@ class Finding(Base):
         {"schema": "logs"},
     )
     id: Mapped[UUID] = mapped_column(primary_key=True)
-    detector_id: Mapped[UUID] = mapped_column(ForeignKey("logs.detectors.id", ondelete="RESTRICT"))
+    detector_id: Mapped[UUID] = mapped_column()
     working_point_id: Mapped[UUID] = mapped_column(ForeignKey("logs.aggregate_closures.origin_point_id", ondelete="RESTRICT"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     late: Mapped[bool] = mapped_column(default=False, server_default=text("false"))

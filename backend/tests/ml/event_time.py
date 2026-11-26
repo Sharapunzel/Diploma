@@ -8,22 +8,155 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.adapters.detector_lock import DetectorSessionLock
-from app.adapters.model_runtime import ModelRuntime
-from app.aggregate_composition import build_aggregate_service
-from app.detection.model_process import BoundedModelFactory
-from app.detector_composition import build_detector_service
-from app.models import Finding
+from test_event_time_pipeline import (
+    context as archive_context,
+)
 from test_event_time_pipeline import (
     create,
     turns,
     write_event,
 )
+from test_event_time_pipeline import (
+    migrated as migrated_schema,
+)
 
-pytest_plugins = ["test_event_time_pipeline"]
+from app.adapters.detector_lock import DetectorSessionLock
+from app.adapters.model_runtime import ModelRuntime
+from app.aggregate_composition import build_aggregate_service
+from app.detection.contracts import DetectionError
+from app.detection.model_process import BoundedModelFactory
+from app.detector_composition import build_detector_service
+from app.models import AggregateClosure, Detector, DetectorOutcome, Finding
+from app.models.detectors import DeletedDetectorCreateKey
+from app.repositories.sqlalchemy.detectors import create_key_hash
+from app.repositories.sqlalchemy.findings import SqlAlchemyFindingRepository
+from app.schemas.findings import FindingListQuery
+from app.services.implementations.findings import FindingServiceImpl
+
+# Register these fixtures even when the pipeline module itself is also selected.
+context = archive_context
+migrated = migrated_schema
+
+
+def test_manual_history_evaluates_next_archive_then_resumes_to_online(context, request, monkeypatch):
+    database, catalog, _, _ = context
+    runtime = ModelRuntime()
+    request.addfinalizer(runtime.close)
+    models = BoundedModelFactory(transport=runtime)
+    duration, last_archive = 86400, 65
+    online = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=15)
+    anchor = online - timedelta(seconds=(last_archive + 1) * duration)
+
+    def instant(index):
+        return anchor + timedelta(seconds=index * duration)
+
+    for index in range(last_archive + 1):
+        write_event(context, (instant(index) + timedelta(seconds=2)).isoformat(), offset=index,
+                    value=1_000_000 if index == 64 else 10 + index % 3)
+    card, _ = create(context, anchor, duration)
+    assert card.online_start_index == last_archive + 1
+
+    def close(index, clock):
+        for _ in range(220):
+            with database.session_factory() as session:
+                closed = session.scalar(select(AggregateClosure).where(
+                    AggregateClosure.aggregate_id == card.id, AggregateClosure.window_index == index))
+                if closed:
+                    return closed.origin_point_id
+                aggregates = build_aggregate_service(session, catalog)
+                aggregates.repository.now = lambda: clock
+                aggregates.advance(card.id)
+        pytest.fail(f"No saved closure {index}")
+
+    close(last_archive, datetime.now(UTC))
+    actor, key = uuid4(), uuid4().hex
+    lock = DetectorSessionLock(os.environ["TEST_DATABASE_URL"])
+    try:
+        pid = lock.acquire()
+        assert pid is not None
+        with database.session_factory() as session:
+            owner = build_detector_service(session, catalog).acquire_owner(uuid4(), pid)
+            service = build_detector_service(session, catalog, owner, models=models)
+            receipt = service.command("create", actor, key, payload={"aggregate_id": card.id, "name": "Archive",
+                "config": {"sample_size": 32, "output_after": 32, "trees": 20}, "history_mode": "manual",
+                "history_start_utc": instant(0), "history_end_utc": instant(64)})
+            identity = receipt["detector_id"]
+            accepted = service.command("start", actor, "start", identity)
+            assert service.public_card(identity).first_evaluation_start_utc == instant(64)
+            assert service.begin_start(identity)["state"] == "starting"
+            prepared = service.prepare_warmup(identity)
+            assert prepared["inputs"] == 64 and prepared["plan"]["evaluation_start_index"] == 64
+            assert prepared["plan"]["start_request_id"] == str(accepted["start_request_id"])
+            assert service.warmup(identity)["state"] == "ready"
+            result = service.advance_one(identity)
+            assert result["state"] == "evaluated" and result["finding"], result
+            finding = session.scalar(select(Finding).where(Finding.detector_id == identity))
+            assert datetime.fromisoformat(finding.data["start"]) == instant(64)
+            assert datetime.fromisoformat(finding.data["event_time_min"]) == instant(64) + timedelta(seconds=2)
+            assert datetime.fromisoformat(finding.data["aggregation_completed_at"]).date() > instant(64).date()
+            assert datetime.fromisoformat(finding.data["evaluation_completed_at"]).date() > instant(64).date()
+            findings = FindingServiceImpl(SqlAlchemyFindingRepository(session))
+            page = findings.page(FindingListQuery(detector_id=identity,
+                timestamp_from=instant(64), timestamp_to=instant(65)))
+            assert [(row.id, row.window_start, row.window_end) for row in page.items] == [
+                (finding.id, instant(64), instant(65))]
+            details = findings.card(finding.id)
+            assert details.source_id == card.source_id and details.time_basis == "event_time"
+            assert details.event_range.timestamp_from == instant(64) + timedelta(seconds=2)
+            assert details.event_range.timestamp_to == details.event_range.timestamp_from + timedelta(microseconds=1)
+            service.stop(identity)
+            stopped = service.state(identity)["detector"]
+            assert stopped["consumed_index"] == stopped["evaluated_index"] == 64
+
+        write_event(context, (online + timedelta(seconds=2)).isoformat(), offset=last_archive + 1, value=11)
+        write_event(context, (instant(last_archive + 2) + timedelta(seconds=2)).isoformat(),
+                    offset=last_archive + 2, value=12)
+        clock = online + timedelta(seconds=3 * duration)
+        online_point = close(last_archive + 1, clock)
+        runtime.close()
+        restored_runtime = ModelRuntime()
+        request.addfinalizer(restored_runtime.close)
+        models = BoundedModelFactory(transport=restored_runtime)
+        lock.close()
+        pid = lock.acquire()
+        assert pid is not None
+        with database.session_factory() as session:
+            owner = build_detector_service(session, catalog).acquire_owner(uuid4(), pid)
+            service = build_detector_service(session, catalog, owner, models=models)
+            service.start(identity)
+            service.begin_start(identity)
+            assert service.resume(identity)["state"] == "running"
+            original = service.repository.read_context
+            monkeypatch.setattr(service.repository, "read_context", lambda target: {**original(target), "now": clock})
+            assert service.advance_one(identity)["state"] == "evaluated"
+            assert service.advance_one(identity)["point_id"] == online_point
+            indices = session.scalars(select(DetectorOutcome.window_index).where(
+                DetectorOutcome.detector_id == identity).order_by(DetectorOutcome.window_index)).all()
+            assert indices == [64, 65, 66]
+
+            restore = models.restore
+
+            def delete_during_restore(*args):
+                model = restore(*args)
+                with database.session_factory() as deleting:
+                    build_detector_service(deleting, catalog).delete(identity)
+                return model
+
+            close(67, clock)
+            monkeypatch.setattr(models, "restore", delete_during_restore)
+            with pytest.raises(DetectionError, match="detector_context_not_found"):
+                service.advance_one(identity)
+            assert session.get(Detector, identity) is None
+            assert session.scalar(select(DetectorOutcome).where(DetectorOutcome.detector_id == identity)) is None
+            assert session.scalar(select(Finding).where(Finding.detector_id == identity)) is not None
+    finally:
+        lock.close()
+        with database.session_factory.begin() as session:
+            session.execute(delete(DeletedDetectorCreateKey).where(
+                DeletedDetectorCreateKey.key_hash == create_key_hash(actor, key)))
 
 
 @pytest.mark.parametrize("accelerated", [False, True])

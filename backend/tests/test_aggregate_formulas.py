@@ -8,12 +8,14 @@ from uuid import UUID, uuid4
 
 import pytest
 import test_aggregate_service as aggregate_cases
+from pydantic import ValidationError
+from test_aggregate_sql import calculate
+
 from app.aggregation.budget import estimate
 from app.aggregation.results import AggregateStatistics, FeatureStatistics, interpret_result
 from app.aggregation.rules import AggregateRule, Limits, RuleError, compile_rule, operator_catalog
 from app.schemas.aggregates import CreateAggregateRequest
-from pydantic import ValidationError
-from test_aggregate_sql import calculate
+from app.services.implementations.aggregates import _creation_request_digest
 
 pytest_plugins = ["test_aggregate_sql"]
 
@@ -45,12 +47,10 @@ def test_head_legacy_goldens(catalog):
         name="Legacy", rule_hash=LEGACY_HASH)
     document = body.model_dump(mode="json")
     assert "auxiliary" not in document["aggregate_rule"]
-    for feature in document["aggregate_rule"]["features"]:
-        if feature.get("percentile") is None:
-            feature.pop("percentile", None)
     assert "aggregate" not in document["aggregate_rule"]["features"][1]["expr"]
-    assert hashlib.sha256(json.dumps(document, ensure_ascii=False, sort_keys=True,
-        separators=(",", ":")).encode()).hexdigest() == LEGACY_DIGEST
+    assert _creation_request_digest(body) == LEGACY_DIGEST
+    assert _creation_request_digest(body.model_copy(update={"auto_cleanup_enabled": False})) == LEGACY_DIGEST
+    assert _creation_request_digest(body.model_copy(update={"auto_cleanup_enabled": True})) != LEGACY_DIGEST
     assert hashlib.sha256(json.dumps(operator_catalog(), ensure_ascii=False, sort_keys=True,
         separators=(",", ":")).encode()).hexdigest() == "734e9fe453c32c0d4a2f7b31a9869117b2795e2216d525134b368ff58fe170b4"
 

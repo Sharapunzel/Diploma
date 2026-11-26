@@ -91,7 +91,10 @@ test("findings dialog uses the available viewport, both themes and keyboard focu
       modal.getByRole("heading", { name: "Степень аномальности" }),
     ).toBeVisible();
     await expect(
-      modal.getByText("12345678901234567890.00001234"),
+      modal.getByText("12345678901234567890,00001234", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      modal.getByText("12345678901234567889,123456", { exact: true }),
     ).toBeVisible();
     const legend = modal.getByRole("list", { name: "Доли вкладов признаков" });
     await expect(legend.getByText(/Нулевой вклад.*0/)).toBeAttached();

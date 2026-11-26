@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
   calendarInputValue,
   inspectAggregateScreen,
+  selectAggregateSource,
 } from "./aggregates.visual";
 import { parse, stringify } from "lossless-json";
 
@@ -107,14 +108,7 @@ export async function fillBase(
   fixture: SourceFixture = config!,
 ) {
   await page.getByLabel("Имя агрегата", { exact: true }).fill(name);
-  await page
-    .getByRole("combobox", { name: "Собственный источник", exact: true })
-    .click();
-  const response = await page.request.get("/api/v1/sources?limit=50&offset=0");
-  const source = (await response.json()).items.find(
-    (s: { id: string }) => s.id === fixture.sources[sourceIndex],
-  );
-  await page.getByTitle(source.name, { exact: true }).click();
+  await selectAggregateSource(page, fixture.sources[sourceIndex]);
   await page.getByLabel("Пояс отображения", { exact: true }).fill("UTC");
   await page.getByLabel("Длительность, секунды", { exact: true }).fill("1");
   await page
@@ -141,6 +135,57 @@ export async function checkPreview(page: Page) {
     page.getByRole("region", { name: "Оценка ресурсов", exact: true }),
   ).toHaveCount(1);
 }
+test("automatic cleanup can be enabled when creating an aggregate and changed on its card", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  await login(page);
+  await page
+    .getByRole("button", { name: "Создать агрегат", exact: true })
+    .click();
+  const toggle = page.getByRole("switch", { name: "Автоматическая очистка" });
+  await expect(toggle).not.toBeChecked();
+  await page.screenshot({
+    path: test.info().outputPath("aggregate-auto-cleanup-create-off.png"),
+  });
+  await fillBase(page, "Настройка автоматической очистки");
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+  await checkPreview(page);
+  const created = page.waitForResponse(
+    (response) =>
+      response.url().endsWith("/api/v1/aggregates") &&
+      response.request().method() === "POST",
+  );
+  await page
+    .getByRole("button", { name: "Создать агрегат", exact: true })
+    .click();
+  const response = await created;
+  expect(response.status()).toBe(201);
+  expect(response.request().postDataJSON().auto_cleanup_enabled).toBe(true);
+  const aggregate = await response.json();
+  await expect(page).toHaveURL(new RegExp(`/aggregates/${aggregate.id}$`));
+  const section = page.getByRole("region", {
+    name: "Автоматическое хранение истории",
+  });
+  const cardToggle = section.getByRole("switch", {
+    name: "Автоматическая очистка",
+  });
+  await expect(cardToggle).toBeChecked();
+  await expect(section).toContainText("Автоочистка ждёт работающего детектора");
+  await section.screenshot({
+    path: test.info().outputPath("aggregate-auto-cleanup-waiting.png"),
+  });
+  await cardToggle.click();
+  await expect(section).toContainText("Автоматическая очистка выключена.");
+  await page.reload();
+  await expect(cardToggle).not.toBeChecked();
+  await expect(section).toContainText("Автоматическая очистка выключена.");
+  await section.screenshot({
+    path: test.info().outputPath("aggregate-auto-cleanup-card-off.png"),
+  });
+});
+
 test("real UI creates on two sources, previews, preserves exact values and original identity through copy/lifecycle/history", async ({
   page,
 }) => {

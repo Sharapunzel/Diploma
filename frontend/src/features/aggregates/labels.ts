@@ -85,3 +85,6 @@ export function reasonText(reason: string | null) {
       ? `${reasons[reason]} (${reason})`
       : "Причина недоступна в текущем интерфейсе; состояние не считается подтверждённым.";
 }
+export function completenessMessage(reason: string) {
+  return reasons[reason] ?? "Полнота исходных событий не подтверждена";
+}

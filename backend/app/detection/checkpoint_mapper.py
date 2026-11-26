@@ -44,7 +44,7 @@ def validate_mapper(mapper, config, updates, check):
             "centerOfMassEnabled": False, "saveTreeStateEnabled": True,
             "saveSamplerStateEnabled": True, "saveCoordinatorStateEnabled": True}.items():
         require(forest[key] is expected)
-    require(forest["precision"] == "FLOAT_32" and forest["timeDecay"] == 1 / config.sample_size
+    require(forest["precision"] == "FLOAT_32" and forest["timeDecay"] == config.sampling_decay
             and forest["boundingBoxCacheFraction"] == 1)
     number(forest["timeDecay"])
     number(forest["boundingBoxCacheFraction"])
@@ -73,7 +73,7 @@ def validate_mapper(mapper, config, updates, check):
         counts(sampler, capacity=config.sample_size, size=config.sample_size)
         require(sampler["capacity"] == config.sample_size and sampler["compressed"] is True
                 and sampler["storeSequenceIndicesEnabled"] is False
-                and sampler["timeDecay"] == 1 / config.sample_size
+                and sampler["timeDecay"] == config.sampling_decay
                 and sampler["initialAcceptFraction"] == 1)
         number(sampler["timeDecay"])
         number(sampler["initialAcceptFraction"])

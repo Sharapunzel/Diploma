@@ -23,6 +23,13 @@ DEPENDENCY_KEYS = ("id", "revision", "config_hash", "execution_state", "executio
     "start_request_id", "active_attempt_id", "consumed_index", "evaluation_start_index", "state", "failure_code")
 
 
+def running_trained_detector(aggregate_id):
+    return select(Detector.id).where(
+        Detector.aggregate_id == aggregate_id, Detector.execution_state == "running",
+        Detector.state == "ready", Detector.checkpoint.is_not(None),
+        Detector.checkpoint != JSON.NULL).exists()
+
+
 class SqlAlchemyAggregateRetentionQueries:
     def maintenance_budget(self, budget):
         remaining = budget.milliseconds()
@@ -31,11 +38,16 @@ class SqlAlchemyAggregateRetentionQueries:
                 func.set_config("statement_timeout", str(remaining), True),
                 func.set_config("lock_timeout", str(min(50, remaining)), True)))
 
-    def add_retention_state(self, aggregate, now):
+    def add_retention_state(self, aggregate, now, enabled=False):
         self.session.add(AggregateRetentionState(aggregate_id=aggregate.id, policy_version=POLICY_VERSION,
             next_check_at=now + timedelta(seconds=(aggregate.id.int >> 96) % 60),
-            status="scheduled", retry_count=0, protected_by=[], auto_cleared_total=0, history_revision=0))
+            status="scheduled", retry_count=0, protected_by=[], auto_cleared_total=0, history_revision=0,
+            enabled=enabled))
         self.session.flush()
+
+    def retention_has_running_detector(self, aggregate_id, budget):
+        self.maintenance_budget(budget)
+        return self.session.scalar(select(running_trained_detector(aggregate_id)))
 
     def maintenance_due(self, limit=100, exclude_ids=()):
         query = select(AggregateRetentionState.aggregate_id).where(
@@ -218,6 +230,9 @@ class SqlAlchemyAggregateRetentionQueries:
                     "start", DetectorOutcome.data["start"], "end", DetectorOutcome.data["end"],
                     "actual_started_at", DetectorOutcome.data["actual_started_at"],
                     "actual_completed_at", DetectorOutcome.data["actual_completed_at"],
+                    "completeness_reason", DetectorOutcome.data["completeness_reason"],
+                    "feature_error", DetectorOutcome.data["feature_error"],
+                    "zeroed_features", DetectorOutcome.data["zeroed_features"],
                     "late", DetectorOutcome.data["late"], "recovery", DetectorOutcome.data["recovery"])))
         return ids[-1] if ids else None
 
@@ -231,15 +246,20 @@ class SqlAlchemyAggregateRetentionQueries:
         # newly shortened range.
         row = self.session.execute(select(*(getattr(AggregateRetentionState, key) for key in keys),
             AggregateRetentionState.last_checked_at, AggregateRetentionState.next_check_at,
-            AggregateRetentionState.protected_by,
+            AggregateRetentionState.protected_by, AggregateRetentionState.enabled,
+            running_trained_detector(aggregate_id).label("has_running_detector"),
             select(func.min(AggregateClosure.window_index)).where(*present).scalar_subquery().label("retained_from_index"),
             select(func.max(AggregateClosure.window_index)).where(*present).scalar_subquery().label("retained_to_index"))
             .where(AggregateRetentionState.aggregate_id == aggregate_id)).mappings().first()
         if row is None:
             return {**dict.fromkeys(keys), "status": "error", "reason": "retention_state_missing",
+                "enabled": False, "block_reason": None,
                 "checked_at": None, "next_check_at": None, "protected_by": [],
                 "retained_from_index": None, "retained_to_index": None}
         return {**{key: row[key] for key in keys},
+            "enabled": row["enabled"],
+            "block_reason": ("auto_cleanup_disabled" if not row["enabled"] else
+                "auto_cleanup_waiting_for_detector" if not row["has_running_detector"] else None),
             "status": row["status"] if row["status"] in STATUSES else "error",
             "reason": row["reason"] if row["reason"] in REASONS else None,
             "checked_at": row["last_checked_at"], "next_check_at": row["next_check_at"],

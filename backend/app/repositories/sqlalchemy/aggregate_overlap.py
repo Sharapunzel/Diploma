@@ -20,9 +20,14 @@ class SqlAlchemyAggregateOverlapQueries:
             raise DetectionError("warmup_window_uncomputed")
         ids = [c.origin_point_id for c in closures]
         self.read_budget(budget.milliseconds())
-        qualities = list(self.session.scalars(select(WorkingWindowPoint.completeness).where(WorkingWindowPoint.id.in_(ids))))
-        if len(qualities) != len(ids) or any(q != "complete" for q in qualities):
-            raise DetectionError("coverage:unknown")
+        qualities = self.session.execute(select(
+            WorkingWindowPoint.completeness, WorkingWindowPoint.completeness_reason
+        ).where(WorkingWindowPoint.id.in_(ids)).order_by(WorkingWindowPoint.window_index)).all()
+        if len(qualities) != len(ids):
+            raise DetectionError("warmup_canonical_coverage_missing")
+        completeness = ("interrupted" if any(q == "interrupted" for q, _ in qualities)
+                        else "unknown" if any(q != "complete" for q, _ in qualities) else "complete")
+        reasons = list(dict.fromkeys(reason for quality, reason in qualities if quality != "complete"))
         membership = select(AggregateMembership).where(AggregateMembership.closure_id.in_(ids),
             AggregateMembership.event_time >= start, AggregateMembership.event_time < end).subquery()
         pair = func.jsonb_build_array(ParsedLog.ecs_data, ParsedLog.normalization_diagnostics).cast(Text)
@@ -42,4 +47,4 @@ class SqlAlchemyAggregateOverlapQueries:
         self.read_budget(budget.milliseconds())
         statistics = read_statistics(self.session.execute(aggregate_statement(base, compiled)).mappings().one(), compiled)
         budget.check()
-        return statistics, ids
+        return statistics, ids, completeness, reasons

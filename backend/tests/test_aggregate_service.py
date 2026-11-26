@@ -590,7 +590,7 @@ def test_legacy_create_digest_survives_optional_operator_parameters(database, ca
     import json
     key = 'legacy-digest'
     card, body = create(database, catalog, source, key=key)
-    legacy = body.model_dump(mode='json')
+    legacy = body.model_dump(mode='json', exclude={'auto_cleanup_enabled'})
     legacy['aggregate_rule']['features'] = [
         {name: getattr(f, name) for name in ('key', 'name', 'op', 'field', 'where', 'expr')}
         for f in body.aggregate_rule.features]
@@ -598,7 +598,14 @@ def test_legacy_create_digest_survives_optional_operator_parameters(database, ca
         sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     with database.session_factory() as session:
         assert session.get(Aggregate, card.id).request_hash == expected
-        assert service(session, catalog).create(body, UUID(int=1), key).id == card.id
+        api = service(session, catalog)
+        assert api.create(body, UUID(int=1), key).id == card.id
+        explicit_false = CreateAggregateRequest.model_validate({**legacy, 'auto_cleanup_enabled': False})
+        assert api.create(explicit_false, UUID(int=1), key).id == card.id
+        enabled = CreateAggregateRequest.model_validate({**legacy, 'auto_cleanup_enabled': True})
+        with pytest.raises(DomainError) as error:
+            api.create(enabled, UUID(int=1), key)
+        assert error.value.code == 'idempotency_conflict'
 
 
 def test_validate_accepts_normalizer_second_offset_date(database, catalog, source):

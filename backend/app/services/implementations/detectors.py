@@ -8,22 +8,38 @@ from uuid import uuid4
 
 from sqlalchemy.exc import DBAPIError
 
-from ...aggregation.event_time import EventTimeBudgetError, close_deadline
+from ...aggregation.event_time import EventTimeBudgetError, OperationBudget, close_deadline
 from ...aggregation.rules import RuleError
 from ...core.errors import DomainError
+from ...detection.activity import activity_window
 from ...detection.contracts import (
     DetectionError,
-    ModelConfig,
     ModelFactory,
     StaleCandidate,
     digest,
     feature_vector,
+    no_values_default,
+    validate_persisted_config,
 )
-from ...detection.execution import REASONS, reason_details, require_owner, safe_reason
-from ...detection.history import warmup_summary
+from ...detection.execution import (
+    REASONS,
+    feature_error_info,
+    reason_details,
+    require_owner,
+    safe_reason,
+)
+from ...detection.history import WARMUP_WAITING_REASONS, evaluation_start_index, warmup_summary
+from ...detection.protection import prepared_boundary
 from ...repositories.protocols import UnitOfWork
 from ...repositories.protocols.detectors import DetectorRepository
-from ...schemas.detectors import CreateDetectorRequest, DetectorCard, DetectorPage, DetectorSummary
+from ...schemas.detectors import (
+    CreateDetectorRequest,
+    DetectorActivityPage,
+    DetectorCard,
+    DetectorHistoryCheck,
+    DetectorPage,
+    DetectorSummary,
+)
 
 
 def transaction(method):
@@ -97,6 +113,10 @@ def unarchived_start(context, index):
     return left
 
 
+def window_start(schedule, index):
+    return schedule["anchor_utc"] + timedelta(seconds=index * schedule["duration_seconds"])
+
+
 class DetectorService:
     def __init__(self, repository: DetectorRepository, history, windows, capture,
                  uow: UnitOfWork, models: ModelFactory, owner=None):
@@ -120,6 +140,19 @@ class DetectorService:
             except ValidationError:
                 raise DomainError("invalid_detector", "Проверьте параметры детектора.", 422) from None
             normalized = body.model_dump(mode="json")
+            # Old create receipts hashed the numeric options only. Explicit
+            # defaults and omitted defaults describe the same command.
+            for field, default in (("adaptation_mode", "adaptive"), ("adaptation_speed", "standard")):
+                if normalized["config"][field] == default:
+                    del normalized["config"][field]
+            # Preserve the receipts of requests accepted before history options existed.
+            for field, default in (("history_mode", "automatic"), ("evaluation_mode", "after_warmup"),
+                                   ("include_empty_windows", False), ("allow_empty_incomplete", False),
+                                   ("allow_warmup_gaps", False),
+                                   ("history_start_utc", None), ("history_end_utc", None),
+                                   ("evaluation_start_utc", None)):
+                if normalized.get(field) == default:
+                    normalized.pop(field, None)
             target = body.aggregate_id
         elif payload:
             raise DomainError("invalid_detector", "Команда не принимает параметры конфигурации.", 422)
@@ -131,8 +164,14 @@ class DetectorService:
             self.uow.rollback()
             return self._receipt(stored)
         if body is not None:
+            if self.repository.deleted_create_key(actor, key):
+                raise DomainError("detector_create_key_retired",
+                    "Детектор, созданный этой командой, удалён. Для нового детектора отправьте новую команду.", 409)
             target = self._create(body.aggregate_id, actor, body.name, body.config.model_dump(),
-                body.accelerated, body.step_seconds)
+                body.accelerated, body.step_seconds, **body.model_dump(include={
+                    "history_mode", "history_start_utc", "history_end_utc",
+                    "evaluation_mode", "evaluation_start_utc", "include_empty_windows",
+                    "allow_empty_incomplete", "allow_warmup_gaps"}))
         elif action == "start":
             self._start(target)
         else:
@@ -146,6 +185,16 @@ class DetectorService:
                 503, {"outcome": "unknown", "resolution": "read_card_and_retry_same_key"}) from error
         return receipt
 
+    @public_transaction
+    def delete(self, detector_id):
+        self.repository.delete(detector_id)
+        try:
+            self.uow.commit()
+        except Exception as error:
+            raise DomainError("detector_deletion_unconfirmed",
+                "Результат удаления не подтверждён. Повторите удаление того же детектора.", 503,
+                {"outcome": "unknown", "resolution": "retry_delete"}) from error
+
     @staticmethod
     def _receipt(row):
         return {"operation_id": row["id"], **{key: row[key] for key in (
@@ -157,16 +206,84 @@ class DetectorService:
             return DetectorCard.model_validate(self._public_projection(self.repository.public_context(detector_id)))
 
     @public_transaction
-    def public_list(self, limit=50, offset=0, aggregate_id=None, execution_state=None):
+    def public_history_check(self, body):
+        deadline = time.monotonic() + 5
+        try:
+            with self.uow.read_snapshot():
+                self.history.aggregates.read_budget(5000)
+                context = self.repository.aggregate_context(body.aggregate_id)
+                aggregate, schedule = context["aggregate"], context["schedule"]
+                if aggregate["execution_mode"] != "current":
+                    raise DetectionError("aggregate_time_semantics_retired")
+                if aggregate["state"] != "active":
+                    raise DetectionError("aggregate_inactive")
+                if schedule["active_cleanup_id"]:
+                    raise DomainError("detector_unavailable", REASONS["cleanup_in_progress"], 503)
+                model, keys, step = self.history.settings(context, body.config.model_dump(),
+                                                          body.accelerated, body.step_seconds)
+                context["detector"] = {**body.model_dump(), "config": asdict(model), "feature_keys": keys,
+                                       "step_seconds": step, "start_requested_at": context["now"]}
+                result = self.history.diagnose(context, deadline)
+        except EventTimeBudgetError as error:
+            if error.factor == "operation_seconds":
+                raise DomainError("detector_unavailable", REASONS["temporary_unavailable"], 503) from error
+            factor = {"overlap_input_bytes": "warmup_input_bytes",
+                      "candidate_windows": "warmup_windows"}.get(error.factor, error.factor)
+            raise DetectionError(f"resource_budget:{factor}") from error
+        except RuleError as error:
+            factor = error.path if error.code == "resource_budget_exceeded" else "warmup_input_bytes"
+            raise DetectionError(f"resource_budget:{factor}") from error
+        quality_message = result.pop("quality_message")
+        result["reason"] = public_reason(result["reason"])
+        if quality_message is not None and result["reason"]["code"] == "history_quality":
+            result["reason"]["message"] = quality_message
+        result["evaluation_reason"] = public_reason(result["evaluation_reason"])
+        for item in result["exclusions"]:
+            item["reason"] = public_reason(item["reason"])
+            if message := item.pop("message", None):
+                item["reason"]["message"] = message
+        return DetectorHistoryCheck.model_validate(result)
+
+    @public_transaction
+    def public_list(self, limit=50, offset=0, aggregate_id=None, execution_state=None, name=None):
         if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or not 0 <= offset <= 100000:
             raise DomainError("invalid_detector_page", "Недопустимые границы страницы.", 422)
         if execution_state is not None and execution_state not in {
             "created", "requested", "starting", "running", "stopped", "failed", "terminated"}:
             raise DomainError("invalid_detector_state", "Неизвестное состояние исполнения.", 422)
         with self.uow.read_snapshot():
-            contexts, total = self.repository.public_page(limit, offset, aggregate_id, execution_state)
+            contexts, total = self.repository.public_page(limit, offset, aggregate_id, execution_state,
+                                                          name.strip() if name else None)
             return DetectorPage(items=[DetectorSummary.model_validate(self._public_projection(c, summary=True))
                 for c in contexts], total=total, limit=limit, offset=offset)
+
+    @public_transaction
+    def public_activity(self, detector_id, start, end, feature, before, limit, *,
+                        focus_at=None, include_finding_ids=False):
+        if start >= end:
+            raise DomainError("invalid_activity_period", "Начало периода должно быть раньше конца.", 422)
+        with self.uow.read_snapshot():
+            context = self.repository.activity_context(detector_id)
+            keys, names = context["feature_keys"], context["feature_names"]
+            feature = feature if feature is not None else keys[0]
+            if feature not in keys:
+                raise DomainError("detector_feature_not_found", "Признак детектора не найден.", 422)
+            unit = timedelta(seconds=context["duration_seconds"])
+            anchor = context["anchor_utc"]
+            first = max(0, -((anchor - start) // unit))
+            last = -((anchor - end) // unit) - 1
+            cursor = int(before) if before is not None else None
+            if cursor is None and focus_at is not None and start <= focus_at < end:
+                cursor = (focus_at - anchor) // unit + 1
+            rows = self.repository.activity_rows(detector_id, keys.index(feature), first, last,
+                cursor, limit) if first <= last else []
+        rule_names = {item["key"]: item["name"] for item in context["aggregate_features"] or []}
+        options = [{"key": key, "name": name if name and name != key else rule_names.get(key, name) or key}
+                   for key, name in zip(keys, names, strict=True)]
+        return DetectorActivityPage(features=options,
+            feature=feature, items=[activity_window(row, feature, include_finding_ids=include_finding_ids)
+                                   for row in reversed(rows[:limit])],
+            next_before=str(rows[limit - 1]["index"]) if len(rows) > limit else None)
 
     def _public_projection(self, context, summary=False):
         d, a, s = context["detector"], context["aggregate"], context["schedule"]
@@ -175,7 +292,14 @@ class DetectorService:
         nominal = scheduled
         if scheduled is not None and a["execution_mode"] == "current":
             scheduled = close_deadline(scheduled, s["duration_seconds"])
-        point = self.repository.public_next_point(s["id"], index) if index is not None else None
+        point = None
+        if index is not None:
+            if d["evaluation_mode"] == "legacy":
+                point = self.repository.public_next_point(s["id"], index)
+            else:
+                point = self.repository.working_closure(s["id"], index)
+                if point is not None:
+                    scheduled = point["close_not_before_at"] or nominal
         code = (d["failure_code"] if d["execution_state"] == "failed" else
             "manual_stop" if d["execution_state"] == "stopped" else
             "aggregate_time_semantics_retired" if a["execution_mode"] == "retired" else
@@ -186,18 +310,28 @@ class DetectorService:
             "aggregate_paused" if s["paused"] else None)
         if code is None and d["execution_state"] == "running":
             code = ("waiting_close_deadline" if scheduled is not None and context["now"] < scheduled else
+                "working_point_gap" if d["evaluation_mode"] != "legacy" and point is None
+                    and index is not None and s["next_index"] > index else
                 "working_point_pending" if point is None else
                 "working_point_gap" if context["next_start"] < point["start_utc"] else
                 "working_point_not_completed" if point["end_utc"] > context["now"] else None)
         if code is None and d["execution_state"] in {"requested", "starting"}:
-            code = "warmup_required" if d["evaluation_start_index"] is None else None
+            if d["execution_state"] == "starting" and d["reason"] in WARMUP_WAITING_REASONS:
+                code = d["reason"]
+            elif d["evaluation_start_index"] is None:
+                code = "warmup_required"
 
         def window(value):
             if value is None:
                 return None
             if value["kind"] == "skipped":
                 value = {**value, "evaluation_started_at": None, "evaluation_completed_at": None}
-            return {**value, "reason": public_reason(value["reason"]), "late": bool(value["late"])}
+            reason = public_reason(value["reason"])
+            if reason and value.get("feature_error"):
+                issue = value["feature_error"]
+                reason["message"] = f'{issue["message"]} Признак «{issue["key"]}».'
+            return {**value, "reason": reason, "late": bool(value["late"]),
+                    "zeroed_features": value.get("zeroed_features") or []}
 
         result = {"id": d["id"], "name": d["name"][:200], "aggregate_id": d["aggregate_id"],
             "aggregate_name": a["name"][:200], "aggregate_state": a["state"],
@@ -215,19 +349,28 @@ class DetectorService:
             "lag_seconds": max(0, (context["now"] - scheduled).total_seconds()) if scheduled is not None else None}
         if summary:
             return result
+        model = validate_persisted_config(d["config"])
         failure = d["last_failure"]
         warmup = self.repository.public_warmup(d["active_attempt_id"]) if d["active_attempt_id"] else None
-        if warmup is not None and not warmup["inputs"]:
+        if warmup is not None and not warmup["inputs"] and (
+                d["evaluation_mode"] == "legacy" or "evaluation_start_index" not in warmup["plan"]):
             warmup = None
+        first_evaluation = d["evaluation_start_index"]
+        if first_evaluation is None and warmup is not None:
+            first_evaluation = warmup["plan"].get("evaluation_start_index")
         if warmup is not None:
             warmup = {**warmup_summary(warmup, d), "cutoff": warmup["cutoff"],
-                "step_seconds": d["step_seconds"], "required_windows": ModelConfig(**d["config"]).minimum_inputs,
+                "step_seconds": d["step_seconds"], "required_windows": model.minimum_inputs,
                 "status": warmup["status"], "reason": public_reason(warmup["reason"] or d["reason"])}
-        return {**result, "config": d["config"], "feature_keys": d["feature_keys"],
+        return {**result, "config": {**d["config"], "time_decay": model.sampling_decay}, "feature_keys": d["feature_keys"],
             "feature_names": [name[:200] for name in d["feature_names"]], "anchor_utc": s["anchor_utc"],
             "duration_seconds": s["duration_seconds"], "step_seconds": d["step_seconds"],
             **{key: d[key] for key in ("revision", "execution_generation", "start_request_id", "start_requested_at",
-                "execution_started_at", "stopped_at", "updated_at")},
+                "execution_started_at", "stopped_at", "updated_at", "history_mode", "history_start_utc",
+                "history_end_utc", "evaluation_mode", "evaluation_start_utc", "include_empty_windows",
+                "allow_empty_incomplete", "allow_warmup_gaps")},
+            "first_evaluation_start_utc": s["anchor_utc"] + timedelta(seconds=first_evaluation * s["duration_seconds"])
+                if first_evaluation is not None else None,
             "last_failure": {"reason": public_reason(failure.get("code"), failure.get("details")),
                 "at": failure["at"], "start_request_id": failure.get("start_request_id")} if failure else None,
             "warmup": warmup, "recovery": self.repository.public_recovery(d["id"]),
@@ -292,7 +435,39 @@ class DetectorService:
         if detector["execution_state"] not in {"requested", "starting", "running"}:
             if detector["checkpoint"] is not None and detector["execution_state"] == "stopped":
                 self.repository.record_recovery(context, "manual_resume", 0)
-            self.repository.control(context, "requested", new_request=True)
+            if detector["checkpoint"] is not None or (
+                    detector["evaluation_mode"] == "legacy" and not detector.get("allow_warmup_gaps", False)):
+                self.repository.control(context, "requested", new_request=True)
+            else:
+                self._freeze_start(context)
+
+    def _freeze_start(self, context):
+        detector = context["detector"]
+        attempt_id = detector["active_attempt_id"]
+        previous = self.repository.attempt(attempt_id) if attempt_id else None
+        if previous and (previous["status"] == "prepared" and digest(previous["inputs"]) == previous["inputs_hash"] or
+                          previous["status"] == "preparing" and detector["execution_state"] == "stopped"):
+            self.repository.control(context, "requested", new_request=True, preserve_attempt=True)
+            return
+        now = context["now"]
+        planning = {**context, "detector": {**detector, "start_requested_at": now,
+            "first_start_requested_at": detector["first_start_requested_at"] or now}}
+        try:
+            deadline = time.monotonic() + 5
+            plan = (self.history.pending_sparse_plan(planning, deadline)
+                    if detector.get("allow_warmup_gaps", False)
+                    else self.history.plan(planning, deadline, snapshot=False))
+        except EventTimeBudgetError as error:
+            raise DomainError("detector_unavailable", REASONS["temporary_unavailable"], 503) from error
+        except DetectionError:
+            # Keep start asynchronous. A plan that could not be pinned is
+            # retried and diagnosed by the worker using this accepted time.
+            attempt = None
+        else:
+            attempt = {"id": uuid4(), "detector_id": detector["id"],
+                "cutoff": datetime.fromisoformat(plan["cutoff"]), "plan": plan,
+                "inputs": [], "inputs_hash": digest([]), "status": "preparing", "reason": None, "created_at": now}
+        self.repository.control(context, "requested", new_request=True, attempt=attempt)
 
     @transaction
     def stop(self, detector_id):
@@ -314,9 +489,16 @@ class DetectorService:
     @transaction
     def recover(self, detector_id):
         self.repository.check_owner(self.owner)
-        context = self.repository.lock_context(detector_id)
+        try:
+            context = self.repository.lock_context(detector_id)
+        except DetectionError as error:
+            if str(error) != "detector_context_not_found":
+                raise
+            self.uow.rollback()
+            return
         state = context["detector"]["execution_state"]
-        if state == "starting" and not context["schedule"]["paused"]:
+        if (state == "starting" and not context["schedule"]["paused"]
+                and context["detector"]["evaluation_mode"] == "legacy"):
             self.repository.control(context, "failed", "start_interrupted")
         elif state == "running":
             self.repository.record_recovery(context, "crash_recovery", self.owner.generation)
@@ -378,40 +560,59 @@ class DetectorService:
         self._commit_candidate()
 
     @transaction
-    def create(self, aggregate_id, actor, name, config=None, accelerated=False, step=None):
-        identity = self._create(aggregate_id, actor, name, config, accelerated, step)
+    def create(self, aggregate_id, actor, name, config=None, accelerated=False, step=None, *,
+               evaluation_mode="legacy", include_empty_windows=False):
+        identity = self._create(aggregate_id, actor, name, config, accelerated, step,
+                                evaluation_mode=evaluation_mode, include_empty_windows=include_empty_windows)
         self.uow.commit()
         return identity
 
-    def _create(self, aggregate_id, actor, name, config=None, accelerated=False, step=None):
+    def _create(self, aggregate_id, actor, name, config=None, accelerated=False, step=None, *,
+                history_mode="automatic", history_start_utc=None, history_end_utc=None,
+                evaluation_mode="legacy", evaluation_start_utc=None, include_empty_windows=False,
+                allow_empty_incomplete=False, allow_warmup_gaps=False):
         context = self.repository.aggregate_context(aggregate_id, True)
         active(context)
-        aggregate, schedule = context["aggregate"], context["schedule"]
-        if aggregate["source_type"] != "kafka":
-            raise DetectionError("own_source_required")
+        aggregate = context["aggregate"]
         features = aggregate["rule"]["features"]
-        keys = [feature["key"] for feature in features]
-        config = ModelConfig(**({"dimensions": len(keys)} | (config or {})))
-        if config.dimensions != len(keys) or len(set(keys)) != len(keys):
-            raise DetectionError("feature_order_or_dimension")
+        config, keys, step = self.history.settings(context, config, accelerated, step)
         if not isinstance(name, str) or not name.strip() or len(name) > 200:
             raise DetectionError("invalid_detector_name")
-        if type(accelerated) is not bool:
-            raise DetectionError("invalid_warmup_mode")
-        duration = schedule["duration_seconds"]
-        step = step if accelerated else duration
-        if type(step) is not int or not 0 < step <= duration:
-            raise DetectionError("invalid_warmup_step")
-        if max(config.minimum_inputs, 1 + (7 * duration + step - 1) // step) > 4096:
-            raise DetectionError("resource_budget:warmup_windows")
+        if evaluation_start_utc is not None and evaluation_start_utc > context["now"]:
+            raise DetectionError("evaluation_in_future")
         identity = uuid4()
+        model_config = asdict(config)
         self.repository.create({"id": identity, "aggregate_id": aggregate_id, "name": name,
             "created_by": actor, "created_at": context["now"], "updated_at": context["now"],
-            "config": asdict(config), "config_hash": digest(asdict(config)), "feature_keys": keys,
+            "config": model_config, "config_hash": digest(model_config), "feature_keys": keys,
             "feature_names": [f["name"] for f in features], "rule_hash": aggregate["rule_hash"],
             "state": "waiting", "reason": "warmup_required", "revision": 0,
-            "accelerated": accelerated, "step_seconds": step, "accelerated_used": False})
+            "history_mode": history_mode, "history_start_utc": history_start_utc, "history_end_utc": history_end_utc,
+            "evaluation_mode": evaluation_mode, "evaluation_start_utc": evaluation_start_utc,
+            "accelerated": accelerated, "step_seconds": step, "accelerated_used": False,
+            "include_empty_windows": include_empty_windows,
+            "allow_empty_incomplete": include_empty_windows and allow_empty_incomplete,
+            "allow_warmup_gaps": allow_warmup_gaps})
         return identity
+
+    @transaction
+    def worker_state(self, detector_id):
+        # Dispatch only needs lifecycle metadata. The selected action reads
+        # its own checkpoint or warmup inputs under the existing fences.
+        with self.uow.read_snapshot():
+            context = self.repository.worker_context(detector_id)
+        detector, schedule = context["detector"], context["schedule"]
+        index = detector["consumed_index"] + 1 if detector["consumed_index"] is not None else detector["evaluation_start_index"]
+        backlog = 0
+        if index is not None:
+            legacy = detector["evaluation_mode"] == "legacy"
+            start = unarchived_start(context, index) if legacy else window_start(schedule, index)
+            duration = schedule["duration_seconds"]
+            end = start + timedelta(seconds=duration)
+            if context["aggregate"]["execution_mode"] == "current" and (legacy or index >= schedule["online_start_index"]):
+                end = close_deadline(end, duration)
+            backlog = max(0, (context["now"] - end) // timedelta(seconds=duration) + 1)
+        return {**context, "diagnostics": {"backlog": backlog}}
 
     @transaction
     def state(self, detector_id):
@@ -425,8 +626,9 @@ class DetectorService:
             detector, schedule = context["detector"], context["schedule"]
             index = (detector["consumed_index"] + 1 if detector["consumed_index"] is not None
                      else detector["evaluation_start_index"])
-            scheduled = (unarchived_start(context, index) + timedelta(seconds=schedule["duration_seconds"])
-                         if index is not None else None)
+            exact = detector["evaluation_mode"] != "legacy"
+            start = (window_start(schedule, index) if exact else unarchived_start(context, index)) if index is not None else None
+            scheduled = start + timedelta(seconds=schedule["duration_seconds"]) if start is not None else None
             nominal = scheduled
             if scheduled is not None and context["aggregate"]["execution_mode"] == "current":
                 scheduled = close_deadline(scheduled, schedule["duration_seconds"])
@@ -434,13 +636,17 @@ class DetectorService:
                 "aggregate_deleted" if detector["execution_state"] == "terminated" else
                 "warmup_required" if detector["execution_state"] == "created" else None)
             point = (self.repository.next_working_point(schedule["id"], detector["consumed_index"],
-                     detector["evaluation_start_index"]) if index is not None else None)
+                     detector["evaluation_start_index"], exact=exact) if index is not None else None)
+            if exact and index is not None:
+                closure = self.repository.working_closure(schedule["id"], index)
+                if closure is not None:
+                    scheduled = closure["close_not_before_at"] or nominal
             if code is None and context["aggregate"]["state"] != "active":
                 code = "aggregate_inactive"
             if code is None and detector["execution_state"] == "running" and point is None:
-                code = "working_point_pending"
+                code = "working_point_gap" if exact and index is not None and schedule["next_index"] > index else "working_point_pending"
             if code is None and detector["execution_state"] == "running" and point is not None:
-                if unarchived_start(context, index) < point["start_utc"]:
+                if start < point["start_utc"]:
                     code = "working_point_gap"
                 elif point["end_utc"] > context["now"]:
                     code = "working_point_not_completed"
@@ -468,10 +674,13 @@ class DetectorService:
         if attempt is not None and attempt["status"] == "prepared" and digest(attempt["inputs"]) == attempt["inputs_hash"]:
             self.uow.rollback()
             return {"attempt_id": attempt["id"], "state": "prepared", "inputs": len(attempt["inputs"]), "plan": attempt["plan"]}
+        if detector.get("allow_warmup_gaps", False):
+            return self._prepare_sparse(context, deadline)
         # An interrupted preparation within the same accepted request keeps its
         # immutable cutoff and batch identity.
         reuse = (attempt is not None and attempt["status"] == "preparing"
-                 and attempt["created_at"] >= detector["start_requested_at"])
+                 and (detector["evaluation_mode"] != "legacy" or
+                      attempt["created_at"] >= detector["start_requested_at"]))
         if reuse:
             plan, attempt_id = attempt["plan"], attempt["id"]
         else:
@@ -482,6 +691,8 @@ class DetectorService:
                 self.repository.diagnose(current, "waiting", str(error))
                 self._commit_candidate()
                 return {"state": "waiting", "reason": str(error)}
+            if detector["evaluation_mode"] != "legacy":
+                plan["start_request_id"] = str(detector["start_request_id"])
             attempt_id = uuid4()
             attempt = {"id": attempt_id, "detector_id": detector_id,
                 "cutoff": datetime.fromisoformat(plan["cutoff"]), "plan": plan,
@@ -527,6 +738,50 @@ class DetectorService:
         return {"attempt_id": attempt_id, "state": "waiting" if reason else "prepared",
                 "reason": reason, "inputs": len(inputs), "plan": plan}
 
+    def _prepare_sparse(self, context, deadline):
+        detector = context["detector"]
+        plan = inputs = None
+        reason = None
+        try:
+            with self.uow.read_snapshot():
+                selected = self.history.sparse_selection(context, deadline)
+            plan, inputs, reason = selected.plan, selected.inputs, selected.reason
+            if reason is None:
+                plan["evaluation_start_index"] = evaluation_start_index(context, plan)
+                plan["start_request_id"] = str(detector["start_request_id"])
+        except DetectionError as error:
+            reason = str(error)
+        except EventTimeBudgetError as error:
+            factor = {"operation_seconds": "preparation_seconds", "overlap_input_bytes": "warmup_input_bytes"}.get(
+                error.factor, error.factor)
+            reason = f"resource_budget:{factor}"
+        except RuleError as error:
+            reason = f"resource_budget:{error.path}" if error.code == "resource_budget_exceeded" else "history_quality"
+        except DBAPIError as error:
+            if getattr(error.orig, "sqlstate", None) not in {"57014", "55P03"}:
+                raise
+            reason = "resource_budget:preparation_seconds"
+        self.repository.check_owner(self.owner)
+        active(self.repository.aggregate_context(context["aggregate"]["id"], True))
+        current = self._lock(context)
+        if reason:
+            retry = reason in WARMUP_WAITING_REASONS
+            if not retry or detector["state"] != "waiting" or detector["reason"] != reason:
+                self.repository.diagnose(current, "waiting", reason, retry=retry)
+                self._commit_candidate()
+            else:
+                self.uow.rollback()
+            return {"state": "waiting", "reason": reason}
+        self.history.revalidate_plan(current, plan, deadline)
+        identity = uuid4()
+        budget = OperationBudget(max(0, deadline - time.monotonic()))
+        attempt = {"id": identity, "detector_id": detector["id"], "cutoff": datetime.fromisoformat(plan["cutoff"]),
+                   "plan": plan, "inputs": inputs, "inputs_hash": digest(inputs, check_budget=budget.check),
+                   "status": "prepared", "reason": None, "created_at": context["now"]}
+        self.repository.select_attempt(current, attempt)
+        self._commit_candidate()
+        return {"state": "prepared", "reason": None, "attempt_id": identity, "inputs": len(inputs), "plan": plan}
+
     @transaction
     def warmup(self, detector_id):
         context = self._execution(self.repository.read_context(detector_id))
@@ -540,7 +795,13 @@ class DetectorService:
         if attempt["status"] != "prepared" or digest(attempt["inputs"]) != attempt["inputs_hash"]:
             raise DetectionError("warmup_inputs_not_prepared")
         self.uow.rollback()
-        rows = [feature_vector(item["features"], detector["feature_keys"], item["completeness"])
+        if "window_starts" in attempt["plan"]:
+            budget = OperationBudget(30)
+            prepared_boundary(detector, context["schedule"], attempt, budget.check)
+        rows = [feature_vector(item["features"], detector["feature_keys"], item["completeness"],
+                               item.get("evidence"),
+                               include_empty_windows=detector.get("include_empty_windows", True),
+                               allow_empty_incomplete=detector.get("allow_empty_incomplete", False))
                 for item in attempt["inputs"]]
         try:
             checkpoint = self.models.warmup(detector["config"], detector["feature_keys"], detector["rule_hash"], rows)
@@ -570,28 +831,44 @@ class DetectorService:
                 or schedule["active_cleanup_id"] or aggregate["execution_mode"] == "retired"):
             self.uow.rollback()
             return {"state": "waiting", "reason": "inactive_or_not_ready"}
+        exact = detector["evaluation_mode"] != "legacy"
+        expected = (detector["consumed_index"] + 1 if detector["consumed_index"] is not None
+                    else detector["evaluation_start_index"])
         with self.uow.read_snapshot():
             self.repository.validate_working_context(context)
             point = self.repository.next_working_point(schedule["id"], detector["consumed_index"],
-                                                       detector["evaluation_start_index"])
+                                                       detector["evaluation_start_index"], exact=exact)
+            closure = self.repository.working_closure(schedule["id"], expected) if exact and point is None else None
+        skip_reason = None
+        if closure is not None and closure["payload_state"] == "cleared":
+            skip_reason = "working_point_cleared"
+            point = {**closure, "id": closure["origin_point_id"], "actual_started_at": closure["snapshot_reference_at"],
+                     "actual_completed_at": closure["closed_at"], "features": None}
         if point is None:
+            if exact and closure is None:
+                start = window_start(schedule, expected)
+                end = unarchived_start(context, expected)
+                if end > start:
+                    last = expected + (end - start) // timedelta(seconds=schedule["duration_seconds"]) - 1
+                    current = self._lock(context)
+                    self.repository.save_archive_skip(current, expected, last, start, end)
+                    self._commit_candidate()
+                    return {"state": "skipped", "reason": "intentional_archive", "point_id": None, "finding": None}
+            if exact and (closure is not None or schedule["next_index"] > expected):
+                return {"state": "waiting", "reason": "working_point_gap"}
             return {"state": "waiting", "reason": "working_point_pending"}
         if point["end_utc"] > context["now"]:
             return {"state": "waiting", "reason": "working_point_not_completed"}
-        expected = (detector["consumed_index"] + 1 if detector["consumed_index"] is not None
-                    else detector["evaluation_start_index"])
         # Every missing index must be covered by an intentional archived range.
-        left = unarchived_start(context, expected)
-        right = point["start_utc"]
-        if left < right:
+        if not exact and unarchived_start(context, expected) < point["start_utc"]:
             return {"state": "waiting", "reason": "working_point_gap"}
         reason, result, finding = None, None, None
         checkpoint = detector["checkpoint"]
         model_started = time.monotonic()
-        if point.get("calculation_status", "computed") == "uncomputed":
+        if skip_reason or point.get("calculation_status", "computed") == "uncomputed":
             # A terminal computation refusal is still a canonical window.
             # Consume it without even restoring a model or inventing a vector.
-            reason = "execution_budget_exceeded"
+            reason = skip_reason or "execution_budget_exceeded"
             current = self._lock(context)
             lock_completed = time.monotonic()
             self.repository.save_transition(current, point, checkpoint,
@@ -606,18 +883,20 @@ class DetectorService:
                 "commit_seconds": time.monotonic() - lock_completed}
             return {"state": "skipped", "reason": reason, "point_id": point["id"], "finding": None}
         try:
-            model = self.models.restore(checkpoint, detector["config"], detector["feature_keys"], detector["rule_hash"])
-        except DetectionError as error:
-            self._model_error(context, error)
-            raise
-        try:
-            values = feature_vector(point["features"], detector["feature_keys"], point["completeness"])
+            values = feature_vector(point["features"], detector["feature_keys"], point["completeness"],
+                                    point["evidence_refs"],
+                                    include_empty_windows=detector.get("include_empty_windows", True),
+                                    allow_empty_incomplete=detector.get("allow_empty_incomplete", False))
             # Always restore a fresh model; never reuse a process-mutated instance.
+            model = self.models.restore(checkpoint, detector["config"], detector["feature_keys"], detector["rule_hash"])
             result = model.process(values)
-            checkpoint = model.checkpoint(str(point["id"]))
+            if detector["config"].get("adaptation_mode") != "fixed":
+                checkpoint = model.checkpoint(str(point["id"]))
+            zeroed_features = [item["key"] for item in point["features"] if no_values_default(item)]
             if result["grade"] > 0:
                 finding = {**result, "exact_values": values, "feature_keys": detector["feature_keys"],
-                    "feature_names": detector["feature_names"], "detector_name": detector["name"],
+                    "feature_names": detector["feature_names"], "zeroed_features": zeroed_features,
+                    "detector_name": detector["name"],
                     "aggregate_name": aggregate["name"], "source_name": aggregate["source_name"],
                     "source_id": str(aggregate["source_identity"]), "rule_hash": detector["rule_hash"],
                     "start": point["start_utc"].isoformat(), "end": point["end_utc"].isoformat(),
@@ -636,7 +915,9 @@ class DetectorService:
                     "aggregation_completed_at": point["actual_completed_at"].isoformat()}
         except ValueError as error:
             from ...detection.numeric import NumericQualityError
-            if isinstance(error, NumericQualityError) or str(error).startswith(("coverage:", "feature_")):
+            if (isinstance(error, NumericQualityError)
+                    or str(error).startswith(("coverage:", "feature_", "duplicate_feature"))
+                    or str(error) == "empty_window_excluded"):
                 reason = str(error)
             else:
                 self._model_error(context, error)
@@ -649,7 +930,11 @@ class DetectorService:
              "data": {"start": point["start_utc"].isoformat(), "end": point["end_utc"].isoformat(),
                       "actual_started_at": context["now"].isoformat(),
                       "actual_completed_at": current["now"].isoformat(),
-                      "features": point["features"], "result": result}}, finding)
+                      "features": point["features"], "result": result,
+                      "feature_error": feature_error_info(reason, point["features"]),
+                      "zeroed_features": zeroed_features if reason is None else [],
+                      "completeness_reason": point["completeness_reason"]
+                          if point["completeness"] != "complete" else None}}, finding)
         self._commit_candidate()
         self.transition_timings = {"read_seconds": model_started - started,
             "model_seconds": model_completed - model_started,

@@ -3,7 +3,7 @@ import type { ApiClient } from "./client";
 export type FindingFilters = {
   timestamp_from: string;
   timestamp_to: string;
-  detector_id?: string;
+  detector_ids?: string[];
   grade_min?: string;
   grade_max?: string;
   confidence_min?: string;
@@ -28,6 +28,7 @@ export type FindingRow = FindingDetector & {
   confidence: number | null;
   late: boolean;
   accelerated_used: boolean;
+  top_contributions?: { key: string; name: string; share: number }[];
 };
 export type FindingPage = {
   items: FindingRow[];
@@ -90,11 +91,13 @@ export class FindingsApi {
     { offset, anchorId }: FindingLocation,
     signal: AbortSignal,
   ) {
+    const { detector_ids: detectorIds, ...scalars } = filters;
     const query = new URLSearchParams({
-      ...filters,
+      ...scalars,
       limit: String(limit),
       offset: String(offset),
     });
+    for (const id of detectorIds ?? []) query.append("detector_ids", id);
     if (anchorId) query.set("anchor_id", anchorId);
     return this.api.request<FindingPage>(`${path}?${query}`, { signal });
   }

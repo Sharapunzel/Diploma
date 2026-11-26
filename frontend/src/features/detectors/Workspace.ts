@@ -1,24 +1,43 @@
 import { makeAutoObservable, observable, reaction, runInAction } from "mobx";
 import { AggregatesApi, type Aggregate } from "../../app/api/aggregates";
 import { ApiClient, ApiError } from "../../app/api/client";
-import { exact, LosslessNumber, type Json } from "../../app/api/aggregateJson";
+import {
+  exact,
+  LosslessNumber,
+  printAggregate,
+  type Json,
+} from "../../app/api/aggregateJson";
 import {
   DetectorsApi,
   type Action,
+  type AdaptationMode,
+  type AdaptationSpeed,
   type DetectorCard,
   type DetectorInput,
   type DetectorSummary,
+  type EvaluationMode,
+  type HistoryCheck,
+  type HistoryInput,
+  type HistoryMode,
   type Receipt,
 } from "../../app/api/detectors";
 import type { SessionStore } from "../../app/stores/SessionStore";
 import { RequestLifecycle } from "../resources/RequestLifecycle";
+import { maxWarmupWindows, minimumAcceleratedWindows } from "./settings";
 
-export type Intent = {
-  action: Action;
-  target: string | null;
-  body: DetectorInput | Record<string, never>;
-  key: string;
-};
+export type Intent =
+  | {
+      action: Action;
+      target: string | null;
+      body: DetectorInput | Record<string, never>;
+      key: string;
+    }
+  | {
+      action: "delete";
+      target: string;
+      body: Record<string, never>;
+      key: null;
+    };
 export function unknownOutcome(e: unknown) {
   return (
     !(e instanceof ApiError) ||
@@ -45,6 +64,7 @@ export class CommandStore {
   readError: unknown = null;
   card: DetectorCard | null = null;
   success = "";
+  deleted = false;
   needsRead = false;
   readVersion = 0;
   constructor(
@@ -66,7 +86,7 @@ export class CommandStore {
     return this.lifecycle.isPending("command");
   }
   async load() {
-    if (!this.id || this.busy) return;
+    if (!this.id || this.busy || this.deleted) return;
     return this.lifecycle.once("load", async () => {
       const r = this.lifecycle.begin("read");
       try {
@@ -77,7 +97,10 @@ export class CommandStore {
             this.readError = null;
             this.needsRead = false;
             this.readVersion++;
-            if (this.outcome === "unknown") {
+            if (
+              this.outcome === "unknown" &&
+              this.intent?.action !== "delete"
+            ) {
               this.outcome = null;
               this.intent = null;
             }
@@ -90,9 +113,15 @@ export class CommandStore {
       }
     });
   }
-  async send(action: Action, body: Intent["body"] = {}, retry = false) {
+  async send(
+    action: Intent["action"],
+    body: Intent["body"] = {},
+    retry = false,
+  ) {
     if (
       this.busy ||
+      this.deleted ||
+      (action === "delete" && !this.id) ||
       (!retry && (this.outcome === "unknown" || this.needsRead)) ||
       (retry && !this.intent)
     )
@@ -100,7 +129,10 @@ export class CommandStore {
     this.lifecycle.cancel("read");
     this.lifecycle.cancel("load");
     if (!retry) {
-      this.intent = { action, target: this.id, body, key: crypto.randomUUID() };
+      this.intent =
+        action === "delete"
+          ? { action, target: this.id!, body: {}, key: null }
+          : { action, target: this.id, body, key: crypto.randomUUID() };
       this.receipt = null;
       this.outcome = null;
     }
@@ -111,6 +143,18 @@ export class CommandStore {
       this.readError = null;
       this.success = "";
       try {
+        if (intent.action === "delete") {
+          await this.api.remove(intent.target, r.signal);
+          if (r.current())
+            runInAction(() => {
+              this.deleted = true;
+              this.card = null;
+              this.outcome = "confirmed";
+              this.intent = null;
+              this.success = "Детектор удалён. Его находки сохранены.";
+            });
+          return;
+        }
         const receipt = await this.api.command(
           intent.action,
           intent.target,
@@ -129,7 +173,7 @@ export class CommandStore {
               intent.action === "create"
                 ? "Детектор создан без запуска."
                 : intent.action === "start"
-                  ? "Команда запуска подтверждена; это ещё не подтверждение готовности модели."
+                  ? "Команда запуска подтверждена. Готовность модели покажет блок прогрева."
                   : "Команда остановки подтверждена. Текущее состояние читается отдельно.";
           });
       } catch (e) {
@@ -141,7 +185,7 @@ export class CommandStore {
           });
       }
     });
-    if (this.outcome === "confirmed") await this.load();
+    if (this.receipt && this.outcome === "confirmed") await this.load();
   }
   retry() {
     return this.intent
@@ -163,17 +207,34 @@ export class CommandStore {
     this.outcome = null;
     this.needsRead = false;
     this.success = "";
+    this.deleted = false;
   }
 }
 export class DraftStore {
   name = "";
   aggregateId = "";
   accelerated = false;
+  includeEmptyWindows = false;
+  allowEmptyIncomplete = false;
+  allowWarmupGaps = false;
   step = "1";
   trees = "100";
   sample = "256";
   output = "256";
   seed = "42";
+  adaptationMode: AdaptationMode = "adaptive";
+  adaptationSpeed: AdaptationSpeed = "standard";
+  historyMode: HistoryMode = "automatic";
+  historyStart = "";
+  historyEnd = "";
+  evaluationMode: EvaluationMode = "after_warmup";
+  evaluationStart = "";
+  historyResult: {
+    key: string;
+    aggregateId: string;
+    data: HistoryCheck;
+  } | null = null;
+  historyError: { key: string; error: unknown } | null = null;
   dirty = false;
   errors: Record<string, string> = {};
   aggregates: Aggregate[] = [];
@@ -186,16 +247,19 @@ export class DraftStore {
   lifecycle = new RequestLifecycle();
   command: CommandStore;
   constructor(
-    api: DetectorsApi,
+    private api: DetectorsApi,
     private aggregatesApi: AggregatesApi,
   ) {
     this.command = new CommandStore(api, null);
     makeAutoObservable(
       this,
       {
+        api: false,
         aggregatesApi: false,
         aggregates: observable.ref,
         selectedAggregate: observable.ref,
+        historyResult: observable.ref,
+        historyError: observable.ref,
       } as never,
       { autoBind: true },
     );
@@ -220,12 +284,15 @@ export class DraftStore {
       | "trees"
       | "sample"
       | "output"
-      | "seed",
+      | "seed"
+      | "historyStart"
+      | "historyEnd"
+      | "evaluationStart",
     value: string,
   ) {
     if (!this.frozen) {
       this[key] = value;
-      if (key === "aggregateId")
+      if (key === "aggregateId" && this.selectedAggregate?.id !== value)
         this.selectedAggregate =
           this.aggregates.find((a) => a.id === value) ?? null;
       this.dirty = true;
@@ -236,6 +303,40 @@ export class DraftStore {
     if (!this.frozen) {
       this.accelerated = value;
       this.dirty = true;
+      this.errors = {};
+    }
+  }
+  setHistoryOption(
+    field: "includeEmptyWindows" | "allowEmptyIncomplete" | "allowWarmupGaps",
+    value: boolean,
+  ) {
+    if (this.frozen || this[field] === value) return;
+    this[field] = value;
+    this.dirty = true;
+    this.errors = {};
+  }
+  selectHistory(value: HistoryMode) {
+    if (!this.frozen) {
+      this.historyMode = value;
+      this.dirty = true;
+      this.errors = {};
+    }
+  }
+  selectAdaptationMode(value: AdaptationMode) {
+    if (this.frozen || this.adaptationMode === value) return;
+    this.adaptationMode = value;
+    this.dirty = true;
+  }
+  selectAdaptationSpeed(value: AdaptationSpeed) {
+    if (this.frozen || this.adaptationSpeed === value) return;
+    this.adaptationSpeed = value;
+    this.dirty = true;
+  }
+  selectEvaluation(value: EvaluationMode) {
+    if (!this.frozen) {
+      this.evaluationMode = value;
+      this.dirty = true;
+      this.errors = {};
     }
   }
   search(value: string) {
@@ -279,10 +380,7 @@ export class DraftStore {
       }
     });
   }
-  payload(): DetectorInput | null {
-    this.errors = {};
-    if (!this.name.trim() || [...this.name.trim()].length > 200)
-      this.errors.name = "Имя: от 1 до 200 символов после удаления пробелов.";
+  historyPayload(errors: Record<string, string>): HistoryInput | null {
     if (
       !this.selected ||
       this.selected.state !== "active" ||
@@ -290,26 +388,36 @@ export class DraftStore {
       this.selected.paused ||
       this.selected.active_cleanup_id
     )
-      this.errors.aggregateId =
+      errors.aggregateId =
         "Выберите активный событийный агрегат без паузы и незавершённой очистки. Для прежнего расчёта нужна новая копия.";
     const read = (key: string, value: string, min?: bigint, max?: bigint) => {
       try {
         return strictInteger(value, min, max);
       } catch (e) {
-        this.errors[key] = (e as Error).message;
+        errors[key] = (e as Error).message;
         return null;
       }
     };
     const trees = read("trees", this.trees, 1n),
-      sample_size = read("sample", this.sample, 2n),
-      output_after = read("output", this.output, 2n),
+      sample_size = read(
+        "sample",
+        this.sample,
+        2n,
+        BigInt(maxWarmupWindows / 2),
+      ),
+      output_after = read(
+        "output",
+        this.output,
+        2n,
+        BigInt(maxWarmupWindows - 1),
+      ),
       seed = read("seed", this.seed, -(2n ** 63n), 2n ** 63n - 1n);
     if (
       sample_size &&
       output_after &&
       BigInt(exact(output_after)) < BigInt(exact(sample_size))
     )
-      this.errors.output =
+      errors.output =
         "Порог начала оценки должен быть не меньше размера выборки.";
     const step_seconds = this.accelerated
       ? read(
@@ -319,15 +427,128 @@ export class DraftStore {
           BigInt(this.selected?.duration_seconds ?? 1),
         )
       : null;
-    return Object.keys(this.errors).length
+    if (
+      step_seconds &&
+      this.selected &&
+      minimumAcceleratedWindows(
+        0,
+        this.selected.duration_seconds,
+        Number(exact(step_seconds)),
+      ) > maxWarmupWindows
+    )
+      errors.step =
+        "Для такого шага понадобится больше 4096 окон. Увеличьте шаг или выберите обычный прогрев.";
+    const history_start_utc =
+      this.historyMode === "manual" ? this.historyStart : null;
+    const history_end_utc =
+      this.historyMode === "manual" ? this.historyEnd : null;
+    if (this.historyMode === "manual") {
+      if (!history_start_utc)
+        errors.historyStart = "Укажите начало периода прогрева.";
+      if (!history_end_utc)
+        errors.historyEnd = "Укажите конец периода прогрева.";
+      if (
+        history_start_utc &&
+        history_end_utc &&
+        Date.parse(history_end_utc) <= Date.parse(history_start_utc)
+      )
+        errors.historyEnd = "Конец должен быть позже начала периода.";
+    }
+    const evaluation_start_utc =
+      this.evaluationMode === "custom" ? this.evaluationStart : null;
+    if (this.evaluationMode === "custom" && !evaluation_start_utc)
+      errors.evaluationStart = "Укажите дату и время начала оценок.";
+    return Object.keys(errors).length
       ? null
       : {
           aggregate_id: this.aggregateId,
-          name: this.name.trim(),
           accelerated: this.accelerated,
+          include_empty_windows: this.includeEmptyWindows,
+          allow_empty_incomplete:
+            this.includeEmptyWindows && this.allowEmptyIncomplete,
+          allow_warmup_gaps: this.allowWarmupGaps,
           step_seconds,
           config: { trees, sample_size, output_after, seed },
+          history_mode: this.historyMode,
+          history_start_utc,
+          history_end_utc,
+          evaluation_mode: this.evaluationMode,
+          evaluation_start_utc,
         };
+  }
+  get historyKey() {
+    const body = this.historyPayload({});
+    return body ? printAggregate(body) : null;
+  }
+  get currentHistory() {
+    return this.historyResult?.key === this.historyKey
+      ? this.historyResult.data
+      : null;
+  }
+  get currentHistoryError() {
+    return this.historyError?.key === this.historyKey
+      ? this.historyError.error
+      : null;
+  }
+  get historyPending() {
+    return this.lifecycle.isPending("history");
+  }
+  cancelHistory() {
+    this.lifecycle.cancel("history");
+  }
+  async checkHistory() {
+    const body = this.historyPayload({});
+    if (!body || this.frozen || this.historyPending) return;
+    const key = printAggregate(body);
+    this.historyError = null;
+    await this.lifecycle.once("history", async () => {
+      const request = this.lifecycle.begin("history:read");
+      try {
+        const data = await this.api.history(
+          body,
+          AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+        );
+        if (request.current() && this.historyKey === key)
+          runInAction(() => {
+            this.historyResult = { key, aggregateId: body.aggregate_id, data };
+          });
+      } catch (error) {
+        if (request.current() && this.historyKey === key)
+          runInAction(() => {
+            this.historyError = { key, error };
+          });
+      }
+    });
+  }
+  payload(): DetectorInput | null {
+    const errors: Record<string, string> = {};
+    const body = this.historyPayload(errors);
+    const name = this.name.trim();
+    if (!name || [...name].length > 200)
+      errors.name = "Имя: от 1 до 200 символов после удаления пробелов.";
+    if (this.evaluationMode === "custom") {
+      if (Date.parse(this.evaluationStart) > Date.now())
+        errors.evaluationStart = "Выберите момент, который уже наступил.";
+      if (
+        this.currentHistory?.evaluation_reason?.code ===
+        "evaluation_before_warmup"
+      )
+        errors.evaluationStart =
+          "Начало оценок должно совпадать с концом прогрева или быть позже.";
+    }
+    this.errors = errors;
+    if (!body || Object.keys(errors).length) return null;
+    return {
+      ...body,
+      name,
+      config: {
+        ...body.config,
+        adaptation_mode: this.adaptationMode,
+        ...(this.adaptationMode === "adaptive" && {
+          adaptation_speed: this.adaptationSpeed,
+        }),
+      },
+    };
   }
   async submit() {
     const body = this.payload();
@@ -347,6 +568,11 @@ export class DraftStore {
     this.aggregates = [];
     this.selectedAggregate = null;
     this.query = "";
+    this.historyStart = "";
+    this.historyEnd = "";
+    this.evaluationStart = "";
+    this.historyResult = null;
+    this.historyError = null;
     this.dirty = false;
   }
 }
@@ -359,19 +585,23 @@ export class ListStore {
   aggregate = "";
   execution = "";
   error: unknown = null;
+  notice = "";
+  private reading: Promise<boolean | undefined> | null = null;
   constructor(private api: DetectorsApi) {
-    makeAutoObservable(this, { api: false, items: observable.ref } as never, {
-      autoBind: true,
-    });
+    makeAutoObservable(
+      this,
+      { api: false, items: observable.ref, reading: false } as never,
+      { autoBind: true },
+    );
   }
-  async load(
+  load(
     offset = this.offset,
     filters = { aggregate: this.aggregate, execution: this.execution },
   ) {
     this.lifecycle.cancel("read");
     this.lifecycle.cancel("load");
     this.error = null;
-    return this.lifecycle.once("load", async () => {
+    const reading = this.lifecycle.once("load", async () => {
       const r = this.lifecycle.begin("read");
       try {
         const p = await this.api.list(
@@ -403,6 +633,32 @@ export class ListStore {
         return false;
       }
     });
+    this.reading = reading;
+    void reading.finally(() => {
+      if (this.reading === reading) this.reading = null;
+    });
+    return reading;
+  }
+  async refreshAfterCommand(store: CommandStore, target: DetectorSummary) {
+    if (store.outcome !== "confirmed" || !store.success) return;
+    await this.reading;
+    runInAction(() => {
+      this.notice = `«${target.name}». ${store.success}`;
+      if (store.deleted && this.items.some(({ id }) => id === target.id)) {
+        this.items = this.items.filter(({ id }) => id !== target.id);
+        this.total = Math.max(0, this.total - 1);
+      }
+    });
+    if (this.reading) return;
+    const lastOffset =
+      Math.floor(Math.max(0, this.total - 1) / this.limit) * this.limit;
+    await this.load(Math.min(this.offset, lastOffset));
+  }
+  clearNotice() {
+    this.notice = "";
+  }
+  showNotice(message: string) {
+    this.notice = message;
   }
   filter(aggregate: string, execution: string) {
     this.items = [];
@@ -451,8 +707,8 @@ export class DetectorWorkspace {
     return c;
   }
   newDraft() {
-    if (this.draft.command.receipt) {
-      if (this.draft.command.id)
+    if (this.draft.command.receipt || this.draft.command.deleted) {
+      if (this.draft.command.id && !this.draft.command.deleted)
         this.cards.set(this.draft.command.id, this.draft.command);
       this.draft.lifecycle.dispose();
       this.draft = new DraftStore(this.api, this.aggregates);

@@ -6,12 +6,19 @@ type SavedFindings = {
   source: string;
   source_name: string;
   detector_name: string;
+  detector_names: string[];
   detectors: [string, string];
   findings: { primary: string; single: string; legacy: string };
   start: string;
   stop: string;
   from: string;
   to: string;
+  activity: {
+    detector: string;
+    regular_only: string;
+    start: string;
+    stop: string;
+  };
 };
 
 const path = process.env.DETECTOR_BROWSER_CONFIG;

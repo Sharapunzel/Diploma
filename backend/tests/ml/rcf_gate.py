@@ -81,6 +81,94 @@ def test_constant_history_mapper_continuation():
     assert not differences(reference["state"], continued["state"])
 
 
+def test_standard_mode_applies_decay_and_threshold_controls(capsys):
+    """Verify the pinned native controls against the production model shape."""
+    from dataclasses import asdict
+    from statistics import mean
+
+    from app.detection.aws_rcf import AwsModelFactory
+    from app.detection.contracts import ModelConfig, digest
+
+    config = asdict(ModelConfig(dimensions=1, trees=40, sample_size=32, output_after=32))
+    keys = ["value"]
+    rule_hash = digest({"synthetic_standard_mode_controls": 1})
+    history = [[round(1 + math.sin(i * .17) * .2, 6)] for i in range(128)]
+    shifted = [[round(1.6 + math.sin(i * .19) * .2, 6)] for i in range(96)]
+    factory = AwsModelFactory()
+    checkpoint = factory.warmup(config, keys, rule_hash, history)
+
+    def clone():
+        return factory.restore(checkpoint, config, keys, rule_hash)
+
+    normal_and_pulses = [[round(1 + math.sin(i * .17) * .2, 6)] if i % 7
+                         else [1.35 + (i % 4) * .2] for i in range(56)]
+    inputs = normal_and_pulses + shifted
+    shift_start = len(normal_and_pulses)
+    baseline, slow, strict, no_differencing = clone(), clone(), clone(), clone()
+    assert baseline.model.getForest().getTimeDecay() == 1 / config["sample_size"]
+    slow.model.getForest().setTimeDecay(1 / (10 * config["sample_size"]))
+    strict.model.setZfactor(15.)
+    no_differencing.model.setScoreDifferencing(0.)
+    base = [baseline.process(row) for row in inputs]
+    slow_results = [slow.process(row) for row in inputs]
+    high_z = [strict.process(row) for row in inputs]
+    zero_diff = [no_differencing.process(row) for row in inputs]
+    faster_scores = [row["score"] for row in base[shift_start:]]
+    slower_scores = [row["score"] for row in slow_results[shift_start:]]
+    assert base[0]["score"] == slow_results[0]["score"]
+    assert any(not math.isclose(left, right) for left, right in zip(faster_scores, slower_scores, strict=True))
+    assert [row["score"] for row in base] == [row["score"] for row in high_z]
+    control = next(i for i in range(0, shift_start, 7) if base[i]["grade"] > high_z[i]["grade"])
+    assert base[1]["grade"] == high_z[1]["grade"] == 0
+    assert base[:shift_start] == zero_diff[:shift_start]
+    with capsys.disabled():
+        print(json.dumps({"standard_control_probe": {
+            "sample_size": config["sample_size"], "trees": config["trees"], "seed": config["seed"],
+            "initial_shift_score": faster_scores[0],
+            "mean_score_shift_windows_9_32": [mean(faster_scores[8:32]), mean(slower_scores[8:32])],
+            "ordinary_window": {"value": inputs[1][0], "score": base[1]["score"], "grade": base[1]["grade"]},
+            "control_pulse": {"index": control, "value": inputs[control][0], "score": base[control]["score"],
+                              "grade_z3_z15": [base[control]["grade"], high_z[control]["grade"]]},
+            "positive_grades_z3_z15": [sum(row["grade"] > 0 for row in values[:shift_start])
+                                      for values in (base, high_z)],
+            "score_differencing_0_matches_default": base == zero_diff,
+        }}), flush=True)
+
+
+def test_adaptation_speeds_on_the_same_level_shift(capsys):
+    from dataclasses import asdict
+    from statistics import mean
+
+    from app.detection.aws_rcf import AwsModelFactory
+    from app.detection.checkpoint import validate_checkpoint
+    from app.detection.contracts import AdaptedModelConfig, ModelConfig, digest
+
+    options = {"dimensions": 1, "trees": 40, "sample_size": 32, "output_after": 32}
+    keys, rule_hash = ["value"], digest({"adaptation_level_shift": 1})
+    history = [[round(1 + math.sin(i * .17) * .2, 6)] for i in range(128)]
+    shifted = [[round(1.6 + math.sin(i * .19) * .2, 6)] for i in range(96)]
+    factory = AwsModelFactory()
+    decisions, scores = {}, {}
+    for speed, weight in (("legacy", 1), ("slow", .5), ("standard", 1), ("fast", 2)):
+        config = asdict(ModelConfig(**options) if speed == "legacy" else
+                        AdaptedModelConfig(**options, adaptation_speed=speed))
+        checkpoint = factory.warmup(config, keys, rule_hash, history)
+        validate_checkpoint(checkpoint, config, keys, rule_hash)
+        model = factory.restore(checkpoint, config, keys, rule_hash)
+        assert model.model.getForest().getTimeDecay() == weight / 32
+        results = [model.process(row) for row in shifted]
+        updated = model.checkpoint("level-shift")
+        assert updated["body"]["updates"] == checkpoint["body"]["updates"] + len(shifted)
+        validate_checkpoint(updated, config, keys, rule_hash)
+        assert factory.restore(updated, config, keys, rule_hash).model.getForest().getTimeDecay() == weight / 32
+        decisions[speed] = results
+        scores[speed] = mean(row["score"] for row in results[8:32])
+    assert decisions["legacy"] == decisions["standard"]
+    assert scores["fast"] < scores["standard"] < scores["slow"], scores
+    with capsys.disabled():
+        print(json.dumps({"mean_score_shift_windows_9_32": scores}), flush=True)
+
+
 def test_pinned_checkpoint_golden(capsys, monkeypatch):
     """Repeatable native asset recipe on the existing backend-db --rcf profile.
 

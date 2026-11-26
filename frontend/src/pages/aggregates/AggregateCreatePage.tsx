@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Button, Input, Radio, Spin } from "antd";
+import { Button, Input, Radio, Spin, Switch } from "antd";
 import { observer } from "mobx-react-lite";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { DraftStore } from "../../features/aggregates/DraftStore";
@@ -123,9 +123,8 @@ export const AggregateCreatePage = observer(() => {
               {from &&
                 "Копия правила: будет создан новый агрегат с отдельным UUID. "}
               Имя, источник и расписание будущего агрегата. После создания
-              настройки неизменяемы; изменения выполняются через копию. Поля со
-              знаком * обязательны. Заполните их, чтобы перейти к признакам и
-              проверке.
+              правило и расписание меняются через копию. Поля со знаком *
+              обязательны. Заполните их, чтобы перейти к признакам и проверке.
             </p>
             <div className={`${styles.grid} ${styles.processGrid}`}>
               <div className={styles.field}>
@@ -198,6 +197,17 @@ export const AggregateCreatePage = observer(() => {
                   store.setField("boundary", v);
                   store.setField("timezone", zone);
                 }}
+              />
+            </div>
+            <div className={styles.inlineField}>
+              <FieldLabel help="При включении система удаляет старые точки только после успешного прогрева работающего детектора и проверки защиты истории всех моделей.">
+                Автоматическая очистка
+              </FieldLabel>
+              <Switch
+                aria-label="Автоматическая очистка"
+                checked={store.autoCleanupEnabled}
+                disabled={creating}
+                onChange={store.setAutoCleanup}
               />
             </div>
             <p className={styles.notice}>

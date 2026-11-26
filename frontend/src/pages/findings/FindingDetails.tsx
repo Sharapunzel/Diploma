@@ -9,6 +9,12 @@ import type {
 import { AppRequestError } from "../../app/ui/AppRequestError";
 import { findingEventsPath } from "../../features/events/findingLink";
 import { timeBasisHelp, timeBasisLabel } from "../../features/findings/labels";
+import {
+  exactMeasurement,
+  featureCaption,
+  measurement,
+  percent,
+} from "../../shared/format/measurement";
 import { displayZone, exactLocalTime } from "../../shared/time/utc";
 import tableStyles from "../../shared/ui/WorkspaceTable.module.css";
 import { ColumnLabel } from "./ColumnLabel";
@@ -22,10 +28,6 @@ const featureColors = [
   "#c85170",
   "#6477a1",
 ];
-const percent = new Intl.NumberFormat("ru-RU", {
-  style: "percent",
-  maximumSignificantDigits: 4,
-});
 
 export function FindingFlags({ finding }: { finding: FindingRow }) {
   if (!finding.late && !finding.accelerated_used) return null;
@@ -64,6 +66,7 @@ function Attribution({ features }: { features: FindingFeature[] }) {
     accumulated += share;
     return {
       ...feature,
+      name: featureCaption(feature.name, index),
       share,
       start,
       end: accumulated,
@@ -166,7 +169,7 @@ function Details({ finding }: { finding: FindingCard }) {
             <p className={styles.description}>
               Насколько сильно окно отклонилось по шкале RCF от 0 до 1.
             </p>
-            <strong>{finding.grade ?? "Нет данных"}</strong>
+            <strong>{measurement(finding.grade)}</strong>
           </section>
           <section className={styles.tile}>
             <h3>Уверенность оценки</h3>
@@ -174,7 +177,7 @@ function Details({ finding }: { finding: FindingCard }) {
               Насколько данных было достаточно для оценки модели по шкале от 0
               до 1.
             </p>
-            <strong>{finding.confidence ?? "Нет данных"}</strong>
+            <strong>{measurement(finding.confidence)}</strong>
           </section>
         </div>
         <FindingFlags finding={finding} />
@@ -206,16 +209,17 @@ function Details({ finding }: { finding: FindingCard }) {
                 />
               ),
               dataIndex: "name",
+              render: (name: string, _, index) => featureCaption(name, index),
             },
             {
               title: (
                 <ColumnLabel
                   name="Фактическое"
-                  help="Точное значение признака, которое детектор получил из агрегата."
+                  help="Точное значение, которое поступило на вход модели."
                 />
               ),
               dataIndex: "actual",
-              render: (value: string | null) => value ?? "Нет данных",
+              render: exactMeasurement,
             },
             {
               title: (
@@ -225,7 +229,7 @@ function Details({ finding }: { finding: FindingCard }) {
                 />
               ),
               dataIndex: "expected",
-              render: (value: string | null) => value ?? "Нет данных",
+              render: exactMeasurement,
             },
           ]}
         />
@@ -286,6 +290,7 @@ export function FindingDetails({
   error,
   onRetry,
   onClose,
+  onAfterClose,
 }: {
   open: boolean;
   finding?: FindingCard;
@@ -293,6 +298,7 @@ export function FindingDetails({
   error: unknown;
   onRetry: () => void;
   onClose: () => void;
+  onAfterClose: () => void;
 }) {
   return (
     <Modal
@@ -302,6 +308,8 @@ export function FindingDetails({
       width="min(1100px, 100%)"
       style={{ top: 0, margin: 0, maxWidth: "100%", paddingBottom: 0 }}
       onCancel={onClose}
+      afterClose={onAfterClose}
+      focusTriggerAfterClose={false}
       footer={<Button onClick={onClose}>Закрыть</Button>}
     >
       {loading && <Spin aria-label="Загрузка находки" />}

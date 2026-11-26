@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -53,78 +54,74 @@ it("edits filter drafts locally, retains failed drafts, applies at offset zero a
     } as never;
   });
   try {
-    render(
+    const { container } = render(
       <StoresProvider stores={stores}>
         <MemoryRouter>
           <DetectorsPage />
         </MemoryRouter>
       </StoresProvider>,
     );
-    await screen.findByRole("link", { name: "Начальный детектор" });
-    fireEvent.click(screen.getByRole("button", { name: "Фильтры" }));
-    let dialog = await screen.findByRole("dialog");
-    fireEvent.change(
-      within(dialog).getByRole("textbox", { name: "UUID агрегата" }),
-      { target: { value: id } },
-    );
-    fireEvent.click(within(dialog).getByRole("button", { name: "Отмена" }));
+    const page = within(container);
+    const toolbar = page
+      .getByText("Создать детектор")
+      .closest("a")!.parentElement!;
+    const filters = within(toolbar).getByRole("button", { name: "Фильтры" });
+    const list = within(page.getByLabelText("Список детекторов"));
+    async function openFilters() {
+      fireEvent.click(filters);
+      return within(
+        await screen.findByRole("dialog", { name: "Фильтры детекторов" }),
+      );
+    }
+    await list.findByRole("link", { name: "Начальный детектор" });
+    let dialog = await openFilters();
+    fireEvent.change(dialog.getByRole("textbox", { name: "UUID агрегата" }), {
+      target: { value: id },
+    });
+    fireEvent.click(dialog.getByRole("button", { name: "Отмена" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(queries).toHaveLength(1);
     expect(stores.detectors.list.aggregate).toBe("");
-    fireEvent.click(screen.getByRole("button", { name: "Фильтры" }));
-    dialog = await screen.findByRole("dialog");
-    expect(
-      (
-        within(dialog).getByRole("textbox", {
-          name: "UUID агрегата",
-        }) as HTMLInputElement
-      ).value,
-    ).toBe("");
-    fireEvent.change(
-      within(dialog).getByRole("textbox", { name: "UUID агрегата" }),
-      { target: { value: id } },
-    );
-    fireEvent.click(within(dialog).getByRole("button", { name: "Применить" }));
+    dialog = await openFilters();
+    const draft = dialog.getByRole<HTMLInputElement>("textbox", {
+      name: "UUID агрегата",
+    });
+    const apply = dialog.getByRole<HTMLButtonElement>("button", {
+      name: "Применить",
+    });
+    expect(draft.value).toBe("");
+    fireEvent.change(draft, { target: { value: id } });
+    await act(async () => {
+      fireEvent.click(apply);
+    });
     await waitFor(() =>
       expect(stores.detectors.list.error).toBeInstanceOf(ApiError),
     );
+    expect(list.queryByRole("link", { name: "Начальный детектор" })).toBeNull();
     expect(
-      screen.queryByRole("link", { name: "Начальный детектор" }),
-    ).toBeNull();
-    expect(
-      (
-        within(screen.getByRole("dialog")).getByRole("textbox", {
-          name: "UUID агрегата",
-        }) as HTMLInputElement
-      ).value,
-    ).toBe(id);
+      screen
+        .getByRole("dialog", { name: "Фильтры детекторов" })
+        .contains(draft),
+    ).toBe(true);
+    expect(draft.value).toBe(id);
     expect(stores.detectors.list.aggregate).toBe("");
     fail = false;
-    await waitFor(() =>
-      expect(
-        (
-          within(screen.getByRole("dialog")).getByRole("button", {
-            name: "Применить",
-          }) as HTMLButtonElement
-        ).disabled,
-      ).toBe(false),
-    );
-    fireEvent.click(
-      within(screen.getByRole("dialog")).getByRole("button", {
-        name: "Применить",
-      }),
-    );
-    await screen.findByRole("link", { name: "Отфильтрованный детектор" });
+    await waitFor(() => expect(apply.disabled).toBe(false));
+    await act(async () => {
+      fireEvent.click(apply);
+    });
+    await list.findByRole("link", { name: "Отфильтрованный детектор" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(queries.at(-1)?.get("offset")).toBe("0");
     expect(stores.detectors.list.aggregate).toBe(id);
-    fireEvent.click(screen.getByRole("button", { name: "Фильтры" }));
-    dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Сбросить" }));
+    dialog = await openFilters();
+    fireEvent.click(dialog.getByRole("button", { name: "Сбросить" }));
     expect(stores.detectors.list.aggregate).toBe(id);
     expect(queries).toHaveLength(3);
-    fireEvent.click(within(dialog).getByRole("button", { name: "Применить" }));
-    await screen.findByRole("link", { name: "Начальный детектор" });
+    await act(async () => {
+      fireEvent.click(dialog.getByRole("button", { name: "Применить" }));
+    });
+    await list.findByRole("link", { name: "Начальный детектор" });
     expect(queries.at(-1)?.has("aggregate_id")).toBe(false);
   } finally {
     stores.dispose();

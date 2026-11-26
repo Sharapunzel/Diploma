@@ -31,13 +31,14 @@ def delete_aggregate(session, identity):
         return
     detector_ids = list(session.scalars(select(Detector.id).where(Detector.aggregate_id == identity)))
     if detector_ids:
-        for model in (DetectorCommand, DetectorOutcome, DetectorRecovery, Finding):
+        for model in (DetectorCommand, DetectorOutcome, DetectorRecovery):
             session.execute(delete(model).where(model.detector_id.in_(detector_ids)))
         session.execute(update(Detector).where(Detector.id.in_(detector_ids)).values(
             active_attempt_id=None, revision=Detector.revision + 1))
         session.execute(delete(DetectorWarmup).where(DetectorWarmup.detector_id.in_(detector_ids)))
         session.execute(delete(Detector).where(Detector.id.in_(detector_ids)))
     closure_ids = select(AggregateClosure.origin_point_id).where(AggregateClosure.aggregate_id == identity)
+    session.execute(delete(Finding).where(Finding.working_point_id.in_(closure_ids)))
     session.execute(delete(AggregateRetentionState).where(AggregateRetentionState.aggregate_id == identity))
     for model in (AggregateMembership, AggregateSnapshot, AggregateLateEvent):
         session.execute(delete(model).where(model.closure_id.in_(closure_ids)))

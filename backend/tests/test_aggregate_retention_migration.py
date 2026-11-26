@@ -57,9 +57,9 @@ def test_existing_cleared_metadata_stays_unknown_and_present_payload_survives(le
             {"id": first}).one()
         assert row == ("cleared", None, None, None)
         assert connection.scalar(text("SELECT count(*) FROM logs.working_window_points WHERE id=:id"), {"id": second}) == 1
-        state = connection.execute(text("SELECT policy_version,status,reserve_windows,last_checked_at,auto_cleared_total,history_revision,last_cleared_at FROM logs.aggregate_retention_state WHERE aggregate_id=:id"),
+        state = connection.execute(text("SELECT policy_version,status,reserve_windows,last_checked_at,auto_cleared_total,history_revision,last_cleared_at,enabled FROM logs.aggregate_retention_state WHERE aggregate_id=:id"),
             {"id": aggregate_id}).one()
-        assert state == ("model_history_v1", "scheduled", None, None, 0, 0, None)
+        assert state == ("model_history_v1", "scheduled", None, None, 0, 0, None, True)
     database = Database(url)
     try:
         with database.session_factory() as session:

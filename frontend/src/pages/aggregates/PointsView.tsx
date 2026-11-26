@@ -12,6 +12,7 @@ import {
 } from "../../features/aggregates/chart";
 import { displayTime, localCalendar } from "../../features/aggregates/time";
 import { reasonText, timeBases } from "../../features/aggregates/labels";
+import { featureCaption } from "../../shared/format/measurement";
 import { AggregateError } from "./AggregateError";
 import { FieldLabel } from "./AggregateHelp";
 import { SnapshotSummary } from "./SnapshotSummary";
@@ -136,6 +137,23 @@ export const PointsView = observer(
         chartPoints.flatMap((p) => p.features?.map((f) => f.key) || []),
       ),
     ];
+    const labels = new Map<string, string>();
+    const definitions = aggregate.aggregate_rule?.features;
+    if (Array.isArray(definitions)) {
+      for (const item of definitions) {
+        if (
+          item &&
+          typeof item === "object" &&
+          !Array.isArray(item) &&
+          "key" in item &&
+          "name" in item &&
+          typeof item.key === "string" &&
+          typeof item.name === "string"
+        ) {
+          labels.set(item.key, item.name);
+        }
+      }
+    }
     const key = keys.includes(feature) ? feature : keys[0] || "";
     const series = chartSeries(chartPoints, key);
     const coords = series.flatMap((s) =>
@@ -231,7 +249,10 @@ export const PointsView = observer(
                 <Select
                   aria-label="Признак графика"
                   value={key}
-                  options={keys.map((k) => ({ value: k, label: k }))}
+                  options={keys.map((key, index) => ({
+                    value: key,
+                    label: featureCaption(labels.get(key), index),
+                  }))}
                   onChange={setFeature}
                 />
               </div>

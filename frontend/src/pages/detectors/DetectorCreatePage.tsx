@@ -1,11 +1,31 @@
-import { useEffect, useRef } from "react";
-import { Alert, Button, Checkbox, Collapse, Input, Select } from "antd";
+import { useEffect, useRef, useState } from "react";
+import { Alert, Button, Checkbox, Collapse, Input, Radio, Select } from "antd";
 import { observer } from "mobx-react-lite";
 import { Link, useNavigate } from "react-router-dom";
 import { useStores } from "../../app/providers/StoresProvider";
+import {
+  adaptationModes,
+  adaptationSpeeds,
+  type EvaluationMode,
+  type HistoryMode,
+} from "../../app/api/detectors";
+import { browserZone } from "../../features/aggregates/time";
 import { useDraftGuard } from "../../features/aggregates/useDraftGuard";
+import {
+  adaptationModeLabels,
+  adaptationSpeedLabels,
+  detectorSettings,
+} from "../../features/detectors/settings";
+import { featureCaption } from "../../shared/format/measurement";
 import { ConfirmationDialog } from "../../shared/ui/ConfirmationDialog";
-import { CommandFeedback, DetectorError, FieldHelp, FieldLabel } from "./Parts";
+import { FieldHelp } from "../../shared/ui/FieldHelp";
+import { DetectorDateField } from "./DetectorDateField";
+import {
+  DetectorHistoryTimeline,
+  EvaluationPreview,
+} from "./DetectorHistoryTimeline";
+import { CommandFeedback, DetectorError } from "./Parts";
+import createStyles from "./DetectorCreate.module.css";
 import styles from "./Detectors.module.css";
 export const DetectorCreatePage = observer(() => {
   const { detectors, session } = useStores();
@@ -13,6 +33,9 @@ export const DetectorCreatePage = observer(() => {
   const navigate = useNavigate();
   const previousReceipt = useRef(s.command.receipt);
   const catalogOpen = useRef(false);
+  const historyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [zone] = useState(browserZone);
+  const [rcfOpen, setRcfOpen] = useState(false);
   const guard = useDraftGuard(s);
   useEffect(() => {
     if (session.has("detectors.write")) {
@@ -29,6 +52,21 @@ export const DetectorCreatePage = observer(() => {
       s.lifecycle.cancel("catalog");
     };
   }, [s, s.query, s.frozen, canWrite]);
+  const historyKey = s.historyKey;
+  const frozen = s.frozen;
+  useEffect(() => {
+    if (!canWrite || !historyKey || frozen) return;
+    const timer = setTimeout(() => {
+      historyTimer.current = null;
+      void s.checkHistory();
+    }, 300);
+    historyTimer.current = timer;
+    return () => {
+      clearTimeout(timer);
+      historyTimer.current = null;
+      s.cancelHistory();
+    };
+  }, [s, canWrite, historyKey, frozen]);
   useEffect(() => {
     if (s.command.receipt && s.command.receipt !== previousReceipt.current)
       navigate(`/detectors/${s.command.receipt.detector_id}`, {
@@ -41,231 +79,476 @@ export const DetectorCreatePage = observer(() => {
     );
   const field = (
     key: "name" | "step" | "trees" | "sample" | "output" | "seed",
-    label: string,
-    hint?: string,
-  ) => (
-    <label className={styles.field}>
-      <FieldLabel
-        label={label}
-        help={
-          hint ??
-          "Название от 1 до 200 символов после удаления пробелов по краям. Помогает различать независимые модели одного агрегата."
-        }
-      />
-      <Input
-        aria-label={label}
-        value={s[key]}
-        disabled={s.frozen}
-        aria-invalid={!!s.errors[key]}
-        aria-describedby={s.errors[key] ? `error-${key}` : undefined}
-        onChange={(e) => s.change(key, e.target.value)}
-      />
-      {hint && <span className={styles.hint}>{hint}</span>}
-      {s.errors[key] && (
-        <span id={`error-${key}`} role="alert" className={styles.error}>
-          {s.errors[key]}
-        </span>
-      )}
-    </label>
-  );
+  ) => {
+    const { label, help } = detectorSettings[key];
+    const id = `detector-${key}`;
+    return (
+      <div className={styles.field}>
+        <div className={styles.inline}>
+          <label htmlFor={id}>{label}</label>
+          <FieldHelp name={label} text={help} />
+        </div>
+        <Input
+          id={id}
+          inputMode={
+            key === "name" ? undefined : key === "seed" ? "text" : "numeric"
+          }
+          value={s[key]}
+          disabled={s.frozen}
+          aria-invalid={!!s.errors[key]}
+          aria-describedby={s.errors[key] ? `error-${key}` : undefined}
+          onChange={(e) => s.change(key, e.target.value)}
+        />
+        {s.errors[key] && (
+          <span id={`error-${key}`} role="alert" className={styles.error}>
+            {s.errors[key]}
+          </span>
+        )}
+      </div>
+    );
+  };
   return (
     <div className={styles.page}>
       <Link to="/detectors">К списку детекторов</Link>
       <h2>Создание детектора</h2>
       <CommandFeedback store={s.command} />
       <form
-        className={`${styles.form} ${styles.panel}`}
+        className={`${createStyles.form} ${styles.page}`}
         onSubmit={(e) => {
           e.preventDefault();
           void s.submit();
+          if (
+            s.errors.trees ||
+            s.errors.sample ||
+            s.errors.output ||
+            s.errors.seed
+          )
+            setRcfOpen(true);
         }}
       >
-        <label className={styles.field}>
-          <FieldLabel
-            label="Активный агрегат"
-            help="Сохранённое правило собственного источника задаёт длительность окна и порядок признаков. Показаны первые 10 активных агрегатов; введите часть имени для поиска по всему каталогу. Прежний остановленный расчёт недоступен; паузу или очистку нужно завершить в карточке агрегата."
-          />
-          <Select
-            aria-label="Активный агрегат"
-            virtual={false}
-            classNames={{ popup: { root: styles.catalogPopup } }}
-            showSearch
-            filterOption={false}
-            searchValue={s.query}
-            onOpenChange={(open) => {
-              catalogOpen.current = open;
-            }}
-            onSearch={(value) => {
-              // Select emits an empty search when its popup closes. Only a
-              // user's clear while open should replace the requested query.
-              if (value || catalogOpen.current) s.search(value);
-            }}
-            loading={
-              !s.frozen &&
-              (s.lifecycle.isPending("catalog") || s.catalogQuery !== s.query)
-            }
-            disabled={s.frozen}
-            value={s.aggregateId || undefined}
-            placeholder="Выберите сохранённый агрегат"
-            options={s.aggregates
-              .filter((a) => a.state === "active")
-              .map((a) => ({
-                value: a.id,
-                title: a.name,
-                label: `${a.name} — ${a.source_name}`,
-                sourceName: a.source_name,
-                disabled:
-                  a.execution_mode !== "current" ||
-                  a.paused ||
-                  !!a.active_cleanup_id,
-                unavailable:
-                  a.execution_mode === "retired"
-                    ? "Прежний расчёт остановлен — создайте копию"
-                    : a.paused
-                      ? "Агрегат на паузе"
-                      : a.active_cleanup_id
-                        ? "Идёт очистка истории"
-                        : "",
-              }))}
-            labelRender={(option) =>
-              s.selected?.id === option.value ? s.selected.name : option.label
-            }
-            optionRender={(option) => (
-              <div className={styles.cell}>
-                <span>{option.data.title}</span>
-                <small>Источник: {option.data.sourceName}</small>
-                {option.data.unavailable && (
-                  <small>{option.data.unavailable}</small>
+        <section
+          className={createStyles.tile}
+          aria-labelledby="detector-general"
+        >
+          <h3 id="detector-general">Общие настройки</h3>
+          <p className={createStyles.note}>
+            Назовите детектор и выберите агрегат, окна которого он будет
+            оценивать.
+          </p>
+          <div className={styles.formFields}>
+            {field("name")}
+            <div className={styles.field}>
+              <div className={styles.inline}>
+                <label htmlFor="detector-aggregate">
+                  {detectorSettings.aggregate.label}
+                </label>
+                <FieldHelp
+                  name={detectorSettings.aggregate.label}
+                  text={detectorSettings.aggregate.help}
+                />
+              </div>
+              <Select
+                id="detector-aggregate"
+                aria-label={detectorSettings.aggregate.label}
+                virtual={false}
+                classNames={{ popup: { root: styles.catalogPopup } }}
+                showSearch
+                filterOption={false}
+                searchValue={s.query}
+                onOpenChange={(open) => {
+                  catalogOpen.current = open;
+                }}
+                onSearch={(value) => {
+                  // Select emits an empty search when its popup closes. Only a
+                  // user's clear while open should replace the requested query.
+                  if (value || catalogOpen.current) s.search(value);
+                }}
+                loading={
+                  !s.frozen &&
+                  (s.lifecycle.isPending("catalog") ||
+                    s.catalogQuery !== s.query)
+                }
+                disabled={s.frozen}
+                value={s.aggregateId || undefined}
+                placeholder="Выберите сохранённый агрегат"
+                options={s.aggregates
+                  .filter((a) => a.state === "active")
+                  .map((a) => ({
+                    value: a.id,
+                    title: a.name,
+                    label: `${a.name} — ${a.source_name}`,
+                    sourceName: a.source_name,
+                    disabled:
+                      a.execution_mode !== "current" ||
+                      a.paused ||
+                      !!a.active_cleanup_id,
+                    unavailable:
+                      a.execution_mode === "retired"
+                        ? "Прежний расчёт остановлен — создайте копию"
+                        : a.paused
+                          ? "Агрегат на паузе"
+                          : a.active_cleanup_id
+                            ? "Идёт очистка истории"
+                            : "",
+                  }))}
+                labelRender={(option) =>
+                  s.selected?.id === option.value
+                    ? s.selected.name
+                    : option.label
+                }
+                optionRender={(option) => (
+                  <div className={styles.cell}>
+                    <span>{option.data.title}</span>
+                    <small>Источник: {option.data.sourceName}</small>
+                    {option.data.unavailable && (
+                      <small>{option.data.unavailable}</small>
+                    )}
+                  </div>
                 )}
+                onChange={(v) => {
+                  s.change("aggregateId", v);
+                  s.search("");
+                }}
+                notFoundContent={
+                  s.lifecycle.isPending("catalog") || s.catalogQuery !== s.query
+                    ? "Поиск…"
+                    : s.catalogError
+                      ? "Поиск недоступен. Повторите запрос."
+                      : "Активных агрегатов не найдено"
+                }
+                aria-invalid={!!s.errors.aggregateId}
+                aria-describedby={
+                  s.errors.aggregateId ? "detector-aggregate-error" : undefined
+                }
+              />
+              {s.errors.aggregateId && (
+                <span
+                  id="detector-aggregate-error"
+                  role="alert"
+                  className={styles.error}
+                >
+                  {s.errors.aggregateId}
+                </span>
+              )}
+            </div>
+          </div>
+          {s.catalogError !== null && (
+            <DetectorError
+              error={s.catalogError}
+              onRetry={() => void s.catalog()}
+            />
+          )}
+          {s.total > 10 && (
+            <p className={styles.hint}>
+              Найдено {s.total}. Показаны первые 10 — уточните имя в поле
+              агрегата.
+            </p>
+          )}
+          {!s.selected && (
+            <p className={createStyles.note}>
+              Если подходящего агрегата нет, откройте раздел{" "}
+              <Link to="/aggregates">«Агрегаты»</Link>.
+            </p>
+          )}
+          {s.selected && (
+            <section
+              className={createStyles.note}
+              aria-label="Выбранный агрегат"
+            >
+              <p>
+                <strong>{s.selected.name}</strong> · источник{" "}
+                {s.selected.source_name} · окно {s.selected.duration_seconds} с.
+                {Array.isArray(s.selected.aggregate_rule?.features) &&
+                  ` Признаки — ${s.selected.aggregate_rule.features
+                    .map((feature, i) =>
+                      typeof feature === "object" &&
+                      feature !== null &&
+                      "name" in feature
+                        ? featureCaption(String(feature.name), i)
+                        : featureCaption(null, i),
+                    )
+                    .join(", ")}.`}
+              </p>
+            </section>
+          )}
+        </section>
+        <section
+          className={createStyles.tile}
+          aria-labelledby="detector-history"
+        >
+          <h3 id="detector-history">История для прогрева</h3>
+          <p className={createStyles.note}>
+            Проверьте, хватит ли сохранённых окон и подходят ли их значения для
+            обучения.
+          </p>
+          <div className={styles.inline}>
+            <span id="detector-period">Период обучения</span>
+            <FieldHelp
+              name="Период обучения"
+              text="Выбор периода определяет, какие примеры модель увидит при начальном обучении. По умолчанию сервер берёт недавнюю историю. Вручную можно указать более ранний период, если рассчитанные точки этого участка ещё сохранены."
+            />
+          </div>
+          <Radio.Group
+            className={createStyles.modeOptions}
+            aria-labelledby="detector-period"
+            value={s.historyMode}
+            disabled={s.frozen}
+            onChange={(event) =>
+              s.selectHistory(event.target.value as HistoryMode)
+            }
+          >
+            <Radio value="automatic">Подобрать автоматически</Radio>
+            <Radio value="manual">Выбрать период</Radio>
+          </Radio.Group>
+          {s.historyMode === "manual" && (
+            <div className={styles.formFields}>
+              <DetectorDateField
+                field="detector-history-start"
+                label="Начало периода прогрева"
+                help="Окна, начавшиеся до этого момента, исключаются из начального обучения. Значение задаётся вручную."
+                value={s.historyStart}
+                onChange={(value) => s.change("historyStart", value)}
+                error={s.errors.historyStart}
+                zone={zone}
+                disabled={s.frozen}
+              />
+              <DetectorDateField
+                field="detector-history-end"
+                label="Конец периода прогрева"
+                help="Окна, закончившиеся позже этой границы, исключаются из начального обучения. Значение задаётся вручную."
+                value={s.historyEnd}
+                onChange={(value) => s.change("historyEnd", value)}
+                error={s.errors.historyEnd}
+                zone={zone}
+                disabled={s.frozen}
+              />
+            </div>
+          )}
+          {(
+            [
+              "includeEmptyWindows",
+              "allowEmptyIncomplete",
+              "allowWarmupGaps",
+            ] as const
+          )
+            .filter(
+              (key) => key !== "allowEmptyIncomplete" || s.includeEmptyWindows,
+            )
+            .map((key) => (
+              <div key={key} className={styles.inline}>
+                <Checkbox
+                  checked={s[key]}
+                  disabled={s.frozen}
+                  onChange={(event) =>
+                    s.setHistoryOption(key, event.target.checked)
+                  }
+                >
+                  {detectorSettings[key].label}
+                </Checkbox>
+                <FieldHelp
+                  name={detectorSettings[key].label}
+                  text={detectorSettings[key].help}
+                />
+              </div>
+            ))}
+          <DetectorHistoryTimeline
+            draft={s}
+            zone={zone}
+            onCheck={() => {
+              if (historyTimer.current !== null) {
+                clearTimeout(historyTimer.current);
+                historyTimer.current = null;
+              }
+              void s.checkHistory();
+            }}
+          />
+          <EvaluationPreview draft={s} zone={zone} />
+        </section>
+        <div
+          className={createStyles.settings}
+          role="region"
+          aria-label="Настройки прогрева и модели"
+          tabIndex={0}
+        >
+          <div className={createStyles.settingsTiles}>
+            <section
+              className={createStyles.tile}
+              aria-labelledby="detector-training"
+            >
+              <h3 id="detector-training">Прогрев</h3>
+              <p className={createStyles.note}>
+                Выберите, обучать модель на последовательных или перекрывающихся
+                окнах.
+              </p>
+              <div className={styles.inline}>
+                <Checkbox
+                  checked={s.accelerated}
+                  disabled={s.frozen}
+                  onChange={(event) => s.mode(event.target.checked)}
+                >
+                  {detectorSettings.accelerated.label}
+                </Checkbox>
+                <FieldHelp
+                  name={detectorSettings.accelerated.label}
+                  text={detectorSettings.accelerated.help}
+                />
+              </div>
+              {s.accelerated && field("step")}
+            </section>
+            <section
+              className={createStyles.tile}
+              aria-labelledby="detector-evaluation"
+            >
+              <h3 id="detector-evaluation">Начало оценок</h3>
+              <p className={createStyles.note}>
+                Выберите первое окно поиска аномалий. Момент внутри окна
+                округляется вперёд к началу следующего.
+              </p>
+              <Radio.Group
+                className={createStyles.modeOptions}
+                aria-labelledby="detector-evaluation"
+                value={s.evaluationMode}
+                disabled={s.frozen}
+                onChange={(event) =>
+                  s.selectEvaluation(event.target.value as EvaluationMode)
+                }
+              >
+                <span className={createStyles.radioOption}>
+                  <Radio value="after_warmup">С конца истории прогрева</Radio>
+                  <FieldHelp
+                    name="С конца истории прогрева"
+                    text="Оценки начнутся с первого окна после фактически использованной истории. Это вариант по умолчанию."
+                  />
+                </span>
+                <span className={createStyles.radioOption}>
+                  <Radio value="now">Сейчас</Radio>
+                  <FieldHelp
+                    name="Сейчас"
+                    text="Граница определяется по серверному времени принятия команды первого запуска."
+                  />
+                </span>
+                <span className={createStyles.radioOption}>
+                  <Radio value="custom">С выбранной даты и времени</Radio>
+                  <FieldHelp
+                    name="С выбранной даты и времени"
+                    text="Укажите момент между фактическим концом прогрева и текущим временем."
+                  />
+                </span>
+              </Radio.Group>
+              {s.evaluationMode === "custom" && (
+                <DetectorDateField
+                  field="detector-evaluation-start"
+                  label="Дата и время начала оценок"
+                  help="Окна до выбранного момента оцениваться не будут. Допустимо время от конца фактического прогрева до текущего момента включительно."
+                  value={s.evaluationStart}
+                  onChange={(value) => s.change("evaluationStart", value)}
+                  error={s.errors.evaluationStart}
+                  zone={zone}
+                  disabled={s.frozen}
+                />
+              )}
+              <p className={createStyles.note}>
+                Окна, использованные для прогрева, не создают находок. В
+                рассчитанном архиве после прогрева находки возможны.
+              </p>
+            </section>
+          </div>
+          <section
+            className={createStyles.tile}
+            aria-labelledby="detector-adaptation"
+          >
+            <h3 id="detector-adaptation">
+              {detectorSettings.adaptation.label}
+            </h3>
+            <p className={createStyles.note}>
+              {detectorSettings.adaptation.help}
+            </p>
+            <Radio.Group
+              aria-labelledby="detector-adaptation"
+              className={createStyles.modeOptions}
+              value={s.adaptationMode}
+              disabled={s.frozen}
+              onChange={(event) => s.selectAdaptationMode(event.target.value)}
+            >
+              {adaptationModes.map((mode) => (
+                <Radio key={mode} value={mode}>
+                  {adaptationModeLabels[mode]}
+                </Radio>
+              ))}
+            </Radio.Group>
+            {s.adaptationMode === "adaptive" && (
+              <div
+                className={createStyles.adaptationSpeed}
+                role="group"
+                aria-labelledby="detector-adaptation-speed"
+              >
+                <div className={createStyles.helpLabel}>
+                  <span id="detector-adaptation-speed">
+                    {detectorSettings.adaptationSpeed.label}
+                  </span>
+                  <FieldHelp
+                    name={detectorSettings.adaptationSpeed.label}
+                    text={detectorSettings.adaptationSpeed.help}
+                  />
+                </div>
+                <Radio.Group
+                  className={createStyles.modeOptions}
+                  value={s.adaptationSpeed}
+                  disabled={s.frozen}
+                  onChange={(event) =>
+                    s.selectAdaptationSpeed(event.target.value)
+                  }
+                >
+                  {adaptationSpeeds.map((speed) => (
+                    <Radio key={speed} value={speed}>
+                      {adaptationSpeedLabels[speed]}
+                    </Radio>
+                  ))}
+                </Radio.Group>
               </div>
             )}
-            onChange={(v) => {
-              s.change("aggregateId", v);
-              s.search("");
-            }}
-            notFoundContent={
-              s.lifecycle.isPending("catalog") || s.catalogQuery !== s.query
-                ? "Поиск…"
-                : s.catalogError
-                  ? "Поиск недоступен. Повторите запрос."
-                  : "Активных агрегатов не найдено"
-            }
-            aria-invalid={!!s.errors.aggregateId}
-          />
-          {s.errors.aggregateId && (
-            <span role="alert" className={styles.error}>
-              {s.errors.aggregateId}
-            </span>
-          )}
-        </label>
-        {s.catalogError !== null && (
-          <DetectorError
-            error={s.catalogError}
-            onRetry={() => void s.catalog()}
-          />
-        )}
-        {s.total > 10 && (
-          <p className={styles.hint}>
-            Найдено {s.total}. Показаны первые 10 — уточните имя в поле
-            агрегата.
-          </p>
-        )}
-        <p>
-          Поиск охватывает весь каталог активных агрегатов. Архивные и удалённые
-          недоступны; прежний расчёт, пауза и очистка отмечаются отдельно. Если
-          подходящих нет,{" "}
-          <Link to="/aggregates">создайте или возобновите агрегат</Link>.
-        </p>
-        {s.selected && (
-          <section className={styles.panel} aria-label="Выбранный агрегат">
-            <p>Агрегат: {s.selected.name}</p>
-            <p>Источник: {s.selected.source_name}</p>
-            <p>Длительность: {s.selected.duration_seconds} с</p>
-            <p>
-              {s.selected.semantic_basis === "event_time"
-                ? "Окна по ECS @timestamp"
-                : "Прежнее основание времени доступности"}
-            </p>
-            <p>Закреплённые признаки:</p>
-            <ol>
-              {Array.isArray(s.selected.aggregate_rule.features) &&
-                s.selected.aggregate_rule.features.map((f, i) => (
-                  <li key={i}>
-                    {typeof f === "object" && f !== null && "name" in f
-                      ? String(f.name)
-                      : `Признак ${i + 1}`}
-                  </li>
-                ))}
-            </ol>
           </section>
-        )}
-        {field("name", "Имя детектора")}
-        <div className={styles.inline}>
-          <Checkbox
-            checked={s.accelerated}
-            disabled={s.frozen}
-            onChange={(e) => s.mode(e.target.checked)}
-          >
-            Ускоренный прогрев
-          </Checkbox>
-          <FieldHelp
-            label="Ускоренный прогрев"
-            text="По умолчанию выключен. Исторические окна могут перекрываться, но рабочие окна после прогрева остаются последовательными. Фактический охват и успешное использование отмечаются отдельно."
+          <Collapse
+            className={`${createStyles.modelSettings} ${createStyles.tile}`}
+            activeKey={rcfOpen ? ["rcf"] : []}
+            onChange={(keys) => setRcfOpen(keys.includes("rcf"))}
+            items={[
+              {
+                key: "rcf",
+                label: (
+                  <div>
+                    <span>Дополнительные настройки RCF</span>
+                    <span className={createStyles.rcfSummary}>
+                      Настройте память модели, чувствительность и
+                      воспроизводимость расчёта.
+                    </span>
+                  </div>
+                ),
+                children: (
+                  <div className={styles.formFields}>
+                    {field("trees")}
+                    {field("sample")}
+                    {field("output")}
+                    {field("seed")}
+                  </div>
+                ),
+              },
+            ]}
           />
         </div>
-        {s.accelerated &&
-          field(
-            "step",
-            "Шаг прогрева, секунды",
-            "Целое число от 1 секунды до длительности окна; начальное значение 1 с. При меньшем шаге исторические окна перекрываются, но не становятся независимыми периодами.",
-          )}
-        <p>
-          Историю выбирает система. Обучающая история не создаёт находок.
-          Перекрывающиеся точки не равны независимым периодам; фактический охват
-          появится в карточке. Готовность модели не гарантирует точность
-          обнаружения.
-        </p>
-        <Collapse
-          items={[
-            {
-              key: "rcf",
-              label: "Дополнительные настройки RCF",
-              children: (
-                <div className={styles.formFields}>
-                  {field(
-                    "trees",
-                    "Число деревьев",
-                    "Положительное целое; по умолчанию 100 деревьев. Большее число повышает стоимость памяти и расчёта; ресурсную пригодность проверяет сервер.",
-                  )}
-                  {field(
-                    "sample",
-                    "Размер выборки",
-                    "Целое не менее 2; по умолчанию 256 входов в выборке дерева. Влияет на память модели и необходимое число исторических окон.",
-                  )}
-                  {field(
-                    "output",
-                    "Порог начала оценки",
-                    "Не меньше размера выборки; по умолчанию 256.",
-                  )}
-                  {field(
-                    "seed",
-                    "Начальное значение генератора",
-                    "Точное целое int64; по умолчанию 42. Ресурсную пригодность проверяет сервер.",
-                  )}
-                </div>
-              ),
-            },
-          ]}
-        />
-        <p>Создание сохраняет конфигурацию без запуска модели.</p>
-        <Button
-          type="primary"
-          htmlType="submit"
-          loading={s.command.busy}
-          disabled={s.frozen}
-        >
-          Создать без запуска
-        </Button>
+        <div className={createStyles.buttons}>
+          <Button
+            type="primary"
+            htmlType="submit"
+            loading={s.command.busy}
+            disabled={s.frozen}
+          >
+            Создать без запуска
+          </Button>
+          <span className={createStyles.note}>
+            Для запуска потребуется отдельная команда.
+          </span>
+        </div>
       </form>
       <ConfirmationDialog
         open={!!guard.leaving}

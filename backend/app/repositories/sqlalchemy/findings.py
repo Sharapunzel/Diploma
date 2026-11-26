@@ -8,8 +8,8 @@ from ...schemas.findings import (
     FindingDetector,
     FindingFilters,
     FindingListQuery,
-    FindingPage,
 )
+from ..protocols.findings import FindingPageProjection
 
 
 def _date(key: str):
@@ -49,6 +49,8 @@ def _predicates(filters: FindingFilters):
     yield window_start < filters.timestamp_to
     if filters.detector_id is not None:
         yield Finding.detector_id == filters.detector_id
+    if filters.detector_ids:
+        yield Finding.detector_id.in_(filters.detector_ids)
     for value, lower, upper in (
         (grade, filters.grade_min, filters.grade_max),
         (confidence, filters.confidence_min, filters.confidence_max),
@@ -78,13 +80,15 @@ class SqlAlchemyFindingRepository:
     def __init__(self, session: Session):
         self.session = session
 
-    def page(self, query: FindingListQuery) -> FindingPage | None:
+    def page(self, query: FindingListQuery, include_contributions: bool = True) -> FindingPageProjection | None:
         predicates = tuple(_predicates(query))
         total = select(func.count()).select_from(Finding).where(*predicates).scalar_subquery()
         metadata = select(
             total.label("total"), _page_offset(query, predicates).label("page_offset")
         ).cte("findings_page")
         # Resolve the anchor and read its page in the same statement snapshot.
+        contribution_columns = [Finding.data[key].label(key)
+                                for key in ("feature_keys", "feature_names", "attribution")]
         items = (
             select(
                 Finding.id,
@@ -100,6 +104,7 @@ class SqlAlchemyFindingRepository:
                 func.coalesce(Finding.data["accelerated_used"].as_boolean(), False).label(
                     "accelerated_used"
                 ),
+                *(contribution_columns if include_contributions else []),
             )
             .where(*predicates)
             .order_by(*ordering)
@@ -116,7 +121,7 @@ class SqlAlchemyFindingRepository:
         offset = rows[0]["page_offset"]
         if offset is None:
             return None
-        return FindingPage(
+        return FindingPageProjection(
             items=[dict(row) for row in rows if row["id"] is not None],
             total=rows[0]["total"],
             limit=query.limit,

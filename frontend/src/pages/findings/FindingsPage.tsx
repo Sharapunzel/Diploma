@@ -1,17 +1,31 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Pagination, Spin, Table } from "antd";
+import { observer } from "mobx-react-lite";
+import { useLocation } from "react-router-dom";
+import { ApiError } from "../../app/api/client";
+import { DetectorsApi } from "../../app/api/detectors";
 import {
   FindingsApi,
   type FindingFilters,
+  type FindingDetector,
   type FindingLocation,
   type FindingRow,
 } from "../../app/api/findings";
 import { useStores } from "../../app/providers/StoresProvider";
 import { AppRequestError } from "../../app/ui/AppRequestError";
 import { timeBasisLabel } from "../../features/findings/labels";
-import { useRead } from "../../features/findings/useRead";
+import {
+  DetectorWorkChart,
+  type ActivityFocus,
+} from "../../features/detectors/DetectorWorkChart";
 import { windowBounds } from "../../features/findings/windows";
-import { localTime } from "../../shared/time/utc";
+import { useRead } from "../../shared/hooks/useRead";
+import {
+  featureCaption,
+  measurement,
+  percent,
+} from "../../shared/format/measurement";
+import { displayZone, localTime } from "../../shared/time/utc";
 import tableStyles from "../../shared/ui/WorkspaceTable.module.css";
 import { ColumnLabel } from "./ColumnLabel";
 import { FindingDetails, FindingFlags } from "./FindingDetails";
@@ -24,6 +38,33 @@ const TIMELINE_SIZE = 100;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 type Jump = { destination: "row" | "window"; id: string };
 
+function linkedFinding(search: string) {
+  const params = new URLSearchParams(search);
+  const id = params.get("finding");
+  const detector = params.get("detector");
+  const from = params.get("timestamp_from");
+  const to = params.get("timestamp_to");
+  const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+  if (
+    !id ||
+    !detector ||
+    !uuid.test(id) ||
+    !uuid.test(detector) ||
+    !from ||
+    !to ||
+    !(Date.parse(from) < Date.parse(to))
+  )
+    return null;
+  return {
+    id,
+    filters: {
+      timestamp_from: from,
+      timestamp_to: to,
+      detector_ids: [detector],
+    },
+  };
+}
+
 function defaultFilters(): FindingFilters {
   const now = Date.now();
   return {
@@ -32,20 +73,47 @@ function defaultFilters(): FindingFilters {
   };
 }
 
-export function FindingsPage() {
-  const { api } = useStores();
+export const FindingsPage = observer(function FindingsPage() {
+  const { api, session } = useStores();
+  const location = useLocation();
   const findings = useMemo(() => new FindingsApi(api), [api]);
-  const [filters, setFilters] = useState(defaultFilters);
+  const detectorApi = useMemo(() => new DetectorsApi(api), [api]);
+  const [entry] = useState(() => linkedFinding(location.search));
+  const [filters, setFilters] = useState<FindingFilters>(
+    () => entry?.filters ?? defaultFilters(),
+  );
   const [tableLocation, setTableLocation] = useState<FindingLocation>({
     offset: 0,
+    anchorId: entry?.id,
   });
   const [chartLocation, setChartLocation] = useState<FindingLocation>({
     offset: 0,
   });
-  const [pendingJump, setPendingJump] = useState<Jump | null>(null);
+  const [pendingJump, setPendingJump] = useState<Jump | null>(
+    entry ? { destination: "row", id: entry.id } : null,
+  );
   const [highlight, setHighlight] = useState<Jump | null>(null);
   const [active, setActive] = useState<string | null>(null);
+  const detailTrigger = useRef<HTMLElement>(null);
   const [filterOpen, setFilterOpen] = useState(false);
+  const [view, setView] = useState<"findings" | "work">(
+    entry ? "work" : "findings",
+  );
+  const [workFocus, setWorkFocus] = useState<ActivityFocus>();
+  const [showAnchorPage, setShowAnchorPage] = useState(false);
+  const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [remembered, setRemembered] = useState<Record<string, FindingDetector>>(
+    {},
+  );
+  const canReadDetectors = session.has("detectors.read");
+  const selected =
+    filters.detector_ids?.length === 1 ? filters.detector_ids[0] : undefined;
+  useEffect(() => {
+    if (search === debouncedSearch) return;
+    const timer = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(timer);
+  }, [search, debouncedSearch]);
 
   const loadTimeline = useCallback(
     (signal: AbortSignal) =>
@@ -57,20 +125,72 @@ export function FindingsPage() {
     [findings],
   );
   const loadPage = useCallback(
-    (signal: AbortSignal) =>
-      findings.page(filters, PAGE_SIZE, tableLocation, signal),
-    [findings, filters, tableLocation],
+    (signal: AbortSignal) => {
+      const applied = showAnchorPage
+        ? {
+            timestamp_from: filters.timestamp_from,
+            timestamp_to: filters.timestamp_to,
+            detector_ids: filters.detector_ids,
+          }
+        : filters;
+      return findings.page(applied, PAGE_SIZE, tableLocation, signal);
+    },
+    [findings, filters, tableLocation, showAnchorPage],
   );
+  const loadLiveOptions = useCallback(
+    (signal: AbortSignal) =>
+      detectorApi.list(
+        {
+          limit: 50,
+          offset: 0,
+          ...(debouncedSearch ? { name: debouncedSearch } : {}),
+        },
+        signal,
+      ),
+    [detectorApi, debouncedSearch],
+  );
+  const loadSelected = useCallback(
+    (signal: AbortSignal) => detectorApi.card(selected!, signal),
+    [detectorApi, selected],
+  );
+  const liveOptions = useRead(
+    filterOpen && canReadDetectors ? loadLiveOptions : null,
+  );
+  const detector = useRead(selected && canReadDetectors ? loadSelected : null);
+  const deleted =
+    detector.error instanceof ApiError && detector.error.status === 404;
+  const showWork = Boolean(canReadDetectors && selected && detector.data);
+  const work = view === "work" && showWork;
   const loadCard = useCallback(
     (signal: AbortSignal) => findings.card(active!, signal),
     [findings, active],
   );
 
-  const timeline = useRead(loadTimeline);
+  const timeline = useRead(work ? null : loadTimeline);
   const detectors = useRead(loadDetectors);
   const rows = useRead(loadPage);
   const card = useRead(active ? loadCard : null);
   const detectorOptions = detectors.data ?? [];
+  const filterOptions = new Map(
+    detectorOptions.map((item) => [item.detector_id, item]),
+  );
+  for (const item of Object.values(remembered)) {
+    if (!filterOptions.has(item.detector_id))
+      filterOptions.set(item.detector_id, item);
+  }
+  for (const item of liveOptions.data?.items ?? []) {
+    if (!filterOptions.has(item.id))
+      filterOptions.set(item.id, {
+        detector_id: item.id,
+        detector_name: item.name,
+      });
+  }
+  if (detector.data && !filterOptions.has(detector.data.id)) {
+    filterOptions.set(detector.data.id, {
+      detector_id: detector.data.id,
+      detector_name: detector.data.name,
+    });
+  }
 
   useEffect(() => {
     if (!pendingJump) return;
@@ -91,6 +211,7 @@ export function FindingsPage() {
   }, [highlight]);
 
   function jumpTo(destination: Jump["destination"], id: string) {
+    if (destination === "window") setView("findings");
     const page = destination === "row" ? rows.data : timeline.data;
     if (!page?.items.some((row) => row.id === id)) {
       const updateLocation =
@@ -99,6 +220,27 @@ export function FindingsPage() {
     }
     setHighlight(null);
     setPendingJump({ destination, id });
+  }
+
+  function jumpFromWork(id: string) {
+    const hiddenByFilters =
+      !rows.data?.items.some((row) => row.id === id) &&
+      Boolean(
+        filters.grade_min ||
+          filters.grade_max ||
+          filters.confidence_min ||
+          filters.confidence_max,
+      );
+    if (hiddenByFilters) setShowAnchorPage(true);
+    jumpTo("row", id);
+  }
+
+  function jumpToWork(row: FindingRow) {
+    if (!row.window_start) return;
+    setPendingJump(null);
+    setHighlight(null);
+    setWorkFocus({ id: row.id, at: row.window_start });
+    setView("work");
   }
 
   function changePage(destination: Jump["destination"], page: number) {
@@ -116,7 +258,11 @@ export function FindingsPage() {
     setChartLocation({ offset: 0 });
     setPendingJump(null);
     setHighlight(null);
+    setWorkFocus(undefined);
+    setShowAnchorPage(false);
     setFilterOpen(false);
+    setSearch("");
+    if (value.detector_ids?.length !== 1) setView("findings");
   }
 
   return (
@@ -125,10 +271,51 @@ export function FindingsPage() {
         <Button onClick={() => setFilterOpen(true)}>Фильтры</Button>
       </div>
       <section
-        aria-label="Таймлайн находок"
+        aria-label={work ? "Работа детектора" : "Таймлайн находок"}
         className={styles.panel}
         aria-busy={timeline.loading}
       >
+        {showWork && (
+          <nav className={styles.chartViews} aria-label="График в находках">
+            <Button
+              type="link"
+              aria-current={!work ? "true" : undefined}
+              onClick={() => setView("findings")}
+            >
+              Находки
+            </Button>
+            <span aria-hidden="true">/</span>
+            <Button
+              type="link"
+              aria-current={work ? "true" : undefined}
+              onClick={() => setView("work")}
+            >
+              Работа детектора
+            </Button>
+          </nav>
+        )}
+        {deleted && (
+          <p>
+            Детектор удалён. Его сохранённые находки доступны в графике находок
+            и таблице.
+          </p>
+        )}
+        {!!detector.error && !deleted && (
+          <AppRequestError error={detector.error} onRetry={detector.retry} />
+        )}
+        {work && selected && (
+          <DetectorWorkChart
+            detectorId={selected}
+            period={{
+              timestamp_from: filters.timestamp_from,
+              timestamp_to: filters.timestamp_to,
+            }}
+            zone={displayZone}
+            hideEmptyByDefault={detector.data?.include_empty_windows === false}
+            focus={workFocus}
+            onFindingSelect={jumpFromWork}
+          />
+        )}
         {timeline.loading && <Spin aria-label="Загрузка таймлайна" />}
         {!!timeline.error && (
           <AppRequestError error={timeline.error} onRetry={timeline.retry} />
@@ -161,6 +348,21 @@ export function FindingsPage() {
           Период: {localTime(filters.timestamp_from)} —{" "}
           {localTime(filters.timestamp_to)}
         </div>
+        {showAnchorPage && (
+          <p className={styles.period} role="status">
+            Для выбранной находки таблица открыта без ограничений по степени
+            аномальности и уверенности.
+            <Button
+              type="link"
+              onClick={() => {
+                setShowAnchorPage(false);
+                changePage("row", 1);
+              }}
+            >
+              Вернуть фильтры таблицы
+            </Button>
+          </p>
+        )}
         {!!rows.error && (
           <AppRequestError error={rows.error} onRetry={rows.retry} />
         )}
@@ -178,7 +380,7 @@ export function FindingsPage() {
               (highlight?.destination === "row" && highlight.id === row.id) ||
               undefined,
           })}
-          scroll={{ x: 805 }}
+          scroll={{ x: 960 }}
           locale={{
             emptyText: rows.loading
               ? "Загрузка"
@@ -198,7 +400,10 @@ export function FindingsPage() {
                 <Button
                   type="link"
                   className={styles.rowLink}
-                  onClick={() => setActive(row.id)}
+                  onClick={(event) => {
+                    detailTrigger.current = event.currentTarget;
+                    setActive(row.id);
+                  }}
                 >
                   {row.detector_name || "Имя не сохранено"}
                 </Button>
@@ -237,6 +442,19 @@ export function FindingsPage() {
                       На графике
                     </Button>
                   )}
+                  {showWork &&
+                    row.detector_id === selected &&
+                    row.time_basis === "event_time" &&
+                    windowBounds(row) && (
+                      <Button
+                        type="link"
+                        size="small"
+                        className={styles.chartJump}
+                        onClick={() => jumpToWork(row)}
+                      >
+                        На графике детектора
+                      </Button>
+                    )}
                 </>
               ),
             },
@@ -248,7 +466,7 @@ export function FindingsPage() {
                 />
               ),
               width: 165,
-              render: (_, row) => row.grade ?? "Нет данных",
+              render: (_, row) => measurement(row.grade),
             },
             {
               title: (
@@ -258,7 +476,31 @@ export function FindingsPage() {
                 />
               ),
               width: 135,
-              render: (_, row) => row.confidence ?? "Нет данных",
+              render: (_, row) => measurement(row.confidence),
+            },
+            {
+              title: (
+                <ColumnLabel
+                  name="Вклад признаков"
+                  help="До трёх наибольших долей вклада в оценку. Все признаки доступны в карточке находки."
+                />
+              ),
+              width: 217,
+              render: (_, row) =>
+                row.top_contributions?.length ? (
+                  <ul className={styles.contributions}>
+                    {row.top_contributions.map(
+                      ({ key, name, share }, index) => (
+                        <li key={key}>
+                          <span>{featureCaption(name, index)}</span>
+                          <strong>{percent.format(share)}</strong>
+                        </li>
+                      ),
+                    )}
+                  </ul>
+                ) : (
+                  "Нет данных"
+                ),
             },
             {
               title: (
@@ -291,12 +533,26 @@ export function FindingsPage() {
       {filterOpen && (
         <FindingFilterDialog
           initial={filters}
-          detectors={detectorOptions}
-          loading={detectors.loading}
-          error={detectors.error}
-          onRetry={detectors.retry}
+          detectors={[...filterOptions.values()]}
+          loading={detectors.loading || liveOptions.loading}
+          error={detectors.error || liveOptions.error}
+          onRetry={detectors.error ? detectors.retry : liveOptions.retry}
+          onSearch={canReadDetectors ? setSearch : undefined}
+          onSelection={(ids) =>
+            setRemembered(
+              Object.fromEntries(
+                ids.flatMap((id) => {
+                  const item = filterOptions.get(id);
+                  return item ? [[id, item]] : [];
+                }),
+              ),
+            )
+          }
           onApply={applyFilters}
-          onCancel={() => setFilterOpen(false)}
+          onCancel={() => {
+            setFilterOpen(false);
+            setSearch("");
+          }}
         />
       )}
       <FindingDetails
@@ -306,7 +562,10 @@ export function FindingsPage() {
         error={card.error}
         onRetry={card.retry}
         onClose={() => setActive(null)}
+        onAfterClose={() =>
+          detailTrigger.current?.focus({ preventScroll: true })
+        }
       />
     </main>
   );
-}
+});

@@ -1,0 +1,294 @@
+.form {
+  width: 100%;
+}
+
+.tile {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  min-width: 0;
+  padding: clamp(12px, 1.6vw, 20px);
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  background: var(--color-surface-raised);
+}
+
+.settings {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  max-height: clamp(11rem, 38dvh, 27rem);
+  min-width: 0;
+  padding: 4px 8px 4px 4px;
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+
+.settingsTiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr));
+  gap: 12px;
+}
+
+.modelSettings {
+  min-width: 0;
+}
+
+.adaptationSpeed {
+  display: grid;
+  gap: 8px;
+}
+
+.rcfSummary {
+  display: block;
+  color: var(--color-text-secondary);
+  font-size: 0.875rem;
+}
+
+.radioOption,
+.helpLabel {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.radioOption > button {
+  flex-shrink: 0;
+}
+
+.settings:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  border-radius: 12px;
+}
+
+.buttons {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.dateInput {
+  width: 100%;
+  min-width: 0;
+}
+
+.modeOptions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.modeOptions :global(.ant-radio-wrapper) {
+  max-width: 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.historyToolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.historyToolbar p {
+  font-weight: 600;
+}
+
+.timeline {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+}
+
+.historyProgress {
+  display: grid;
+  gap: 5px;
+  font-size: 0.875rem;
+}
+
+.historyProgress progress {
+  width: 100%;
+  height: 12px;
+  accent-color: var(--color-accent-strong);
+}
+
+.plot {
+  position: relative;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 0.875rem;
+}
+
+.plot > .helpLabel {
+  position: relative;
+  z-index: 2;
+  justify-self: start;
+  background: var(--color-surface-raised);
+  padding-inline-end: 6px;
+}
+
+.track {
+  position: relative;
+  min-height: 34px;
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px var(--color-border-strong);
+  background: var(--color-surface-solid);
+  --band: #758398;
+}
+
+.gridLines {
+  position: absolute;
+  z-index: 1;
+  grid-area: 2 / 1 / 5 / 2;
+  inset: 0 0 -6px;
+  pointer-events: none;
+}
+
+.gridLines i {
+  position: absolute;
+  inset-block: 0;
+  width: 1px;
+  background: color-mix(in srgb, var(--color-text) 24%, transparent);
+}
+
+.gridLines i:nth-child(2n + 1) {
+  background: color-mix(in srgb, var(--color-text) 40%, transparent);
+}
+
+.gridLines i:last-child {
+  transform: translateX(-100%);
+}
+
+.track[data-state="suitable"] {
+  --band: light-dark(#1269e1, #479cff);
+}
+
+.track[data-state="unsuitable"] {
+  --band: light-dark(#ce2145, #ff5578);
+}
+
+.track[data-state="covered"] {
+  --band: light-dark(#108652, #37cf8a);
+}
+
+.track[data-state="accelerated"] {
+  --band: light-dark(#ce550a, #ff983c);
+}
+
+.checkedBand,
+.windowCell {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  transition:
+    left 0.3s,
+    width 0.3s,
+    background-color 0.3s,
+    color 0.3s;
+}
+
+.checkedBand {
+  background: color-mix(in srgb, var(--band) 15%, transparent);
+}
+
+.windowCell {
+  inset-block: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: var(--band);
+  background-clip: padding-box;
+  border-inline-end: 1px solid transparent;
+  cursor: help;
+}
+
+.windowCell:nth-of-type(even) {
+  background-color: color-mix(
+    in srgb,
+    var(--band) 82%,
+    var(--color-surface-solid)
+  );
+}
+
+.windowCell[data-excluded="true"] {
+  z-index: 1;
+  inset-block: auto 3px;
+  height: 9px;
+  outline: 1px solid var(--color-surface-solid);
+  background: light-dark(#b71737, #ff5578);
+}
+
+.windowCell:hover,
+.windowCell:focus-visible {
+  outline: 2px solid var(--color-text);
+  outline-offset: -2px;
+}
+
+.axis {
+  position: relative;
+  min-height: 2.4rem;
+  font-size: 0.75rem;
+  color: var(--color-text-secondary);
+}
+
+.axis time {
+  position: absolute;
+  width: 16%;
+  transform: translateX(-50%);
+  text-align: center;
+}
+
+.axis time:nth-child(even) {
+  display: none;
+}
+
+.axis time:first-child {
+  text-align: left;
+  transform: none;
+}
+
+.axis time:last-child {
+  text-align: right;
+  transform: translateX(-100%);
+}
+
+@media (max-width: 780px) {
+  .axis time:nth-child(4n + 3) {
+    display: none;
+  }
+
+  .axis time {
+    width: 30%;
+  }
+}
+
+.legend,
+.historyDetails {
+  display: grid;
+  gap: 4px;
+}
+
+.legend,
+.note {
+  font-size: 0.875rem;
+  color: var(--color-text-secondary);
+}
+
+.historyFailure {
+  color: var(--color-danger);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .checkedBand,
+  .windowCell {
+    transition: none;
+  }
+}

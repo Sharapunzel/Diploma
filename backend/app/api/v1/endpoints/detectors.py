@@ -2,16 +2,20 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Header, Query
+from fastapi import APIRouter, Body, Depends, Header, Query, Response
 
 from ....dependencies import get_detector_service, require_permission
 from ....schemas.detectors import (
     CreateDetectorRequest,
+    DetectorActivityPage,
     DetectorCard,
     DetectorCommandReceipt,
+    DetectorHistoryCheck,
+    DetectorHistoryRequest,
     DetectorPage,
     EmptyCommand,
     ExecutionState,
+    UtcDateTime,
 )
 from ....services.protocols.detectors import DetectorService
 
@@ -27,16 +31,35 @@ def create(body: CreateDetectorRequest, service: Service, principal: Write, idem
     return service.command("create", principal[1].id, idempotency_key, payload=body.model_dump(mode="json"))
 
 
+@router.post("/history-check", response_model=DetectorHistoryCheck)
+def check_history(body: DetectorHistoryRequest, service: Service, _: Write):
+    return service.public_history_check(body)
+
+
 @router.get("", response_model=DetectorPage)
 def list_detectors(service: Service, _: Read, limit: int = Query(50, ge=1, le=100),
                    offset: int = Query(0, ge=0, le=100000), aggregate_id: UUID | None = None,
-                   execution_state: ExecutionState | None = None):
-    return service.public_list(limit, offset, aggregate_id, execution_state)
+                   execution_state: ExecutionState | None = None, name: str | None = Query(None, max_length=200)):
+    return service.public_list(limit, offset, aggregate_id, execution_state, name)
+
+
+@router.get("/{detector_id}/activity", response_model=DetectorActivityPage)
+def activity(detector_id: UUID, service: Service, principal: Read, timestamp_from: UtcDateTime,
+             timestamp_to: UtcDateTime, feature: str | None = Query(None, max_length=200),
+             before: str | None = Query(None, pattern=r"^[0-9]{1,18}$"),
+             limit: int = Query(160, ge=1, le=250), focus_at: UtcDateTime | None = None):
+    return service.public_activity(detector_id, timestamp_from, timestamp_to, feature, before, limit,
+        focus_at=focus_at, include_finding_ids="findings.read" in principal[2].permissions)
 
 
 @router.get("/{detector_id}", response_model=DetectorCard)
 def card(detector_id: UUID, service: Service, _: Read):
     return service.public_card(detector_id)
+
+
+@router.delete("/{detector_id}", status_code=204, response_class=Response)
+def delete(detector_id: UUID, service: Service, _: Write):
+    service.delete(detector_id)
 
 
 @router.post("/{detector_id}/start", response_model=DetectorCommandReceipt, status_code=202)

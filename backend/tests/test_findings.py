@@ -83,7 +83,12 @@ def test_findings_list_timeline_cards_and_exact_events(legacy_database):
                 assert timeline.status_code == 200, timeline.text
                 chart = timeline.json()
                 assert chart["total"] == first.json()["total"]
-                assert chart["items"] == first.json()["items"] + rest["items"]
+                table_items = first.json()["items"] + rest["items"]
+                assert chart["items"] == [{**row, "top_contributions": []} for row in table_items]
+                primary = next(row for row in table_items if row["id"] == ids["primary"])
+                assert [feature["share"] for feature in primary["top_contributions"]] == [0.75, 0.25]
+                other = next(row for row in table_items if row["id"] == ids["legacy"])
+                assert other["top_contributions"] == []
                 assert chart["items"][0]["time_basis"] == "availability_at"
                 assert chart["items"][1]["window_start"] < chart["items"][1]["window_end"]
                 for path in (PATH, f"{PATH}/timeline"):
@@ -111,6 +116,13 @@ def test_findings_list_timeline_cards_and_exact_events(legacy_database):
                     ids["primary"]
                 ]
                 assert client.get(f"{PATH}/timeline", params=filtered).json()["total"] == 1
+                for path in (PATH, f"{PATH}/timeline"):
+                    multiple = client.get(path, params={**params, "detector_ids": fixture["detectors"]})
+                    assert multiple.status_code == 200, multiple.text
+                    assert {item["id"] for item in multiple.json()["items"]} == {row["id"] for row in table_items}
+                    subset = client.get(path, params={**params,
+                        "detector_ids": [fixture["detectors"][0], str(uuid4())]})
+                    assert subset.json()["total"] < multiple.json()["total"]
                 assert (
                     client.get(PATH, params={**filtered, "anchor_id": ids["legacy"]}).status_code
                     == 404
@@ -126,6 +138,8 @@ def test_findings_list_timeline_cards_and_exact_events(legacy_database):
 
                 for invalid in (
                     {"detector_id": "invalid"},
+                    {"detector_ids": ["invalid"]},
+                    {"detector_id": fixture["detectors"][0], "detector_ids": fixture["detectors"]},
                     {"timestamp_from": "invalid"},
                     {"timestamp_from": start.isoformat().split("+")[0]},
                     {"timestamp_from": fixture["stop"]},

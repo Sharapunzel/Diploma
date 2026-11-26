@@ -14,6 +14,7 @@ import {
 } from "../../app/api/aggregateJson";
 import { DraftStore } from "./DraftStore";
 import {
+  aggregateFixture,
   executionFixture,
   executionPolicyFixture,
   previewFixture,
@@ -113,6 +114,30 @@ function measuredApi(preview: ReturnType<typeof vi.fn>) {
     preview,
   } as unknown as AggregatesApi;
 }
+it.each([false, true])(
+  "accepts the confirmed result of an unchanged draft with auto cleanup set to %s",
+  async (enabled) => {
+    const result = aggregateFixture();
+    const create = vi.fn().mockResolvedValue(result);
+    const api = {
+      ...measuredApi(vi.fn().mockResolvedValue(previewFixture())),
+      create,
+    } as unknown as AggregatesApi;
+    const store = draft(api);
+    await store.validate();
+    await store.runPreview();
+    store.setAutoCleanup(enabled);
+
+    expect(await store.create()).toBe(result);
+    expect(create).toHaveBeenCalledWith(
+      expect.objectContaining({ auto_cleanup_enabled: enabled }),
+      expect.any(String),
+      expect.any(AbortSignal),
+    );
+    expect(store.dirty).toBe(false);
+    store.dispose();
+  },
+);
 it("keeps preview measurements scoped to the current draft and disposes them", async () => {
   const api = measuredApi(vi.fn().mockResolvedValue(previewFixture()));
   const store = draft(api);

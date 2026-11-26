@@ -52,7 +52,11 @@ export type ExecutionDiagnostics = ExecutionPolicy & {
   soft_latency_exceeded: boolean | null;
   timings: JsonObject;
 };
-export type CreateInput = PreviewInput & { name: string; rule_hash: string };
+export type CreateInput = PreviewInput & {
+  name: string;
+  rule_hash: string;
+  auto_cleanup_enabled?: boolean;
+};
 export type Operator = {
   name: string;
   kind: string;
@@ -174,6 +178,11 @@ export type AutoCleanup = {
     | "error"
     | "inactive";
   reason: string | null;
+  enabled?: boolean;
+  block_reason?:
+    | "auto_cleanup_disabled"
+    | "auto_cleanup_waiting_for_detector"
+    | null;
   checked_at: string | null;
   next_check_at: string | null;
   reserve_windows: Json;
@@ -583,6 +592,14 @@ function card(value: unknown): Aggregate {
 }
 function autoCleanup(value: unknown) {
   const v = record(value);
+  if (v.enabled !== undefined && typeof v.enabled !== "boolean") invalid();
+  if (
+    v.block_reason !== undefined &&
+    v.block_reason !== null &&
+    v.block_reason !== "auto_cleanup_disabled" &&
+    v.block_reason !== "auto_cleanup_waiting_for_detector"
+  )
+    invalid();
   if (
     ![
       "scheduled",
@@ -1115,6 +1132,19 @@ export class AggregatesApi {
   }
   create(body: CreateInput, key: string, signal?: AbortSignal) {
     return this.request("", card, signal, body, "POST", key);
+  }
+  setAutoCleanup(id: string, enabled: boolean, signal?: AbortSignal) {
+    return this.request(
+      `/${encodeURIComponent(id)}/auto-cleanup`,
+      (value) => {
+        const result = card(value);
+        if (result.id.toLowerCase() !== id.toLowerCase()) invalid();
+        return result;
+      },
+      signal,
+      { enabled },
+      "PATCH",
+    );
   }
   copy(id: string, signal?: AbortSignal) {
     return this.request(

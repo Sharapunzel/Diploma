@@ -12,6 +12,7 @@ class FindingFilters(BaseModel):
     timestamp_from: AwareDatetime
     timestamp_to: AwareDatetime
     detector_id: UUID | None = None
+    detector_ids: list[UUID] = Field(default_factory=list, max_length=50)
     grade_min: UnitValue | None = None
     grade_max: UnitValue | None = None
     confidence_min: UnitValue | None = None
@@ -27,6 +28,8 @@ class FindingFilters(BaseModel):
 
     @model_validator(mode="after")
     def validate_bounds(self):
+        if self.detector_id is not None and self.detector_ids:
+            raise ValueError("use detector_id or detector_ids")
         if self.timestamp_from >= self.timestamp_to:
             raise ValueError("timestamp_from must be earlier than timestamp_to")
         for lower, upper in (
@@ -44,6 +47,12 @@ class FindingListQuery(FindingFilters):
     anchor_id: UUID | None = None
 
 
+class FindingContribution(BaseModel):
+    key: str
+    name: str
+    share: UnitValue
+
+
 class FindingRow(BaseModel):
     id: UUID
     detector_id: UUID
@@ -56,6 +65,7 @@ class FindingRow(BaseModel):
     confidence: UnitValue | None
     late: bool
     accelerated_used: bool
+    top_contributions: list[FindingContribution] = Field(default_factory=list)
 
     @field_validator("window_start", "window_end")
     @classmethod

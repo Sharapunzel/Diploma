@@ -11,7 +11,7 @@ import pytest
 from retention_assertions import assert_maintenance_result, maintenance_trace
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
-from test_aggregate_retention import history, maintain, read_state
+from test_aggregate_retention import attach_running_checkpoint, history, maintain, read_state
 from test_aggregate_retention_races import add_closure
 from test_event_time_pipeline import context, create, migrated, turns, write_event
 
@@ -51,7 +51,7 @@ def membership_rows(database, point):
 @pytest.mark.parametrize("count", [0, 1, 4999, 5000, 5001, 10000, 10001])
 def test_membership_short_full_and_exact_multiples_keep_every_id_pair(context, monkeypatch, count):
     database, _, _, _ = context
-    card, points = history(context, count=513, members=count)
+    card, points = history(context, count=513, members=count, automatic=True)
     before = membership_rows(database, points[0])
     pairs = [(row.closure_id, row.event_id) for row in before]
     claim_only(context, card, monkeypatch)
@@ -85,7 +85,7 @@ def test_membership_short_full_and_exact_multiples_keep_every_id_pair(context, m
 
 def test_lower_uuid_remains_visible_below_full_portion_cursor(context, monkeypatch):
     database, _, _, _ = context
-    card, points = history(context, count=513, members=5001)
+    card, points = history(context, count=513, members=5001, automatic=True)
     claim_only(context, card, monkeypatch)
     maintain(context, card.id)
     cursor = read_state(context, card.id)["pending_cursor"]
@@ -106,7 +106,7 @@ def test_lower_uuid_remains_visible_below_full_portion_cursor(context, monkeypat
 @pytest.mark.parametrize("lost_ack", [False, True], ids=["rollback", "unknown-commit"])
 def test_finished_short_portion_recovers_only_committed_phase(context, monkeypatch, lost_ack):
     database, catalog, _, _ = context
-    card, points = history(context, count=513, members=1)
+    card, points = history(context, count=513, members=1, automatic=True)
     before = membership_rows(database, points[0])
     claim_only(context, card, monkeypatch)
     with database.session_factory() as session:
@@ -200,7 +200,7 @@ def test_real_closed_manifest_stays_fixed_during_concurrent_late_and_short_gc(co
     anchor = (datetime.now(UTC) - timedelta(days=3)).replace(microsecond=0)
     original = write_event(context, (anchor + timedelta(seconds=1)).isoformat(), event_id=UUID(int=100))
     write_event(context, (anchor + timedelta(seconds=601)).isoformat(), offset=1)
-    card, _ = create(context, anchor)
+    card, _ = create(context, anchor, auto_cleanup_enabled=True)
     turns(context, card.id, 30)
     with database.session_factory() as session:
         closure = session.scalar(select(AggregateClosure).where(
@@ -210,6 +210,7 @@ def test_real_closed_manifest_stays_fixed_during_concurrent_late_and_short_gc(co
     before = membership_rows(database, point)
     assert len(before) == 1 and before[0].event_id == original
     add_closure(context, card, 1020)
+    attach_running_checkpoint(context, card, 1021)
     claim_only(context, card, monkeypatch)
     inserted = []
     with database.session_factory() as session:

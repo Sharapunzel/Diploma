@@ -609,6 +609,36 @@ export class CardStore {
       }
     });
   }
+  get canSetAutoCleanup() {
+    return !!this.card && this.card.state !== "deleted" && this.canCommand;
+  }
+  async setAutoCleanup(enabled: boolean) {
+    if (!this.canSetAutoCleanup) return;
+    this.lifecycle.cancel("read");
+    this.lifecycle.cancel("load");
+    return this.lifecycle.once("action", async () => {
+      const request = this.lifecycle.begin("mutation");
+      this.error = null;
+      this.success = "";
+      try {
+        const card = await this.api.setAutoCleanup(
+          this.id,
+          enabled,
+          request.signal,
+        );
+        if (request.current())
+          runInAction(() => {
+            this.acceptCard(card);
+            this.success = "Настройка автоматической очистки сохранена.";
+          });
+      } catch (error) {
+        if (request.current())
+          runInAction(() => {
+            this.error = error;
+          });
+      }
+    });
+  }
   clearHistoricalResult() {
     this.historyRevision++;
     this.historicalResult = null;

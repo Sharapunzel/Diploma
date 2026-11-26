@@ -94,7 +94,8 @@ def _envelope(checkpoint, config, keys, rule_hash, check, hash_budget):
         raise DetectionError("checkpoint_settings_mismatch")
     validate_runtime(body["runtime"])
     if (type(body["updates"]) is not int or body["updates"] < model_config.minimum_inputs
-            or not isinstance(body["boundary"], str) or not body["boundary"]):
+            or not isinstance(body["boundary"], str) or not body["boundary"]
+            or (not model_config.adaptive and body["boundary"] != "warmup")):
         raise DetectionError("checkpoint_updates")
     forest = body["mapper"]["forestState"]
     for name, expected in (("dimensions", model_config.dimensions), ("numberOfTrees", model_config.trees),

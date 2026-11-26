@@ -66,6 +66,9 @@ class SqlAlchemyAggregateCleanupQueries:
             self.maintenance_budget(budget) if maintenance else self.read_budget(budget.milliseconds())
         keys = ("id", "aggregate_id", "name", "config", "config_hash", "feature_keys", "rule_hash",
                 "checkpoint", "consumed_index", "evaluation_start_index", "active_attempt_id",
+                "history_mode", "history_start_utc", "history_end_utc", "evaluation_mode", "evaluation_start_utc",
+                "first_start_requested_at",
+                "include_empty_windows", "allow_empty_incomplete", "allow_warmup_gaps",
                 "execution_state", "execution_generation", "revision", "failure_code", "accelerated", "step_seconds", "state")
         json_size = sum(func.coalesce(func.octet_length(getattr(Detector, key).cast(Text)), 0)
             for key in ("checkpoint", "config", "feature_keys"))
@@ -106,10 +109,29 @@ class SqlAlchemyAggregateCleanupQueries:
             AggregateClosure.point_kind).offset(offset).limit(1))
         return identity(row) if row else None
 
-    def canonical_last_index(self, schedule_id):
-        return self.session.scalar(select(func.max(AggregateClosure.window_index)).where(
+    def canonical_last_index(self, schedule_id, last=None):
+        query = select(func.max(AggregateClosure.window_index)).where(
             AggregateClosure.schedule_id == schedule_id, AggregateClosure.payload_state == "present",
-            AggregateClosure.time_basis == "event_time"))
+            AggregateClosure.time_basis == "event_time")
+        if last is not None:
+            query = query.where(AggregateClosure.window_index <= last)
+        return self.session.scalar(query)
+
+    def warmup_window_states(self, schedule_id, first, last):
+        closure = AggregateClosure
+        query = select(closure.origin_point_id, closure.window_index, closure.payload_state,
+                       closure.calculation_status).where(
+            closure.schedule_id == schedule_id, closure.time_basis == "event_time",
+            closure.window_index.between(first, last)).order_by(closure.window_index)
+        return {row.window_index: row for row in self.session.execute(query).mappings()}
+
+    def warmup_present_indices(self, schedule_id, first, last, limit):
+        closure = AggregateClosure
+        query = select(closure.window_index).where(
+            closure.schedule_id == schedule_id, closure.time_basis == "event_time",
+            closure.window_index.between(first, last), closure.payload_state == "present",
+            closure.calculation_status == "computed").order_by(closure.window_index.desc()).limit(limit)
+        return list(self.session.scalars(query))
 
     def warmup_closures(self, schedule_id, first, last):
         return [{"origin_point_id": str(row.origin_point_id), "window_index": row.window_index}

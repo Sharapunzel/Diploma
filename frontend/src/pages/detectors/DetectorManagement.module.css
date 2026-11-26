@@ -1,0 +1,201 @@
+.tableScroll {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.detectorsTable {
+  composes: table from "../../shared/ui/WorkspaceTable.module.css";
+}
+
+.detectorsTable :global(.ant-table-cell) {
+  vertical-align: top;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cardHeader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+
+.activity {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 265px), 1fr));
+  gap: 12px;
+}
+
+.configuration {
+  align-items: start;
+}
+
+.tile {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--color-border);
+  border-radius: 18px;
+  padding: clamp(14px, 2vw, 24px);
+  background: var(--color-surface-raised);
+  box-shadow: var(--color-shadow);
+}
+
+.current {
+  font-size: 1.1rem;
+  color: var(--color-text);
+}
+
+.stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.stages li {
+  padding: 4px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  color: var(--color-text-secondary);
+}
+
+.stages li[aria-current="step"] {
+  color: var(--color-text);
+  border-color: var(--color-accent-strong);
+  background: color-mix(
+    in srgb,
+    var(--color-accent) 28%,
+    var(--color-surface-solid)
+  );
+  font-weight: bold;
+}
+
+.stages li[data-complete] {
+  color: var(--color-text);
+  background: color-mix(
+    in srgb,
+    var(--color-success, #178253) 16%,
+    var(--color-surface-solid)
+  );
+}
+
+.stages li[data-state="paused"] {
+  border-color: var(--color-warning, #a65b18);
+  background: color-mix(
+    in srgb,
+    var(--color-warning, #a65b18) 20%,
+    var(--color-surface-solid)
+  );
+}
+
+.stages li[data-state="error"] {
+  border-color: var(--color-danger);
+  background: color-mix(
+    in srgb,
+    var(--color-danger) 18%,
+    var(--color-surface-solid)
+  );
+}
+
+.progress {
+  width: 100%;
+  accent-color: var(--color-accent-strong);
+}
+
+.span {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+
+.line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 4px;
+  margin: 4px;
+  border-radius: 3px;
+  background: var(--color-accent-strong);
+}
+
+.line::before,
+.line::after {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-accent-strong);
+  content: "";
+}
+
+.bounds {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 110px), 1fr));
+  gap: 8px;
+}
+
+.span figcaption,
+.muted {
+  color: var(--color-text-secondary);
+}
+
+.caption {
+  display: grid;
+  gap: 4px;
+}
+
+.settings {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr));
+  gap: 8px;
+}
+
+.settings > div {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: color-mix(
+    in srgb,
+    var(--color-surface-solid) 65%,
+    var(--color-surface-raised)
+  );
+}
+
+.settings > div > dt,
+.settings > div > dd {
+  margin: 0;
+}
+
+.settings > div > dt > span {
+  display: inline;
+}
+
+.settings > div > dt button {
+  margin-inline-start: 4px;
+  vertical-align: middle;
+}
+
+.features {
+  grid-column: 1 / -1;
+}
+
+.features ol {
+  margin: 0;
+  padding-inline-start: 1.35em;
+}
