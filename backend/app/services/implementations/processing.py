@@ -19,6 +19,7 @@ from ...repositories.protocols.processing import (
     ProcessingRepository,
 )
 from ..protocols.processing import ProcessMessageResult
+from .ingest_timing import IngestTiming, span
 from .wal_guard import CaptureGuard, CaptureUnavailable
 
 LOGGER = logging.getLogger("app.durable_processing")
@@ -116,12 +117,14 @@ class DurableProcessingServiceImpl:
         engine: NormalizationEngine,
         clock: ProcessingClock | None = None,
         capture_guard: CaptureGuard | None = None,
+        timing: IngestTiming | None = None,
     ) -> None:
         self.repository = repository
         self.unit_of_work = unit_of_work
         self.engine = engine
         self.clock = clock or (lambda: datetime.now(UTC))
         self.capture_guard = capture_guard
+        self.timing = timing
 
     def process(
         self,
@@ -134,36 +137,42 @@ class DurableProcessingServiceImpl:
         record_id = uuid4()
         operation = "storage"
         try:
-            prior_status = self.repository.find_result(coordinates)
+            with span(self.timing, "find_result"):
+                prior_status = self.repository.find_result(coordinates)
             if prior_status is not None:
-                self.unit_of_work.commit()
+                with span(self.timing, "db_commit"):
+                    self.unit_of_work.commit()
                 return ProcessMessageResult("already_processed")
 
-            context = self.repository.resolve_context(source_id)
+            with span(self.timing, "resolve_context"):
+                context = self.repository.resolve_context(source_id)
             if context is None:
                 raise ProcessingConfigurationError("source_context_unavailable")
             self._validate_context(context, source_id, coordinates)
             operation = "processing"
             try:
-                self.engine.compile(
-                    context.rule,
-                    normalizer_id=context.normalizer_id,
-                    version=context.normalizer_version,
-                )
+                with span(self.timing, "compile_rule"):
+                    self.engine.compile(
+                        context.rule,
+                        normalizer_id=context.normalizer_id,
+                        version=context.normalizer_version,
+                    )
             except RuleValidationError as error:
                 raise ProcessingConfigurationError("normalizer_rule_invalid") from error
 
-            envelope, stage, diagnostics, collected_at = _decode_envelope(payload)
+            with span(self.timing, "decode_envelope"):
+                envelope, stage, diagnostics, collected_at = _decode_envelope(payload)
             processed_at = self._processed_at(received_at)
             status = "failed"
             normalized = None
             if envelope is not None:
-                normalized = self.engine.normalize(
-                    context.rule,
-                    envelope,
-                    normalizer_id=context.normalizer_id,
-                    version=context.normalizer_version,
-                )
+                with span(self.timing, "normalize_rule"):
+                    normalized = self.engine.normalize(
+                        context.rule,
+                        envelope,
+                        normalizer_id=context.normalizer_id,
+                        version=context.normalizer_version,
+                    )
                 collected_at = normalized.fluent_bit_collected_at or collected_at
                 status = normalized.status
                 if status == "failed":
@@ -214,7 +223,8 @@ class DurableProcessingServiceImpl:
                     backend_processed_at=processed_at,
                 )
                 operation = "storage"
-                inserted = self.repository.store_error(record, error)
+                with span(self.timing, "store_result"):
+                    inserted = self.repository.store_error(record, error)
             else:
                 if normalized is None or normalized.ecs_data is None:
                     raise ProcessingSystemError("normalizer_returned_no_ecs_data")
@@ -241,12 +251,15 @@ class DurableProcessingServiceImpl:
                 operation = "storage"
                 if self.capture_guard is None:
                     raise CaptureUnavailable("guard_unconfigured")
-                capture = self.capture_guard.status()
+                with span(self.timing, "capture_guard"):
+                    capture = self.capture_guard.status()
                 if not capture.ready:
                     raise CaptureUnavailable(capture.reason)
-                inserted = self.repository.store_event(record, event)
+                with span(self.timing, "store_result"):
+                    inserted = self.repository.store_event(record, event)
 
-            self.unit_of_work.commit()
+            with span(self.timing, "db_commit"):
+                self.unit_of_work.commit()
             if not inserted:
                 return ProcessMessageResult("already_processed")
             outcome = {

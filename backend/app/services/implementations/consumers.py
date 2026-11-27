@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from os import getenv
 from threading import Event, RLock, Thread
 from time import monotonic
 from uuid import UUID, uuid4
@@ -34,6 +35,7 @@ from ...repositories.sqlalchemy.consumers import (
 from ...repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
 from ..protocols.processing import DurableProcessingService
 from .consumer_evidence import ConsumerEvidenceService
+from .ingest_timing import IngestTiming, span
 from .processing import (
     DurableProcessingServiceImpl,
     ProcessingConfigurationError,
@@ -105,6 +107,7 @@ class _SourceWorker:
         self.stopped_partitions: dict[int, str] = {}
         self._next_checkpoint = 0.0
         self._worker_instance = uuid4()
+        self.timing = IngestTiming(config.source_id) if getenv("DIPLOMA_INGEST_TIMING") == "1" else None
 
     def _record_checkpoint(self) -> None:
         """Persist actual broker positions for registered input probes, never caller claims."""
@@ -231,16 +234,21 @@ class _SourceWorker:
             return result
 
     def _topic_is_safe(self, *, full_metadata: bool = False) -> bool:
+        with span(self.timing, "topic_safety"):
+            return self._topic_is_safe_unmeasured(full_metadata=full_metadata)
+
+    def _topic_is_safe_unmeasured(self, *, full_metadata: bool = False) -> bool:
         try:
             config = KafkaConnectionConfig(
                 self.config.bootstrap_servers, self.config.security_protocol
             )
             targeted = getattr(self.metadata_client, "metadata_for_topic", None)
-            metadata = (
-                targeted(config, self.config.topic_name, self.metadata_timeout)
-                if callable(targeted)
-                else self.metadata_client.metadata(config, self.metadata_timeout)
-            )
+            with span(self.timing, "metadata_lookup"):
+                metadata = (
+                    targeted(config, self.config.topic_name, self.metadata_timeout)
+                    if callable(targeted)
+                    else self.metadata_client.metadata(config, self.metadata_timeout)
+                )
         except KafkaMetadataError as error:
             self._set_state(
                 "retrying", kafka_consumer_reason("metadata", KafkaConsumerError(error.kind))
@@ -653,19 +661,21 @@ class _SourceWorker:
                     self.engine,
                     capture_guard=CaptureGuard(SqlAlchemyCaptureStateRepository(session),
                                                PostgreSQLReplicationSlotAdapter(session)),
+                    timing=self.timing,
                 )
-                result = service.process(
-                    self.config.source_id,
-                    coordinates=KafkaCoordinates(
-                        connection_id=self.config.connection_id,
-                        topic=message.topic,
-                        partition=message.partition,
-                        offset=message.offset,
-                        kafka_topic_identity=self.config.kafka_topic_identity,
-                    ),
-                    payload=message.value,
-                    received_at=message.received_at,
-                )
+                with span(self.timing, "process_total"):
+                    result = service.process(
+                        self.config.source_id,
+                        coordinates=KafkaCoordinates(
+                            connection_id=self.config.connection_id,
+                            topic=message.topic,
+                            partition=message.partition,
+                            offset=message.offset,
+                            kafka_topic_identity=self.config.kafka_topic_identity,
+                        ),
+                        payload=message.value,
+                        received_at=message.received_at,
+                    )
             if result.outcome not in {
                 "stored_complete",
                 "stored_partial",
@@ -674,10 +684,14 @@ class _SourceWorker:
             }:
                 raise ProcessingSystemError("unexpected_processing_outcome")
         except ProcessingConfigurationError:
+            if self.timing is not None:
+                self.timing.completed("configuration_error")
             self._set_state("stopped", "processing_configuration_invalid")
             self.stop_requested.set()
             return
         except (ProcessingStorageError, ProcessingSystemError) as error:
+            if self.timing is not None:
+                self.timing.completed("processing_retry")
             reason = str(error)
             if not reason.startswith("availability_capture_"):
                 reason = "processing_not_durable"
@@ -685,19 +699,26 @@ class _SourceWorker:
             self._block(message, "process")
             return
         if not self._topic_is_safe():
+            if self.timing is not None:
+                self.timing.completed("topic_check_retry")
             if self.state.status == "stopped":
                 self.stop_requested.set()
             else:
                 self._block(message, "commit")
             return
         try:
-            self.consumer.commit(
-                (KafkaPartition(message.topic, message.partition, message.offset + 1),),
-                self.metadata_timeout,
-            )
+            with span(self.timing, "kafka_commit_total"):
+                self.consumer.commit(
+                    (KafkaPartition(message.topic, message.partition, message.offset + 1),),
+                    self.metadata_timeout,
+                )
             self._set_expected_offset(message.partition, message.offset + 1)
             self._set_state("waiting")
+            if self.timing is not None:
+                self.timing.completed(result.outcome)
         except KafkaConsumerError as error:
+            if self.timing is not None:
+                self.timing.completed("commit_retry")
             self._set_state("retrying", kafka_consumer_reason("commit", error))
             self._block(message, "commit")
 
@@ -717,6 +738,9 @@ class _SourceWorker:
                         ),
                         f"diploma-source-{self.config.source_id}",
                     )
+                    set_commit_timing = getattr(self.consumer, "set_commit_timing", None)
+                    if self.timing is not None and callable(set_commit_timing):
+                        set_commit_timing(self.timing.record)
                     self.consumer.subscribe(self.config.topic_name)
                     break
                 except KafkaConsumerError as error:
@@ -757,6 +781,8 @@ class _SourceWorker:
                     self.stop_requested.wait(self.retry_delay)
                     continue
                 if event is None:
+                    if self.timing is not None:
+                        self.timing.flush()
                     if monotonic() >= self._next_checkpoint:
                         self._next_checkpoint = monotonic() + 5
                         self._record_checkpoint()
@@ -792,6 +818,8 @@ class _SourceWorker:
             )
             self._set_state("stopped", "consumer_runtime_failure")
         finally:
+            if self.timing is not None:
+                self.timing.flush(force=True)
             self._record_processing_stop()
             if self.consumer is not None:
                 try:

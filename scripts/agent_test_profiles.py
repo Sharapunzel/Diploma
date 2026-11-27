@@ -14,6 +14,7 @@ import http.client
 import http.cookiejar
 import json
 import os
+import re
 import secrets
 import shlex
 import socket
@@ -39,6 +40,11 @@ from cryptography.x509.oid import NameOID
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ["docker", "compose", "-f", str(ROOT / "docker-compose.yml")]
 NPM = "npm.cmd" if os.name == "nt" else "npm"
+INGEST_MATRIX_CASES = ("single10", "single30", "triple10", "mixed") * 2
+BUILDKIT_IMAGE = "moby/buildkit:buildx-stable-1"
+BUILDKIT_PULL_ATTEMPTS = 3
+BUILDKIT_PULL_TIMEOUT_SECONDS = 240
+BUILDKIT_INSPECT_TIMEOUT_SECONDS = 30
 
 
 def pytest_addopts(run: Path) -> str:
@@ -48,6 +54,30 @@ def pytest_addopts(run: Path) -> str:
     if f"--basetemp={base_temp}" not in shlex.split(options):
         raise RuntimeError("Pytest temporary path was not preserved")
     return options
+
+
+def validate_ingest_run_dir(value: str) -> Path:
+    """Accept only a fresh, direct child reserved for one detached matrix."""
+    run_root = ROOT / ".test_runs" / "runs"
+    selected = Path(value)
+    if (not selected.is_absolute() or selected.parent != run_root
+            or not re.fullmatch(r"task46-detached-[0-9a-f]{32}", selected.name)):
+        raise ValueError("--ingest-run-dir must be a unique absolute .test_runs/runs/task46-detached-<uuid> path")
+    if not run_root.is_dir() or run_root.resolve(strict=True) != run_root:
+        raise ValueError("The ingest run root must be a real directory inside this workspace")
+    if (not selected.is_dir() or selected.is_symlink()
+            or getattr(selected, "is_junction", lambda: False)()
+            or selected.resolve(strict=True) != selected):
+        raise ValueError("The ingest run directory must exist and must not be a link")
+    permitted = {"stdout.log", "stderr.log", "launch.ps1", "launch.py", "pid.txt"}
+    for entry in selected.iterdir():
+        if (entry.name not in permitted or not entry.is_file() or entry.is_symlink()
+                or getattr(entry, "is_junction", lambda: False)()
+                or entry.name in {"stdout.log", "stderr.log"} and entry.stat().st_size):
+            raise ValueError(f"The ingest run directory is not fresh: {entry.name}")
+        if entry.name == "pid.txt" and entry.read_text(encoding="utf-8").strip() != str(os.getppid()):
+            raise ValueError("The ingest run directory belongs to another launcher process")
+    return selected
 
 
 def command(args: list[str], *, env: dict[str, str], cwd: Path = ROOT, capture=False,
@@ -60,6 +90,50 @@ def command(args: list[str], *, env: dict[str, str], cwd: Path = ROOT, capture=F
     if result.returncode:
         raise RuntimeError(f"Command failed ({result.returncode}): {' '.join(args[:5])}")
     return result.stdout if capture else ""
+
+
+def pull_buildkit_for_ingest_matrix(env: dict[str, str]) -> None:
+    """Bound only transient registry failures before creating the owned builder."""
+    try:
+        cached = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", BUILDKIT_IMAGE],
+                                cwd=ROOT, env=env, check=False, text=True, capture_output=True,
+                                timeout=BUILDKIT_INSPECT_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("BuildKit image inspection timed out") from exc
+    if cached.returncode == 0:
+        image_id = cached.stdout.strip()
+        if not image_id.startswith("sha256:"):
+            raise RuntimeError("BuildKit image inspection returned an invalid ID")
+        print(f"BuildKit image already present: {image_id}; pull skipped", flush=True)
+        return
+    if not any(marker in (cached.stderr or "").lower() for marker in ("no such image", "no such object")):
+        raise RuntimeError("BuildKit image inspection failed without a missing-image result")
+    transient = ("short read", "unexpected eof", "connection reset", "i/o timeout",
+                 "tls handshake timeout", "context deadline exceeded", "temporary failure",
+                 "network is unreachable", "no route to host", "502 bad gateway",
+                 "503 service unavailable", "eof")
+    for attempt in range(1, BUILDKIT_PULL_ATTEMPTS + 1):
+        print(f"BuildKit image pull attempt {attempt}/{BUILDKIT_PULL_ATTEMPTS}: {BUILDKIT_IMAGE}", flush=True)
+        try:
+            result = subprocess.run(["docker", "pull", BUILDKIT_IMAGE], cwd=ROOT, env=env,
+                                    check=False, text=True, capture_output=True,
+                                    timeout=BUILDKIT_PULL_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            reason = f"timed out after {BUILDKIT_PULL_TIMEOUT_SECONDS}s"
+            retryable = True
+        else:
+            if result.returncode == 0:
+                print(f"BuildKit image pull succeeded on attempt {attempt}", flush=True)
+                return
+            diagnostic = result.stderr or result.stdout or ""
+            reason = next((line.strip() for line in reversed(diagnostic.splitlines()) if line.strip()),
+                          f"docker pull exited {result.returncode} without diagnostics")[:300]
+            retryable = any(marker in reason.lower() for marker in transient)
+        if not retryable or attempt == BUILDKIT_PULL_ATTEMPTS:
+            raise RuntimeError(f"BuildKit image pull failed on attempt {attempt}: {reason}")
+        delay = min(2**attempt, 4)
+        print(f"BuildKit image pull attempt {attempt} failed: {reason}; retrying in {delay}s", flush=True)
+        time.sleep(delay)
 
 
 def free_port() -> int:
@@ -251,6 +325,184 @@ def remove_recorded_volumes(project: str, env: dict[str, str], run: Path, before
         present.remove(name)
 
 
+def ingest_matrix_volume_names(compose: list[str], project: str, env: dict[str, str]) -> set[str]:
+    """Resolve the exact named volumes that a matrix reset may remove."""
+    if env.get("COMPOSE_PROJECT_NAME") != project or project == "diploma":
+        raise RuntimeError("Ingest matrix requires its unique Compose project")
+    config = json.loads(command([*compose, "config", "--format", "json"], env=env, capture=True))
+    if config.get("name") != project:
+        raise RuntimeError("Ingest matrix Compose project changed")
+    volumes = config.get("volumes", {})
+    if not {"postgres_data", "kafka_data"}.issubset(volumes):
+        raise RuntimeError("Ingest matrix requires isolated PostgreSQL and Kafka volumes")
+    names = set()
+    for logical, volume in volumes.items():
+        name = volume.get("name")
+        if volume.get("external") or name != f"{project}_{logical}":
+            raise RuntimeError(f"Unexpected ingest matrix volume: {logical}")
+        names.add(name)
+    return names
+
+
+def assert_ingest_matrix_project_absent(project: str, env: dict[str, str], volumes: set[str]) -> None:
+    """Check runtime resources only; project images remain between measurements."""
+    for kind, args in (
+        ("containers", ["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}"]),
+        ("volumes", ["docker", "volume", "ls", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Name}}"]),
+        ("networks", ["docker", "network", "ls", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Name}}"]),
+        ("Fluent Bit agents", ["docker", "ps", "-aq", "--filter", f"label=task46.project={project}"]),
+    ):
+        found = command(args, env=env, capture=True).strip()
+        if found:
+            raise RuntimeError(f"Ingest matrix {kind} remain for {project}: {found}")
+    present = set(command(["docker", "volume", "ls", "--format", "{{.Name}}"],
+                          env=env, capture=True).splitlines())
+    if present & volumes:
+        raise RuntimeError(f"Ingest matrix named volumes remain: {sorted(present & volumes)}")
+
+
+def remove_owned_ingest_agents(project: str, env: dict[str, str]) -> None:
+    """Recover exact matrix-owned agents if a case failed during its cleanup."""
+    ids = command(["docker", "ps", "-aq", "--no-trunc", "--filter", f"label=task46.project={project}"],
+                  env=env, capture=True).splitlines()
+    for container_id in ids:
+        details = json.loads(command(["docker", "inspect", "--type", "container", container_id],
+                                     env=env, capture=True))
+        labels = details[0].get("Config", {}).get("Labels", {}) if len(details) == 1 else {}
+        if len(details) != 1 or details[0].get("Id") != container_id or labels.get("task46.project") != project:
+            raise RuntimeError(f"Unproven ingest agent ownership: {container_id}")
+        command(["docker", "rm", "-f", container_id], env=env)
+
+
+def reset_ingest_matrix_stand(compose: list[str], project: str, env: dict[str, str],
+                              run: Path, before: dict, volumes: set[str]) -> None:
+    """Remove only verified project data before the next no-build startup."""
+    agents = command(["docker", "ps", "-aq", "--filter", f"label=task46.project={project}"],
+                     env=env, capture=True).strip()
+    if agents:
+        raise RuntimeError(f"Ingest agents remain before matrix reset: {agents}")
+    if ingest_matrix_volume_names(compose, project, env) != volumes:
+        raise RuntimeError("Ingest matrix Compose volumes changed")
+    record_compose_volumes(project, env, run)
+    records = json.loads((run / "compose-volume-mounts.json").read_text(encoding="utf-8"))
+    current = set(command(["docker", "ps", "-aq", "--no-trunc", "--filter",
+                           f"label=com.docker.compose.project={project}"],
+                          env=env, capture=True).splitlines())
+    mounted = {record["volume"] for record in records if record["container"] in current}
+    if not {f"{project}_postgres_data", f"{project}_kafka_data"}.issubset(mounted):
+        raise RuntimeError("PostgreSQL or Kafka volume is not mounted by this matrix stand")
+    present = set(command(["docker", "volume", "ls", "--format", "{{.Name}}"],
+                          env=env, capture=True).splitlines())
+    if not volumes.issubset(present):
+        raise RuntimeError("A declared matrix volume is absent before reset")
+    if set(before["volumes"]) & (volumes | mounted):
+        raise RuntimeError("Refusing to reset a pre-existing volume")
+    for name in volumes | mounted:
+        if name not in present:
+            raise RuntimeError(f"Recorded matrix volume disappeared: {name}")
+        details = json.loads(command(["docker", "volume", "inspect", name],
+                                     env=env, capture=True))
+        if len(details) != 1 or details[0].get("Name") != name:
+            raise RuntimeError(f"Unproven matrix volume: {name}")
+        labels = details[0].get("Labels") or {}
+        if name in volumes:
+            owned = labels.get("com.docker.compose.project") == project
+        else:
+            owned = "com.docker.volume.anonymous" in labels and name in mounted
+        if not owned:
+            raise RuntimeError(f"Matrix volume has foreign labels: {name}")
+        attached = command(["docker", "ps", "-aq", "--no-trunc", "--filter", f"volume={name}"],
+                           env=env, capture=True).splitlines()
+        if not attached or not set(attached).issubset(current):
+            raise RuntimeError(f"Matrix volume has foreign or missing attachments: {name}")
+    command([*compose, "down", "--volumes", "--remove-orphans"], env=env)
+    remove_recorded_volumes(project, env, run, before)
+    assert_ingest_matrix_project_absent(project, env, volumes)
+
+
+def ingest_matrix_identity(metadata: dict) -> dict:
+    required = {"api", "postgres", "kafka", "kafka-acls", "migrate", "wal-decoder",
+                "wal-bootstrap", "provisioner", "proxy", "frontend", "fluent_bit"}
+    images = metadata.get("images", {})
+    limits = metadata.get("container_limits", {})
+    if not required.issubset(images) or not required.issubset(limits):
+        raise RuntimeError("Ingest matrix image or limit metadata is incomplete")
+    ids = {name: images[name].get("id") for name in sorted(required)}
+    if not metadata.get("code_fingerprint_sha256") or not all(ids.values()):
+        raise RuntimeError("Ingest matrix image IDs or code fingerprint are missing")
+    return {"revision": metadata.get("revision"),
+            "code_fingerprint_sha256": metadata["code_fingerprint_sha256"],
+            "image_ids": ids,
+            "container_limits": {name: limits[name] for name in sorted(required)}}
+
+
+def verify_ingest_matrix_volumes(volumes: set[str], project: str,
+                                 env: dict[str, str], before: dict) -> None:
+    present = set(command(["docker", "volume", "ls", "--format", "{{.Name}}"],
+                          env=env, capture=True).splitlines())
+    if not volumes.issubset(present) or set(before["volumes"]) & volumes:
+        raise RuntimeError("Ingest matrix data volumes are missing or pre-existing")
+    for name in volumes:
+        details = json.loads(command(["docker", "volume", "inspect", name],
+                                     env=env, capture=True))
+        if (len(details) != 1 or details[0].get("Name") != name
+                or (details[0].get("Labels") or {}).get("com.docker.compose.project") != project):
+            raise RuntimeError(f"Ingest matrix volume ownership differs: {name}")
+
+
+def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run: Path,
+                      before: dict, services: list[str]) -> None:
+    """Run eight fresh-data measurements with one build and identical images."""
+    from ingest_baseline import _is_drained, _version_metadata, run_ingest_baseline
+
+    volumes = ingest_matrix_volume_names(compose, project, env)
+    verify_ingest_matrix_volumes(volumes, project, env, before)
+    baseline_identity = None
+    results = []
+    for index, case in enumerate(INGEST_MATRIX_CASES, start=1):
+        if index > 1:
+            reset_ingest_matrix_stand(compose, project, env, run, before, volumes)
+            check_config(compose, project, env, run)
+            command([*compose, "up", "-d", "--no-build", "--wait", *services], env=env)
+            verify_ingest_matrix_volumes(volumes, project, env, before)
+            verify_kafka_metadata(compose, env)
+            verify_api_metadata(compose, env)
+            verify_agent_metadata(compose, project, env)
+            smoke_http(env, False)
+            current_identity = ingest_matrix_identity(_version_metadata(compose, [], env, command))
+            if current_identity != baseline_identity:
+                raise RuntimeError(f"Ingest matrix images, code or limits changed before case {index}")
+        case_run = run / f"ingest-case-{index:02d}-{case}"
+        case_run.mkdir(exist_ok=False)
+        case_env = {**env, "TEMP": str(case_run), "TMP": str(case_run), "TMPDIR": str(case_run)}
+        print(f"Ingest matrix case {index}/8: {case}", flush=True)
+        report = run_ingest_baseline(compose, project, case_env, case_run, command, case, False)
+        identity = ingest_matrix_identity(report["versions_and_limits"])
+        if baseline_identity is None:
+            baseline_identity = identity
+        elif identity != baseline_identity:
+            raise RuntimeError(f"Ingest matrix images, code or limits changed during case {index}")
+        reconciliation = report.get("reconciliation") or {}
+        api_errors = sum(report.get("api_observation_errors", {}).values())
+        residual = {name: {key: state[key] for key in (
+            "agent_or_delivery_pending", "kafka_not_durable",
+            "durable_not_acknowledged", "unexplained_residual")}
+            for name, state in reconciliation.items()}
+        unexplained = sum(item["unexplained_residual"] for item in residual.values())
+        fully_drained = _is_drained(reconciliation) if reconciliation else False
+        comparable = (report["status"] == "measured" and report.get("input_profile_valid") is True
+                      and api_errors == 0 and unexplained == 0 and fully_drained)
+        results.append({"index": index, "case": case, "status": report["status"],
+                        "input_profile_valid": report.get("input_profile_valid"),
+                        "api_observation_error_count": api_errors,
+                        "residual": residual, "fully_drained": fully_drained,
+                        "comparable": comparable})
+    print("INGEST_BASELINE_MATRIX " + json.dumps({"project": project, "cases": results,
+        "comparable_cases": sum(item["comparable"] for item in results),
+        "code_fingerprint_sha256": baseline_identity["code_fingerprint_sha256"],
+        "image_ids": baseline_identity["image_ids"]}, separators=(",", ":")), flush=True)
+
+
 def compare_inventory(before: dict, after: dict, project: str) -> None:
     for kind in ("containers", "volumes", "images", "builders", "default_cache"):
         added = set(after[kind]) - set(before[kind])
@@ -383,9 +635,9 @@ def wazuh_compose_overlay(run: Path, env: dict[str, str]) -> Path:
     password_hash = command([
         "docker", "run", "--rm", "--entrypoint", "sh",
         "-v", f"{password_file.resolve()}:/tmp/admin-password:ro", image,
-        "-c", "OPENSEARCH_JAVA_HOME=/usr/share/wazuh-indexer/jdk "
-              "/usr/share/wazuh-indexer/plugins/opensearch-security/tools/hash.sh "
-              "-p \"$(cat /tmp/admin-password)\"",
+        "-c", ("OPENSEARCH_JAVA_HOME=/usr/share/wazuh-indexer/jdk "
+               "/usr/share/wazuh-indexer/plugins/opensearch-security/tools/hash.sh "
+               "-p \"$(cat /tmp/admin-password)\""),
     ], env=env, capture=True, timeout=60).strip()
     if not password_hash.startswith(("$2a$", "$2y$")):
         raise RuntimeError("Wazuh did not return a bcrypt admin hash")
@@ -1657,6 +1909,12 @@ def main() -> None:
     parser.add_argument("--aggregate-performance", action="store_true", help="Measure controlled aggregate load using the same isolated smoke services")
     parser.add_argument("--aggregate-performance-group", choices=("baseline-through-20", "shared-30", "distributed-30"),
         help="Select one approved aggregate load group; each isolated profile retains its 1200-second budget")
+    parser.add_argument("--ingest-baseline", choices=("single10", "single30", "triple10", "mixed", "restart", "all"),
+        help="Measure one TASK-46 ingest case or all eight fresh-data baseline measurements")
+    parser.add_argument("--ingest-detailed", action="store_true",
+        help="Enable opt-in consumer phase timing for an ingest baseline case")
+    parser.add_argument("--ingest-run-dir", help=argparse.SUPPRESS)
+    parser.add_argument("--ingest-keep-run", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--rcf", action="store_true", help="Run the mandatory Linux/JVM RCF gate in backend-db")
     parser.add_argument("--detector-only", action="store_true", help="Exercise detector worker and Compose lifecycle in the selected smoke profile")
     parser.add_argument("--wal", action="store_true", help="Run the Linux live capture bootstrap gate in backend-db")
@@ -1678,8 +1936,28 @@ def main() -> None:
         parser.error("--detector-only requires a smoke profile")
     if args.wal and (args.profile != "backend-db" or args.rcf):
         parser.error("--wal requires backend-db without --rcf")
-    run = ROOT / ".test_runs" / "runs" / f"task21-{uuid4().hex}"
-    run.mkdir(parents=True, exist_ok=False)
+    if args.ingest_baseline and args.profile != "end-to-end":
+        parser.error("--ingest-baseline requires end-to-end")
+    if args.ingest_detailed and not args.ingest_baseline:
+        parser.error("--ingest-detailed requires --ingest-baseline")
+    if args.ingest_detailed and args.ingest_baseline == "all":
+        parser.error("--ingest-detailed requires one selected baseline case")
+    if args.ingest_run_dir or args.ingest_keep_run:
+        if args.profile != "end-to-end" or args.ingest_baseline != "all":
+            parser.error("--ingest-run-dir and --ingest-keep-run require end-to-end --ingest-baseline all")
+        if not args.ingest_run_dir or not args.ingest_keep_run:
+            parser.error("--ingest-run-dir and --ingest-keep-run must be used together")
+    if args.ingest_baseline and (args.aggregate_only or args.aggregate_performance or args.detector_only
+                                 or args.browser_only or args.browser_spec or args.rcf or args.wal or args.pytest):
+        parser.error("--ingest-baseline cannot be combined with other scenario selectors")
+    if args.ingest_run_dir:
+        try:
+            run = validate_ingest_run_dir(args.ingest_run_dir)
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        run = ROOT / ".test_runs" / "runs" / f"task21-{uuid4().hex}"
+        run.mkdir(parents=True, exist_ok=False)
     env = {**os.environ, "TEMP": str(run), "TMP": str(run), "TMPDIR": str(run),
            "npm_config_cache": str(run / "npm-cache"), "PYTHONDONTWRITEBYTECODE": "1",
            "VITE_CACHE_DIR": str(run / "vite-cache"),
@@ -1689,6 +1967,7 @@ def main() -> None:
     builder = None
     before = None
     successful = False
+    matrix_ownership_verified = False
     try:
         if args.profile == "frontend":
             artifacts_before = frontend_artifact_snapshot()
@@ -1736,7 +2015,7 @@ def main() -> None:
         (run / "docker-before.json").write_text(json.dumps(before, indent=2), encoding="utf-8")
         if args.browser_only:
             env, compose, project = prepare(run, args.profile, include_oidc="auth.spec.ts" in selected_browsers)
-        elif args.aggregate_only or args.aggregate_performance:
+        elif args.aggregate_only or args.aggregate_performance or args.ingest_baseline:
             env, compose, project = prepare(run, args.profile, include_oidc=False)
         else:
             env, compose, project = prepare(run, args.profile)
@@ -1751,6 +2030,11 @@ def main() -> None:
                 + (f"  frontend:\n    environment:\n      HMR_CLIENT_PORT: '{env['PROXY_BIND'].split(':')[1]}'\n"
                    if args.profile == "smoke-development" else ""), encoding="utf-8")
             compose += ["-f", str(overlay)]
+        if args.ingest_detailed:
+            overlay = run / "ingest-timing.yml"
+            overlay.write_text("services:\n  api:\n    environment:\n      DIPLOMA_INGEST_TIMING: '1'\n",
+                               encoding="utf-8")
+            compose += ["-f", str(overlay)]
         if args.rcf:
             compose += ["--profile", "verification"]
         if args.profile == "external-end-to-end":
@@ -1759,11 +2043,20 @@ def main() -> None:
         print(f"Addresses: PostgreSQL={env['POSTGRES_BIND']}, Kafka={env['KAFKA_TEST_BOOTSTRAP_SERVERS']}, proxy={env.get('HTTPS_BIND', env['PROXY_BIND'])}", flush=True)
         print("Secret variables: POSTGRES_PASSWORD_FILE, KAFKA_ADMIN_PASSWORD_FILE, KAFKA_READER_PASSWORD_FILE, AGENT_CREDENTIALS_KEY_FILE", flush=True)
         check_config(compose, project, env, run)
+        if args.ingest_baseline == "all":
+            volumes = ingest_matrix_volume_names(compose, project, env)
         if args.check_only:
             print("Resolved Compose config passed isolated-resource checks", flush=True)
             successful = True
             return
+        if args.ingest_baseline == "all":
+            assert_ingest_matrix_project_absent(project, env, volumes)
+            if any(entry.split(" ", 1)[1].startswith(f"{project}-") for entry in before["images"]):
+                raise RuntimeError("Ingest matrix project images existed before this run")
+            matrix_ownership_verified = True
         if args.rcf or args.wal or args.profile in {"kafka-integration", "smoke-development", "smoke-production", "end-to-end", "external-end-to-end"}:
+            if args.ingest_baseline == "all":
+                pull_buildkit_for_ingest_matrix(env)
             builder = project + "_builder"
             command(["docker", "buildx", "create", "--name", builder, "--driver", "docker-container",
                      "--driver-opt", "network=host", "--bootstrap"], env=env)
@@ -1807,6 +2100,9 @@ def main() -> None:
         elif args.profile in {"smoke-development", "smoke-production", "end-to-end", "external-end-to-end"}:
             production = args.profile in {"smoke-production", "external-end-to-end"}
             services = ["postgres", "kafka", "kafka-acls", "migrate", "api", "provisioner", "aggregate-worker", "detector-worker", "proxy"]
+            if args.ingest_baseline:
+                services.remove("aggregate-worker")
+                services.remove("detector-worker")
             if args.aggregate_only or args.aggregate_performance:
                 services.remove("provisioner")
             if args.browser_only:
@@ -1821,7 +2117,8 @@ def main() -> None:
             if not production:
                 services.append("frontend")
             command([*compose, "up", "--build", "-d", *(services if args.browser_only or args.aggregate_only or args.aggregate_performance else [] if args.profile.startswith("smoke-") else services)], env=env)
-            command([*compose, "up", "-d", "--wait", *services], env=env)
+            command([*compose, "up", "-d", "--wait",
+                     *(["--no-build"] if args.ingest_baseline == "all" else []), *services], env=env)
             if args.aggregate_performance:
                 from aggregate_performance import run_aggregate_performance
                 smoke_http(env, production)
@@ -1864,6 +2161,15 @@ def main() -> None:
             if args.profile in {"end-to-end", "smoke-production"}:
                 verify_agent_metadata(compose, project, env)
             smoke_http(env, production)
+            if args.ingest_baseline:
+                from ingest_baseline import run_ingest_baseline
+                if args.ingest_baseline == "all":
+                    run_ingest_matrix(compose, project, env, run, before, services)
+                else:
+                    run_ingest_baseline(compose, project, env, run, command,
+                                        args.ingest_baseline, args.ingest_detailed)
+                successful = True
+                return
             if args.profile in {"smoke-development", "smoke-production", "end-to-end"}:
                 from capture_lifecycle_scenarios import capture_lifecycle
                 from event_time_test_scenarios import aggregate_event_time_smoke
@@ -1936,7 +2242,14 @@ def main() -> None:
         cleanup_error = None
         if before is not None:
             try:
-                if compose and project and not args.check_only:
+                agent_cleanup_error = None
+                if (compose and project and not args.check_only
+                        and (args.ingest_baseline != "all" or matrix_ownership_verified)):
+                    if args.ingest_baseline == "all":
+                        try:
+                            remove_owned_ingest_agents(project, env)
+                        except (RuntimeError, ValueError) as exc:
+                            agent_cleanup_error = exc
                     if not successful and args.profile in {"backend-db", "kafka-integration", "smoke-development", "smoke-production", "end-to-end", "external-end-to-end"}:
                         logs = subprocess.run([*compose, "logs", "--no-color", "--tail=100", "postgres", "kafka", "api", "proxy"], cwd=ROOT, env=env, check=False, text=True, capture_output=True)
                         selected = [line for line in logs.stdout.splitlines() if any(
@@ -1958,14 +2271,16 @@ def main() -> None:
                 remove_new_images(before, env, project or "", args.profile, owned_builder_images)
                 after = inventory(env)
                 (run / "docker-after.json").write_text(json.dumps(after, indent=2), encoding="utf-8")
-                if project:
+                if project and (args.ingest_baseline != "all" or matrix_ownership_verified):
                     residual = command(["docker", "ps", "-a", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.ID}}"], env=env, capture=True).strip()
                     volumes = command(["docker", "volume", "ls", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Name}}"], env=env, capture=True).strip()
                     networks = command(["docker", "network", "ls", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Name}}"], env=env, capture=True).strip()
                     if residual or volumes or networks:
                         raise RuntimeError(f"Temporary Docker resources remain for {project}: containers={residual!r}, volumes={volumes!r}, networks={networks!r}")
                 compare_inventory(before, after, project or "unassigned project")
-            except Exception as exc:
+                if agent_cleanup_error is not None:
+                    raise RuntimeError(f"Ingest agent cleanup failed: {agent_cleanup_error}") from agent_cleanup_error
+            except Exception as exc:  # noqa: BLE001 -- finally must report any cleanup failure.
                 cleanup_error = exc
         run_root = (ROOT / ".test_runs" / "runs").resolve()
         target = run.resolve()
@@ -1976,14 +2291,15 @@ def main() -> None:
                 current = inventory(env)
                 remaining = {kind: sorted(set(current[kind]) - set(before[kind]))
                              for kind in before if set(current[kind]) - set(before[kind])}
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 -- include inventory failure in cleanup report.
                 remaining = {"inventory_error": str(exc)}
             raise RuntimeError(
                 f"Docker cleanup failed for {project or 'unassigned project'}: "
                 f"{cleanup_error}; remaining={remaining}; run directory={run}"
             ) from cleanup_error
         import shutil
-        shutil.rmtree(target)
+        if not args.ingest_keep_run:
+            shutil.rmtree(target)
 
 
 if __name__ == "__main__":

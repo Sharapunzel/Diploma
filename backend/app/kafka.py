@@ -1,7 +1,9 @@
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from threading import RLock
+from time import perf_counter_ns
 from typing import Protocol
 
 from .kafka_security import KafkaSecurityConfigurationError, KafkaSecurityProfile
@@ -328,6 +330,11 @@ class ConfluentKafkaConsumer:
         self.commit_results: deque[tuple[object, tuple[object, ...]]] = deque()
         self.failure_observer = KafkaFailureObserver()
         self.assigned = False
+        self._commit_timing: Callable[[str, int], None] | None = None
+
+    def set_commit_timing(self, callback: Callable[[str, int], None]) -> None:
+        """Attach an optional diagnostic sink without changing the consumer protocol."""
+        self._commit_timing = callback
 
     def _on_error(self, error) -> None:
         self.failure_observer(error)
@@ -487,6 +494,8 @@ class ConfluentKafkaConsumer:
         if timeout <= 0:
             raise KafkaConsumerError("timeout")
 
+        timing = self._commit_timing
+        started = perf_counter_ns() if timing is not None else 0
         try:
             self.client.commit(
                 offsets=[
@@ -497,54 +506,67 @@ class ConfluentKafkaConsumer:
             )
         except KafkaException as error:
             raise self._failure(error) from error
+        finally:
+            if timing is not None:
+                timing("kafka_commit_request", perf_counter_ns() - started)
 
         deadline = monotonic() + timeout
-        while not self.commit_results:
-            if kind := self.failure_observer.take():
-                raise KafkaConsumerError(kind)
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise KafkaConsumerError("timeout")
-            try:
-                message = self.client.poll(min(remaining, 0.1))
-            except KafkaException as error:
-                raise self._failure(error) from error
-            if message is None:
+        started = perf_counter_ns() if timing is not None else 0
+        try:
+            while not self.commit_results:
                 if kind := self.failure_observer.take():
                     raise KafkaConsumerError(kind)
-                continue
-            if message.error() is None:
-                self.messages.append(
-                    KafkaMessage(
-                        topic=message.topic(),
-                        partition=message.partition(),
-                        offset=message.offset(),
-                        value=message.value(),
-                        received_at=datetime.now(UTC),
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise KafkaConsumerError("timeout")
+                try:
+                    message = self.client.poll(min(remaining, 0.1))
+                except KafkaException as error:
+                    raise self._failure(error) from error
+                if message is None:
+                    if kind := self.failure_observer.take():
+                        raise KafkaConsumerError(kind)
+                    continue
+                if message.error() is None:
+                    self.messages.append(
+                        KafkaMessage(
+                            topic=message.topic(),
+                            partition=message.partition(),
+                            offset=message.offset(),
+                            value=message.value(),
+                            received_at=datetime.now(UTC),
+                        )
                     )
-                )
-                if kind := self.failure_observer.take():
-                    raise KafkaConsumerError(kind)
-            else:
-                from confluent_kafka import KafkaError
+                    if kind := self.failure_observer.take():
+                        raise KafkaConsumerError(kind)
+                else:
+                    from confluent_kafka import KafkaError
 
-                if message.error().code() != KafkaError._PARTITION_EOF:
-                    kind = (
-                        self.failure_observer.classify(message.error())
-                    )
-                    raise KafkaConsumerError(kind)
-                if kind := self.failure_observer.take():
-                    raise KafkaConsumerError(kind)
-        error, partitions = self.commit_results.popleft()
-        if error is not None:
-            raise self._failure(KafkaException(error))
-        requested = {(item.topic, item.partition): item.offset for item in offsets}
-        observed = {
-            (item.topic, item.partition): item.offset for item in partitions
-        }
-        if any(observed.get(key) != offset for key, offset in requested.items()):
-            raise KafkaConsumerError("commit_failed")
-        self.failure_observer.clear()
+                    if message.error().code() != KafkaError._PARTITION_EOF:
+                        kind = (
+                            self.failure_observer.classify(message.error())
+                        )
+                        raise KafkaConsumerError(kind)
+                    if kind := self.failure_observer.take():
+                        raise KafkaConsumerError(kind)
+        finally:
+            if timing is not None:
+                timing("kafka_commit_wait", perf_counter_ns() - started)
+        started = perf_counter_ns() if timing is not None else 0
+        try:
+            error, partitions = self.commit_results.popleft()
+            if error is not None:
+                raise self._failure(KafkaException(error))
+            requested = {(item.topic, item.partition): item.offset for item in offsets}
+            observed = {
+                (item.topic, item.partition): item.offset for item in partitions
+            }
+            if any(observed.get(key) != offset for key, offset in requested.items()):
+                raise KafkaConsumerError("commit_failed")
+            self.failure_observer.clear()
+        finally:
+            if timing is not None:
+                timing("kafka_commit_ack", perf_counter_ns() - started)
 
     def close(self) -> None:
         from confluent_kafka import KafkaException
