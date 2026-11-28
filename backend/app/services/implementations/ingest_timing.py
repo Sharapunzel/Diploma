@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from statistics import median
+from threading import RLock
 from time import monotonic, perf_counter_ns
 from uuid import UUID
 
@@ -48,10 +49,11 @@ class _Stage:
 
 
 class IngestTiming:
-    """One worker owns one source's in-memory measurements and log summaries."""
+    """Bounded summaries shared by a source owner and its DB tasks."""
 
     def __init__(self, source_id: UUID) -> None:
         self.source_id = str(source_id)
+        self._lock = RLock()
         self._started = monotonic()
         self._stages: dict[str, _Stage] = {}
         self._outcomes: Counter[str] = Counter()
@@ -60,32 +62,35 @@ class IngestTiming:
     def record(self, stage: str, duration_ns: int) -> None:
         if duration_ns < 0:
             raise ValueError("duration_ns must be nonnegative")
-        self._stages.setdefault(stage, _Stage()).add(duration_ns)
+        with self._lock:
+            self._stages.setdefault(stage, _Stage()).add(duration_ns)
 
     def completed(self, outcome: str) -> None:
-        self._outcomes[outcome] += 1
-        self._records += 1
-        self.flush()
+        with self._lock:
+            self._outcomes[outcome] += 1
+            self._records += 1
+            self.flush()
 
     def flush(self, *, force: bool = False) -> None:
-        elapsed = monotonic() - self._started
-        if not self._stages and not self._outcomes:
-            return
-        if not force and self._records < SUMMARY_RECORD_LIMIT and elapsed < SUMMARY_INTERVAL_SECONDS:
-            return
-        summary = {
-            "source_id": self.source_id,
-            "observed_at": datetime.now(UTC).isoformat(),
-            "window_seconds": round(elapsed, 3),
-            "records": self._records,
-            "outcomes": dict(sorted(self._outcomes.items())),
-            "stages": {name: item.summary() for name, item in sorted(self._stages.items())},
-        }
-        LOGGER.info("ingest_benchmark_timing %s", json.dumps(summary, separators=(",", ":")))
-        self._stages.clear()
-        self._outcomes.clear()
-        self._records = 0
-        self._started = monotonic()
+        with self._lock:
+            elapsed = monotonic() - self._started
+            if not self._stages and not self._outcomes:
+                return
+            if not force and self._records < SUMMARY_RECORD_LIMIT and elapsed < SUMMARY_INTERVAL_SECONDS:
+                return
+            summary = {
+                "source_id": self.source_id,
+                "observed_at": datetime.now(UTC).isoformat(),
+                "window_seconds": round(elapsed, 3),
+                "records": self._records,
+                "outcomes": dict(sorted(self._outcomes.items())),
+                "stages": {name: item.summary() for name, item in sorted(self._stages.items())},
+            }
+            LOGGER.info("ingest_benchmark_timing %s", json.dumps(summary, separators=(",", ":")))
+            self._stages.clear()
+            self._outcomes.clear()
+            self._records = 0
+            self._started = monotonic()
 
 
 @contextmanager

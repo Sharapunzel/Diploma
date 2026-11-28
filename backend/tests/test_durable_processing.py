@@ -34,9 +34,11 @@ from app.services.implementations.cursor import SignedParsedLogCursorCodec
 from app.services.implementations.parsed_logs import ParsedLogServiceImpl
 from app.services.implementations.processing import (
     DurableProcessingServiceImpl,
+    MAX_PROCESSING_BATCH_BYTES,
     ProcessingConfigurationError,
     ProcessingStorageError,
 )
+from app.services.protocols.processing import ProcessingInput
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 RECEIVED_AT = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
@@ -200,6 +202,134 @@ class _CaptureLost:
     def status(self):
         from types import SimpleNamespace
         return SimpleNamespace(ready=False, reason="slot_or_progress_missing")
+
+
+def _batch(connection_id, count=3):
+    return tuple(ProcessingInput(
+        _coordinates(connection_id, 0, offset), _payload(f"ok {offset}"), RECEIVED_AT,
+    ) for offset in range(count))
+
+
+def test_batch_rolls_back_all_results_on_middle_failure_and_retries(
+    processing_database, clean_processing_data,
+):
+    connection_id, source_id, _ = _context(processing_database)
+
+    class LostOnSecond:
+        calls = 0
+
+        def status(self):
+            self.calls += 1
+            if self.calls == 2:
+                return _CaptureLost().status()
+            return _CaptureReady().status()
+
+    with processing_database.session_factory() as session, pytest.raises(
+        ProcessingStorageError, match="availability_capture_slot_or_progress_missing"
+    ):
+        _service(session, capture_guard=LostOnSecond()).process_batch(
+            source_id, _batch(connection_id)
+        )
+    with processing_database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(ProcessedKafkaRecord)) == 0
+        assert session.scalar(select(func.count()).select_from(ParsedLog)) == 0
+    with processing_database.session_factory() as session:
+        results = _service(session).process_batch(source_id, _batch(connection_id))
+        assert [result.outcome for result in results] == ["stored_complete"] * 3
+    with processing_database.session_factory() as session:
+        results = _service(session).process_batch(source_id, _batch(connection_id))
+        assert [result.outcome for result in results] == ["already_processed"] * 3
+        assert session.scalar(select(func.count()).select_from(ProcessedKafkaRecord)) == 3
+        assert session.scalar(select(func.count()).select_from(ParsedLog)) == 3
+
+
+def test_batch_unknown_commit_outcome_repeats_without_duplicates(
+    processing_database, clean_processing_data,
+):
+    connection_id, source_id, _ = _context(processing_database)
+
+    class CommitThenRaise:
+        def __init__(self, session):
+            self.session = session
+
+        def commit(self):
+            self.session.commit()
+            raise RuntimeError("ack lost")
+
+        def rollback(self):
+            self.session.rollback()
+
+    with processing_database.session_factory() as session, pytest.raises(
+        ProcessingStorageError, match="processing_batch_not_confirmed"
+    ):
+        _service(session, uow=CommitThenRaise(session)).process_batch(
+            source_id, _batch(connection_id)
+        )
+    with processing_database.session_factory() as session:
+        results = _service(session).process_batch(source_id, _batch(connection_id))
+        assert [result.outcome for result in results] == ["already_processed"] * 3
+        assert session.scalar(select(func.count()).select_from(ProcessedKafkaRecord)) == 3
+        assert session.scalar(select(func.count()).select_from(ParsedLog)) == 3
+
+
+def test_batch_rejects_unbounded_transaction_before_writing(
+    processing_database, clean_processing_data,
+):
+    connection_id, source_id, _ = _context(processing_database)
+    with processing_database.session_factory() as session, pytest.raises(
+        ProcessingConfigurationError, match="processing_batch_size_invalid"
+    ):
+        _service(session).process_batch(source_id, _batch(connection_id, 65))
+    with processing_database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(ProcessedKafkaRecord)) == 0
+
+
+def test_batch_byte_boundary_and_single_large_record(processing_database, clean_processing_data):
+    connection_id, source_id, _ = _context(processing_database)
+    exact = b"x" * MAX_PROCESSING_BATCH_BYTES
+    above = exact + b"x"
+    with processing_database.session_factory() as session:
+        service = _service(session)
+        assert service.process_batch(source_id, (ProcessingInput(
+            _coordinates(connection_id, 0, 0), exact, RECEIVED_AT,
+        ),))[0].outcome == "stored_failed"
+        with pytest.raises(ProcessingConfigurationError, match="processing_batch_bytes_invalid"):
+            service.process_batch(source_id, (ProcessingInput(
+                _coordinates(connection_id, 0, 1), above, RECEIVED_AT,
+            ),))
+        assert service.process(source_id, _coordinates(connection_id, 0, 1),
+                               above, RECEIVED_AT).outcome == "stored_failed"
+    with processing_database.session_factory() as session:
+        rows = list(session.scalars(select(ProcessedKafkaRecord).order_by(
+            ProcessedKafkaRecord.kafka_offset)))
+        assert [row.kafka_offset for row in rows] == [0, 1]
+        assert [row.result_status for row in rows] == ["failed", "failed"]
+
+
+def test_rejected_middle_record_is_durable_and_restart_is_idempotent(
+    processing_database, clean_processing_data,
+):
+    connection_id, source_id, _ = _context(processing_database)
+    records = (
+        ProcessingInput(_coordinates(connection_id, 0, 0), _payload("ok 0"), RECEIVED_AT),
+        ProcessingInput(_coordinates(connection_id, 0, 1), b"", RECEIVED_AT, 1024 * 1024 + 1),
+        ProcessingInput(_coordinates(connection_id, 0, 2), _payload("ok 2"), RECEIVED_AT),
+    )
+    with processing_database.session_factory() as session:
+        assert [result.outcome for result in _service(session).process_batch(source_id, records)] == [
+            "stored_complete", "stored_failed", "stored_complete",
+        ]
+    with processing_database.session_factory() as session:
+        assert [result.outcome for result in _service(session).process_batch(source_id, records)] == [
+            "already_processed", "already_processed", "already_processed",
+        ]
+        rows = list(session.scalars(select(ProcessedKafkaRecord).order_by(
+            ProcessedKafkaRecord.kafka_offset)))
+        error = session.scalar(select(ProcessingError))
+        assert [row.kafka_offset for row in rows] == [0, 1, 2]
+        assert [row.result_status for row in rows] == ["complete", "failed", "complete"]
+        assert error is not None and error.diagnostics == [{"code": "payload_too_large"}]
+        assert error.raw_payload == b""
 
 
 def test_capture_loss_rolls_back_event_and_kafka_identity(processing_database, clean_processing_data):

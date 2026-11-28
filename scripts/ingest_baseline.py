@@ -41,7 +41,10 @@ MEASURE_SECONDS = 120
 DRAIN_SECONDS = 300
 SAMPLE_INTERVAL_SECONDS = 5
 API_POLL_SECONDS = 2
-CASES = ("single10", "single30", "triple10", "mixed", "restart")
+CASES = ("single10", "single30", "triple10", "mixed", "restart",
+         "single350", "triple350", "mixed350")
+THROUGHPUT_CASES = {"single350", "triple350", "mixed350"}
+THROUGHPUT_FILE_ROWS = 500000
 _LINUX_TOPIC_ID_SCRIPT = """\
 import json
 import os
@@ -218,6 +221,12 @@ def _case_plan(case: str) -> list[tuple[str, int, bool]]:
         return [("current1", 10, False), ("existing_file", 0, True)]
     if case == "restart":
         return [("current1", 10, False)]
+    if case == "single350":
+        return [("current1", 360, False)]
+    if case == "triple350":
+        return [(f"current{index}", 120, False) for index in range(1, 4)]
+    if case == "mixed350":
+        return [("current1", 360, False), ("existing_file", 0, True)]
     raise ValueError(f"Unsupported ingest baseline case: {case}")
 
 
@@ -305,6 +314,7 @@ class _Input:
     submitted: int = 0
     schedule_lag_ms: list[float] = field(default_factory=list, repr=False)
     appearance_mono: list[float] = field(default_factory=list, repr=False)
+    expected_file_rows: int = 3000
 
 
 @dataclass
@@ -650,6 +660,8 @@ def _prepare_inputs(
     env: dict[str, str],
     compose: list[str],
     command: Callable,
+    *,
+    throughput: bool = False,
 ) -> list[_Input]:
     connection = api.request(
         "POST",
@@ -723,7 +735,18 @@ def _prepare_inputs(
         api.request("POST", f"/sources/{source_id}/enable")
         input_path = paths / f"{name}.log"
         if existing_file:
-            input_path.write_bytes(FIXTURE.read_bytes())
+            if throughput:
+                from generate_iis_test_log import DEFAULT_START, FIELDS, line_for
+
+                with input_path.open("w", encoding="utf-8", newline="\n") as stream:
+                    stream.write("#Software: Synthetic IIS W3C test fixture\n")
+                    stream.write("#Version: 1.0\n")
+                    stream.write(f"#Date: {DEFAULT_START:%Y-%m-%d %H:%M:%S}\n")
+                    stream.write(f"#Fields: {FIELDS}\n")
+                    for row in range(THROUGHPUT_FILE_ROWS):
+                        stream.write(line_for(row, DEFAULT_START, 7200))
+            else:
+                input_path.write_bytes(FIXTURE.read_bytes())
         else:
             input_path.write_bytes(b"")
         state_dir = run / f"ingest-state-{index}"
@@ -745,6 +768,7 @@ def _prepare_inputs(
                 host_topic_identity_diagnostic=precreated[
                     "host_topic_identity_diagnostic"
                 ],
+                expected_file_rows=THROUGHPUT_FILE_ROWS if throughput and existing_file else 3000,
             )
         )
     return sources
@@ -1065,6 +1089,73 @@ def _database_snapshot(engine, inputs: list[_Input]) -> dict[str, Any]:
     return result
 
 
+def _identity_query_diagnostic(engine, inputs: list[_Input]) -> dict[str, Any]:
+    """Measure the production DISTINCT query outside the timed input interval."""
+    from sqlalchemy import text
+
+    query = text(
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
+        "SELECT DISTINCT kafka_topic_identity FROM logs.processed_kafka_records "
+        "WHERE source_id = CAST(:source_id AS uuid)"
+    )
+    count = text(
+        "SELECT count(*) FROM logs.processed_kafka_records "
+        "WHERE source_id = CAST(:source_id AS uuid)"
+    )
+    result: dict[str, Any] = {}
+    with engine.connect() as connection:
+        for item in inputs:
+            parameters = {"source_id": item.source_id}
+            rows = connection.execute(count, parameters).scalar_one()
+            plans = [connection.execute(query, parameters).scalar_one() for _ in range(5)]
+            parsed = [json.loads(plan) if isinstance(plan, str) else plan for plan in plans]
+            executions = [plan[0]["Execution Time"] for plan in parsed]
+            result[item.name] = {
+                "history_rows": rows,
+                "execution_ms": _percentiles(executions),
+                "plan_node": parsed[-1][0]["Plan"]["Node Type"],
+                "shared_hit_blocks": parsed[-1][0]["Plan"].get("Shared Hit Blocks"),
+            }
+    return result
+
+
+def _verify_event_identities(engine, inputs: list[_Input]) -> dict[str, Any]:
+    """Check every durable ECS rid against the generated input without logging rows."""
+    from sqlalchemy import text
+
+    result = {}
+    with engine.connect() as connection:
+        for item in inputs:
+            seen: set[int] = set()
+            query = text(
+                "SELECT l.ecs_data #>> '{url,query}' "
+                "FROM logs.parsed_logs AS l "
+                "JOIN logs.processed_kafka_records AS r ON r.id=l.processed_record_id "
+                "WHERE l.source_id=:source_id AND r.result_status='complete'"
+            )
+            for (rid_value,) in connection.execution_options(stream_results=True).execute(
+                query, {"source_id": item.source_id}
+            ):
+                if not isinstance(rid_value, str) or not re.fullmatch(r"rid=[0-9]{8}", rid_value):
+                    raise RuntimeError(f"Durable ECS event has no synthetic rid: {item.name}")
+                rid = int(rid_value[4:])
+                upper = item.expected_file_rows if item.existing_file else item.submitted
+                if rid >= upper or rid in seen:
+                    raise RuntimeError(f"Durable ECS rid is unexpected or repeated: {item.name}")
+                seen.add(rid)
+            digest = hashlib.sha256()
+            for rid in sorted(seen):
+                digest.update(f"{rid:08d}\n".encode())
+            result[item.name] = {
+                "complete_ecs_count": len(seen),
+                "rid_min": min(seen) if seen else None,
+                "rid_max": max(seen) if seen else None,
+                "rid_sha256": digest.hexdigest(),
+                "all_rids_unique_and_from_input": True,
+            }
+    return result
+
+
 def _volume_sizes(
     compose: list[str], env: dict[str, str], command: Callable
 ) -> dict[str, Any]:
@@ -1266,6 +1357,8 @@ def _rid(line: str) -> str:
 def _planned_sample(index: int, rate: int) -> bool:
     # Twenty measured samples per current source, chosen before the run.
     return (
+        (rate >= 100 and index == 0)
+        or
         index >= WARMUP_SECONDS * rate
         and (index - WARMUP_SECONDS * rate) % (MEASURE_SECONDS * rate // 20) == 0
     )
@@ -1285,13 +1378,16 @@ def _feed(
         for item in active
     ]
     try:
+        total_seconds = WARMUP_SECONDS + MEASURE_SECONDS
         while not stop.is_set():
             elapsed = time.monotonic() - started
-            if elapsed >= WARMUP_SECONDS + MEASURE_SECONDS:
+            if elapsed >= total_seconds and all(
+                item.submitted == item.rate * total_seconds for item in active
+            ):
                 return
             for item, stream in zip(active, streams, strict=True):
                 due = min(
-                    item.rate * (WARMUP_SECONDS + MEASURE_SECONDS),
+                    item.rate * total_seconds,
                     math.floor(elapsed * item.rate) + 1,
                 )
                 while item.submitted < due:
@@ -1450,7 +1546,7 @@ def _drain_state(
             80
             if case == "restart"
             else (
-                3004
+                item.expected_file_rows + 4
                 if item.existing_file
                 else item.rate * (WARMUP_SECONDS + MEASURE_SECONDS)
             )
@@ -1502,7 +1598,7 @@ def _drain_state(
             "expected_input_lines": expected,
             "actual_submitted_lines": item.submitted
             if not item.existing_file
-            else 3004,
+            else item.expected_file_rows + 4,
             "broker_positions": high,
             "durable_records": durable,
             "committed_positions": committed,
@@ -1550,7 +1646,7 @@ def _input_file_info(inputs: list[_Input]) -> dict[str, Any]:
         result[item.name] = {
             "bytes": item.path.stat().st_size,
             "sha256": digest,
-            "lines": item.submitted if not item.existing_file else 3004,
+            "lines": item.submitted if not item.existing_file else item.expected_file_rows + 4,
             "schedule_lag_ms": _percentiles(item.schedule_lag_ms),
             "five_second_input_counts": buckets,
             "agent_state_bind_bytes": sum(
@@ -1609,11 +1705,15 @@ def _interval_rates(
         )
         first_db = start["database"]["sources"][item.name]["processed_records"]
         last_db = end["database"]["sources"][item.name]["processed_records"]
+        first_complete = start["database"]["sources"][item.name]["events"].get("complete", 0)
+        last_complete = end["database"]["sources"][item.name]["events"].get("complete", 0)
         result["sources"][item.name] = {
             "broker_delta": last_high - first_high,
             "broker_rate_per_second": round((last_high - first_high) / seconds, 3),
             "durable_delta": last_db - first_db,
             "durable_rate_per_second": round((last_db - first_db) / seconds, 3),
+            "complete_ecs_delta": last_complete - first_complete,
+            "complete_ecs_rate_per_second": round((last_complete - first_complete) / seconds, 3),
             "committed_delta": last_commit - first_commit,
             "committed_rate_per_second": round(
                 (last_commit - first_commit) / seconds, 3
@@ -1885,7 +1985,7 @@ def _run_continuous(
             elapsed = now - started
             if not measure_started and elapsed >= WARMUP_SECONDS:
                 report["measure_boundary_target_seconds"] = WARMUP_SECONDS
-                if case == "mixed":
+                if case in {"mixed", "mixed350"}:
                     file_input = next(item for item in inputs if item.existing_file)
                     read_started = time.monotonic()
                     report["existing_file_read_start"] = {
@@ -1893,24 +1993,18 @@ def _run_continuous(
                         "elapsed_seconds": round(read_started - started, 3),
                         "basis": "Fluent Bit container start requested; actual tail read is not directly signalled",
                     }
+                    sample_step = max(150, file_input.expected_file_rows // 20)
                     with file_input.path.open(encoding="utf-8") as stream:
-                        lines = [
-                            line.rstrip("\n")
-                            for line in stream
-                            if not line.startswith("#")
-                        ]
-                    for index in range(0, len(lines), 150):
-                        line = lines[index]
-                        samples.append(
-                            _ApiSample(
-                                file_input.source_id,
-                                file_input.name,
-                                _rid(line),
-                                line,
-                                report["existing_file_read_start"]["observed_at"],
-                                read_started,
-                            )
-                        )
+                        for index, line in enumerate(line for line in stream if not line.startswith("#")):
+                            if index % sample_step == 0:
+                                samples.append(
+                                    _ApiSample(
+                                        file_input.source_id, file_input.name, _rid(line),
+                                        line.rstrip("\n"),
+                                        report["existing_file_read_start"]["observed_at"],
+                                        read_started,
+                                    )
+                                )
                     _start_agent(file_input, compose, project, env, command)
                     report["existing_file_read_start"]["start_request_lag_seconds"] = (
                         round(
@@ -1929,7 +2023,16 @@ def _run_continuous(
                 )
                 report["volume_measure_boundary"] = _volume_sizes(compose, env, command)
                 measure_started = True
+                if case in THROUGHPUT_CASES:
+                    report["segment_boundaries"] = [report["measure_boundary"]]
                 next_observation = time.monotonic() + SAMPLE_INTERVAL_SECONDS
+            if (case in THROUGHPUT_CASES and measure_started
+                    and len(report["segment_boundaries"]) < 3
+                    and elapsed >= WARMUP_SECONDS + 40 * len(report["segment_boundaries"])):
+                report["segment_boundaries"].append(
+                    _snapshot(engine, inputs, compose, env, command, started,
+                              include_stats=False)
+                )
             if now >= next_observation:
                 observations.append(
                     _compact_observation(
@@ -1969,11 +2072,29 @@ def _run_continuous(
         report["measure_end"] = _snapshot(
             engine, inputs, compose, env, command, started
         )
+        report["source_diagnostics_at_measure_end"] = {}
+        for item in inputs:
+            try:
+                report["source_diagnostics_at_measure_end"][item.name] = api.request(
+                    "GET", f"/diagnostics/sources/{item.source_id}", timeout=10,
+                )
+            except RuntimeError as error:
+                report["source_diagnostics_at_measure_end"][item.name] = {"error": str(error)}
+        if case in THROUGHPUT_CASES:
+            report["event_identities"] = _verify_event_identities(engine, inputs)
+        if case in THROUGHPUT_CASES:
+            report["segment_boundaries"].append(report["measure_end"])
+            if len(report["segment_boundaries"]) != 4:
+                raise RuntimeError("Three throughput segments were not observed")
+            report["segment_rates"] = [
+                _interval_rates(first, last, inputs)
+                for first, last in pairwise(report["segment_boundaries"])
+            ]
         report["volume_measure_end"] = _volume_sizes(compose, env, command)
         if not measure_started:
             raise RuntimeError("The 120-second measurement phase never started")
         drain_started = writer_done_at[0][0]
-        drain_deadline = drain_started + DRAIN_SECONDS
+        drain_deadline = drain_started + (0 if case in THROUGHPUT_CASES else DRAIN_SECONDS)
         latest = report["measure_end"]
         while time.monotonic() < drain_deadline:
             latest = _snapshot(engine, inputs, compose, env, command, started)
@@ -1995,7 +2116,7 @@ def _run_continuous(
             ]
         )
         report["reconciliation"] = _drain_state(latest, inputs, case)
-        if case == "mixed":
+        if case in {"mixed", "mixed350"}:
             file_name = next(item.name for item in inputs if item.existing_file)
             points = [report["measure_boundary"], *observations, report["after_drain"]]
             first_seen = next(
@@ -2038,7 +2159,7 @@ def _run_continuous(
             > report["measure_end"]["elapsed_seconds"]
             else None,
         }
-        if case == "mixed":
+        if case in {"mixed", "mixed350"}:
             file_item = next(item for item in inputs if item.existing_file)
             report["rates"]["warmup"]["sources"][file_item.name] = {
                 "not_applicable": "file tail starts at the main boundary; boundary snapshot may already include its first records",
@@ -2082,6 +2203,14 @@ def _run_continuous(
             for item in inputs
             if not item.existing_file
         )
+        if case in THROUGHPUT_CASES:
+            current = [item for item in inputs if not item.existing_file]
+            report["broker_input_rate_per_second"] = sum(
+                report["rates"]["main"]["sources"][item.name]["broker_rate_per_second"]
+                for item in current
+            )
+            report["input_profile_valid"] = (report["input_profile_valid"]
+                                             and report["broker_input_rate_per_second"] >= 350)
         report["input_profile_limits"] = {
             "max_schedule_lag_ms": 2000,
             "p95_schedule_lag_ms": 500,
@@ -2097,7 +2226,7 @@ def _run_continuous(
         for item in inputs:
             status = report["reconciliation"][item.name]["result_status"]
             if item.existing_file:
-                expected_complete, expected_failed = 3000, 4
+                expected_complete, expected_failed = item.expected_file_rows, 4
             else:
                 expected_complete, expected_failed = item.submitted, 0
             if status.get("complete", 0) != expected_complete and _is_drained(
@@ -2228,7 +2357,8 @@ def run_ingest_baseline(
         api = _Api(env)
         api.login(username, password)
         inputs = _prepare_inputs(
-            api, run, project, _case_plan(case), env, compose, command
+            api, run, project, _case_plan(case), env, compose, command,
+            throughput=case in THROUGHPUT_CASES,
         )
         report["sources"] = [
             {
@@ -2249,6 +2379,8 @@ def run_ingest_baseline(
             for name, info in _kafka_positions(inputs, env).items()
         }
         engine = create_engine(env["TEST_DATABASE_URL"])
+        if detailed and case in THROUGHPUT_CASES:
+            report["identity_query_before"] = _identity_query_diagnostic(engine, inputs)
         if case == "restart":
             _run_restart(
                 engine, api, inputs, compose, project, env, run, command, report
@@ -2269,6 +2401,8 @@ def run_ingest_baseline(
             )
         report["versions_and_limits"] = _version_metadata(compose, inputs, env, command)
         if detailed:
+            if case in THROUGHPUT_CASES:
+                report["identity_query_after"] = _identity_query_diagnostic(engine, inputs)
             report["consumer_timings"] = _timing_summary(compose, env, command, inputs)
             if any(
                 report["consumer_timings"]
@@ -2334,6 +2468,9 @@ def run_ingest_baseline(
             "input_profile_valid": report.get("input_profile_valid"),
             "actual_main_interval_seconds": report.get("actual_main_interval_seconds"),
             "rates": report.get("rates"),
+            "event_identities": report.get("event_identities"),
+            "segment_rates": report.get("segment_rates"),
+            "broker_input_rate_per_second": report.get("broker_input_rate_per_second"),
             "reconciliation": report.get("reconciliation"),
             "api": {
                 name: {

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import logging
-from collections import defaultdict
+from collections import defaultdict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from os import getenv
-from threading import Event, RLock, Thread
+from threading import BoundedSemaphore, Event, RLock, Thread
 from time import monotonic
 from uuid import UUID, uuid4
 
@@ -19,6 +21,7 @@ from ...kafka import (
     KafkaConsumerError,
     KafkaConsumerFactory,
     KafkaMessage,
+    MAX_INGEST_RECORD_BYTES,
     KafkaMetadataClient,
     KafkaMetadataError,
     KafkaPartition,
@@ -33,11 +36,13 @@ from ...repositories.sqlalchemy.consumers import (
     SqlAlchemyConsumerStateRepository,
 )
 from ...repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
-from ..protocols.processing import DurableProcessingService
+from ..protocols.processing import DurableProcessingService, ProcessMessageResult, ProcessingInput
 from .consumer_evidence import ConsumerEvidenceService
 from .ingest_timing import IngestTiming, span
 from .processing import (
     DurableProcessingServiceImpl,
+    MAX_PROCESSING_BATCH,
+    MAX_PROCESSING_BATCH_BYTES,
     ProcessingConfigurationError,
     ProcessingStorageError,
     ProcessingSystemError,
@@ -45,6 +50,22 @@ from .processing import (
 from .wal_guard import CaptureGuard
 
 LOGGER = logging.getLogger("app.kafka_consumers")
+_PROCESSING_SLOTS = BoundedSemaphore(6)
+_FAST_LAG_THRESHOLD = 128
+_FAST_QUEUE_LIMIT = 128
+_FAST_QUEUE_BYTES = 1024 * 1024
+_FAST_SOURCE_MESSAGE_LIMIT = 640
+_FAST_SOURCE_BYTES = 8 * 1024 * 1024
+_FAST_BATCH_WAIT_SECONDS = 0.5
+_FAST_POLL_SECONDS = 0.01
+_FAST_SPARSE_SEEK_SECONDS = 10.0
+
+
+@dataclass
+class _BatchFlight:
+    messages: tuple[KafkaMessage, ...]
+    future: Future[tuple[ProcessMessageResult, ...]]
+    retry_at: float = 0.0
 
 
 def kafka_consumer_reason(operation: str, error: KafkaConsumerError) -> str:
@@ -98,20 +119,35 @@ class _SourceWorker:
         self._state = ConsumerWorkerState("starting")
         self._state_lock = RLock()
         self.consumer: KafkaConsumer | None = None
-        self.blocked: dict[int, tuple[KafkaMessage, str, float]] = {}
+        # A blocked partition needs only its Kafka position. The payload is
+        # replayed after seek, so failures across many partitions stay bounded.
+        self.blocked: dict[int, tuple[KafkaPartition, str, float]] = {}
         self.buffered: dict[int, dict[int, KafkaMessage]] = defaultdict(dict)
         self.expected_offsets: dict[int, int] = {}
         self.gap_paused: set[int] = set()
+        self.buffer_reseek: set[int] = set()
         self.gap_retry_due: dict[int, float] = {}
         self.sparse_seek_pending: dict[int, int] = {}
         self.stopped_partitions: dict[int, str] = {}
         self._next_checkpoint = 0.0
         self._worker_instance = uuid4()
         self.timing = IngestTiming(config.source_id) if getenv("DIPLOMA_INGEST_TIMING") == "1" else None
+        self.fast_mode = False
+        self.fast_executor: ThreadPoolExecutor | None = None
+        self.fast_queues: dict[int, deque[KafkaMessage]] = defaultdict(deque)
+        self.fast_first_seen: dict[int, float] = {}
+        self.fast_flights: dict[int, _BatchFlight] = {}
+        self.fast_paused: set[int] = set()
+        self.fast_reseek: set[int] = set()
+        self.fast_retry_due: dict[int, tuple[int, float]] = {}
+        self.fast_sparse_deadline: dict[int, float] = {}
+        self._next_fast_check = 0.0
+        self._next_timing_state = 0.0
 
     def _record_checkpoint(self) -> None:
         """Persist actual broker positions for registered input probes, never caller claims."""
         if (self.consumer is None or self.blocked or self.buffered or self.stopped_partitions
+                or self.fast_queues or self.fast_flights or self.fast_retry_due
                 or self.gap_paused or not self.expected_offsets):
             self._worker_instance = uuid4()
             return
@@ -285,27 +321,29 @@ class _SourceWorker:
             self._set_state("stopped", "cluster_identity_unavailable")
             return False
         try:
-            if not self._repository(
-                lambda repository, _: repository.bind_cluster(
-                    self.config.connection_id, cluster_id
-                )
-            ):
-                self._set_state("stopped", "cluster_identity_conflict")
-                return False
-            if self._repository(
-                lambda repository, _: repository.has_legacy_history(
-                    self.config.connection_id, self.config.topic_name
-                )
-            ):
-                self._set_state("stopped", "legacy_topic_identity_unknown")
-                return False
-            identities = self._repository(
-                lambda repository, _: repository.durable_topic_identities(
-                    self.config.source_id
-                )
-            )
+            def read_history(repository, _):
+                with span(self.timing, "bind_cluster"):
+                    bound = repository.bind_cluster(self.config.connection_id, cluster_id)
+                if not bound:
+                    return False, False, set()
+                with span(self.timing, "legacy_history"):
+                    legacy = repository.has_legacy_history(
+                        self.config.connection_id, self.config.topic_name
+                    )
+                with span(self.timing, "durable_topic_identities"):
+                    identities = repository.durable_topic_identities(self.config.source_id)
+                return True, legacy, identities
+
+            with span(self.timing, "topic_safety_history"):
+                bound, legacy, identities = self._repository(read_history)
         except SQLAlchemyError:
             self._set_state("retrying", "storage_unavailable")
+            return False
+        if not bound:
+            self._set_state("stopped", "cluster_identity_conflict")
+            return False
+        if legacy:
+            self._set_state("stopped", "legacy_topic_identity_unknown")
             return False
         if stored is not None and stored != identity:
             try:
@@ -365,6 +403,7 @@ class _SourceWorker:
         try:
             committed = self.consumer.committed(requested, self.metadata_timeout)
             positions: list[KafkaPartition] = []
+            initial_positions: list[KafkaPartition] = []
             retry_assignment = False
             for partition, position in zip(requested, committed, strict=True):
                 if partition.partition in self.stopped_partitions:
@@ -388,6 +427,7 @@ class _SourceWorker:
                 if known_end is not None and low < known_end:
                     self._stop_partition(partition.partition, "retention_watermark_regressed")
                     continue
+                initial_commit = False
                 if position is None:
                     try:
                         history = self._repository(
@@ -406,6 +446,7 @@ class _SourceWorker:
                         self._stop_partition(partition.partition, "position_unknown_after_history")
                         continue
                     position = low
+                    initial_commit = high - low >= _FAST_LAG_THRESHOLD
                 if low < 0 or high < low or position > high:
                     self._stop_partition(partition.partition, "position_outside_available_range")
                     continue
@@ -452,8 +493,14 @@ class _SourceWorker:
                 positions.append(
                     KafkaPartition(partition.topic, partition.partition, position)
                 )
+                if initial_commit:
+                    initial_positions.append(positions[-1])
             if positions:
                 self.consumer.assign(tuple(positions))
+            if initial_positions:
+                # A high-backlog first assignment must survive rebalance before its
+                # first batch finishes. This acknowledges no records below low.
+                self.consumer.commit(tuple(initial_positions), self.metadata_timeout)
             self._replace_expected_offsets({
                 item.partition: item.offset for item in positions
             })
@@ -485,7 +532,7 @@ class _SourceWorker:
         self._worker_instance = uuid4()
         partition = KafkaPartition(message.topic, message.partition, message.offset)
         self.blocked[message.partition] = (
-            message,
+            partition,
             action,
             monotonic() + self.retry_delay,
         )
@@ -497,10 +544,9 @@ class _SourceWorker:
     def _retry_blocked(self) -> None:
         if self.consumer is None:
             return
-        for partition, (message, action, due) in tuple(self.blocked.items()):
+        for partition, (marker, action, due) in tuple(self.blocked.items()):
             if due > monotonic():
                 continue
-            marker = KafkaPartition(message.topic, partition, message.offset)
             try:
                 if action == "commit":
                     if not self._topic_is_safe():
@@ -508,14 +554,14 @@ class _SourceWorker:
                             self.stop_requested.set()
                             return
                         self.blocked[partition] = (
-                            message, action, monotonic() + self.retry_delay
+                            marker, action, monotonic() + self.retry_delay
                         )
                         continue
                     self.consumer.commit(
-                        (KafkaPartition(message.topic, partition, message.offset + 1),),
+                        (KafkaPartition(marker.topic, partition, marker.offset + 1),),
                         self.metadata_timeout,
                     )
-                    self._set_expected_offset(partition, message.offset + 1)
+                    self._set_expected_offset(partition, marker.offset + 1)
                 else:
                     self.consumer.seek(marker)
                 self.consumer.resume((marker,))
@@ -523,15 +569,409 @@ class _SourceWorker:
                 self._set_state("waiting")
             except KafkaConsumerError as error:
                 self.blocked[partition] = (
-                    message,
+                    marker,
                     action,
                     monotonic() + self.retry_delay,
                 )
                 operation = "commit" if action == "commit" else "position"
                 self._set_state("retrying", kafka_consumer_reason(operation, error))
 
+    def _maybe_enable_fast(self) -> None:
+        if (self.fast_mode or self.consumer is None or not self.expected_offsets
+                or self.blocked or self.buffered or self.gap_paused
+                or monotonic() < self._next_fast_check):
+            return
+        self._next_fast_check = monotonic() + 1.0
+        try:
+            backlog = max(
+                self.consumer.watermarks(self.config.topic_name, part, self.metadata_timeout)[1] - offset
+                for part, offset in self.expected_offsets.items()
+            )
+        except KafkaConsumerError:
+            return
+        if backlog < _FAST_LAG_THRESHOLD:
+            return
+        self.fast_executor = ThreadPoolExecutor(
+            max_workers=min(3, len(self.expected_offsets)),
+            thread_name_prefix=f"ingest-{self.config.source_id}",
+        )
+        self.fast_mode = True
+        LOGGER.info("kafka_batch_processing_enabled", extra={
+            "source_id": str(self.config.source_id), "lag": backlog,
+            "batch_limit": MAX_PROCESSING_BATCH, "queue_limit": _FAST_QUEUE_LIMIT,
+        })
+
+    def _process_batch(
+        self, messages: tuple[KafkaMessage, ...], config: ConsumerSourceConfig
+    ) -> tuple[ProcessMessageResult, ...]:
+        with _PROCESSING_SLOTS:
+            with self.session_factory() as session:
+                service: DurableProcessingService = DurableProcessingServiceImpl(
+                    SqlAlchemyProcessingRepository(session),
+                    SqlAlchemyUnitOfWork(session),
+                    self.engine,
+                    capture_guard=CaptureGuard(
+                        SqlAlchemyCaptureStateRepository(session),
+                        PostgreSQLReplicationSlotAdapter(session),
+                    ),
+                    timing=self.timing,
+                )
+                records = tuple(ProcessingInput(
+                    KafkaCoordinates(
+                        connection_id=config.connection_id,
+                        topic=message.topic,
+                        partition=message.partition,
+                        offset=message.offset,
+                        kafka_topic_identity=config.kafka_topic_identity,
+                    ),
+                    message.value,
+                    message.received_at,
+                    message.rejected_size,
+                ) for message in messages)
+                with span(self.timing, "process_batch_total"):
+                    if (len(records) == 1 and
+                            len(records[0].payload or b"") > MAX_PROCESSING_BATCH_BYTES):
+                        item = records[0]
+                        return (service.process(config.source_id, item.coordinates,
+                                                item.payload, item.received_at,
+                                                item.rejected_size),)
+                    return service.process_batch(config.source_id, records)
+
+    def _fast_pause(self, partition: int, offset: int) -> None:
+        if partition in self.fast_paused:
+            return
+        assert self.consumer is not None
+        # A failed pause can still have taken effect at the broker adapter.
+        # Either way, a discarded message needs a later seek and resume.
+        self.fast_paused.add(partition)
+        try:
+            self.consumer.pause((KafkaPartition(self.config.topic_name, partition, offset),))
+        except KafkaConsumerError as error:
+            self._set_state("retrying", kafka_consumer_reason("pause", error))
+
+    def _fast_resume(self, partition: int) -> None:
+        owned_count, owned_bytes = self._fast_owned()
+        if (partition not in self.fast_paused or partition in self.fast_retry_due
+                or partition in self.gap_paused
+                or len(self.fast_queues.get(partition, ())) > MAX_PROCESSING_BATCH
+                or owned_count >= _FAST_SOURCE_MESSAGE_LIMIT
+                or owned_bytes >= _FAST_SOURCE_BYTES):
+            return
+        assert self.consumer is not None
+        queue = self.fast_queues.get(partition)
+        flight = self.fast_flights.get(partition)
+        next_offset = (queue[-1].offset + 1 if queue else
+                       flight.messages[-1].offset + 1 if flight else
+                       self.expected_offsets[partition])
+        marker = KafkaPartition(self.config.topic_name, partition, next_offset)
+        try:
+            # A normal capacity pause preserves the consumer position. Seek only
+            # if a message arrived after the bounded queue had to discard it.
+            if partition in self.fast_reseek:
+                self.consumer.seek(marker)
+            self.consumer.resume((marker,))
+            self.fast_paused.remove(partition)
+            self.fast_reseek.discard(partition)
+        except KafkaConsumerError as error:
+            self._set_state("retrying", kafka_consumer_reason("position", error))
+
+    def _fast_owned(self) -> tuple[int, int]:
+        retained = (
+            [item for queue in self.fast_queues.values() for item in queue]
+            + [item for flight in self.fast_flights.values() for item in flight.messages]
+            + [item for messages in self.buffered.values() for item in messages.values()]
+        )
+        return len(retained), sum(len(item.value or b"") for item in retained)
+
+    def _fast_can_hold(self, message: KafkaMessage) -> bool:
+        count, size = self._fast_owned()
+        return (count < _FAST_SOURCE_MESSAGE_LIMIT
+                and size + len(message.value or b"") <= _FAST_SOURCE_BYTES)
+
+    def _buffer_rewind(self, partition: int) -> None:
+        """Drop unaccepted prefetch and replay from the durable offset."""
+        assert self.consumer is not None
+        self.buffered[partition].clear()
+        self.buffer_reseek.add(partition)
+        if partition in self.gap_paused:
+            return
+        self.gap_paused.add(partition)
+        offset = self.expected_offsets.get(partition, 0)
+        try:
+            self.consumer.pause((KafkaPartition(self.config.topic_name, partition, offset),))
+        except KafkaConsumerError as error:
+            self._set_state("retrying", kafka_consumer_reason("pause", error))
+
+    def _buffer_message(self, message: KafkaMessage) -> None:
+        if message.value is not None and len(message.value) > MAX_INGEST_RECORD_BYTES:
+            message = replace(message, value=b"", rejected_size=len(message.value))
+        partition = message.partition
+        if partition in self.stopped_partitions or partition in self.buffer_reseek:
+            return
+        messages = self.buffered[partition]
+        if message.offset in messages:
+            return
+        if not self._fast_can_hold(message):
+            self._buffer_rewind(partition)
+            return
+        messages[message.offset] = message
+
+    def _fast_message(self, message: KafkaMessage) -> None:
+        if message.value is not None and len(message.value) > MAX_INGEST_RECORD_BYTES:
+            message = replace(message, value=b"", rejected_size=len(message.value))
+        partition = message.partition
+        if partition in self.stopped_partitions or partition in self.fast_retry_due:
+            return
+        expected = self.expected_offsets.get(partition)
+        if expected is None:
+            if self._fast_can_hold(message):
+                self.buffered[partition].setdefault(message.offset, message)
+            return
+        flight = self.fast_flights.get(partition)
+        if flight is not None:
+            expected = flight.messages[-1].offset + 1
+        queue = self.fast_queues.get(partition)
+        if queue:
+            expected = queue[-1].offset + 1
+        if message.offset < expected:
+            return
+        if self.sparse_seek_pending.get(partition) == message.offset:
+            self.sparse_seek_pending.pop(partition, None)
+            self.fast_sparse_deadline.pop(partition, None)
+        if message.offset > expected:
+            if self.sparse_seek_pending.get(partition) == expected:
+                # A seek may follow prefetched later offsets. Keep polling for
+                # the requested offset; a real sparse range fails at the deadline.
+                self.fast_sparse_deadline.setdefault(
+                    partition, monotonic() + _FAST_SPARSE_SEEK_SECONDS
+                )
+                return
+            if not self.buffered[partition] and not self._fast_can_hold(message):
+                self.fast_reseek.add(partition)
+                self._fast_pause(partition, expected)
+                return
+            if not self.buffered[partition]:
+                self.buffered[partition][message.offset] = message
+            if partition not in self.gap_paused:
+                self._fast_pause(partition, expected)
+                self.gap_paused.add(partition)
+            return
+        if (not self._fast_can_hold(message)
+                or (queue is not None and (len(queue) >= _FAST_QUEUE_LIMIT
+                or (queue and sum(len(item.value or b"") for item in queue)
+                    + len(message.value or b"") > _FAST_QUEUE_BYTES)))):
+            self.fast_reseek.add(partition)
+            self._fast_pause(partition, expected)
+            return
+        queue = self.fast_queues[partition]
+        if not queue:
+            self.fast_first_seen[partition] = monotonic()
+        queue.append(message)
+        if (len(queue) >= _FAST_QUEUE_LIMIT
+                or sum(len(item.value or b"") for item in queue) >= _FAST_QUEUE_BYTES):
+            self._fast_pause(partition, message.offset + 1)
+
+    def _fast_fail(self, partition: int, first: KafkaMessage, reason: str) -> None:
+        self.fast_flights.pop(partition, None)
+        self.fast_queues.pop(partition, None)
+        self.fast_first_seen.pop(partition, None)
+        self.buffered.pop(partition, None)
+        self.gap_paused.discard(partition)
+        self.fast_retry_due[partition] = (first.offset, monotonic() + self.retry_delay)
+        self._worker_instance = uuid4()
+        self._set_state("retrying", reason)
+        self._fast_pause(partition, first.offset)
+
+    def _fast_tick(self) -> None:
+        if not self.fast_mode or self.consumer is None:
+            return
+        now = monotonic()
+        for partition, deadline in tuple(self.fast_sparse_deadline.items()):
+            if now < deadline:
+                continue
+            expected = self.sparse_seek_pending.get(partition)
+            self.fast_sparse_deadline.pop(partition, None)
+            if expected is None or partition in self.stopped_partitions:
+                continue
+            if not self._topic_is_safe():
+                self.fast_sparse_deadline[partition] = monotonic() + _FAST_SPARSE_SEEK_SECONDS
+                continue
+            try:
+                low, high = self.consumer.watermarks(
+                    self.config.topic_name, partition, self.metadata_timeout
+                )
+            except KafkaConsumerError:
+                self.fast_sparse_deadline[partition] = monotonic() + _FAST_SPARSE_SEEK_SECONDS
+                continue
+            if low > expected or high <= expected:
+                # A moved low watermark requires the ordinary durable retention
+                # gap path. No available later record means absence is unproven.
+                if low > expected:
+                    self.sparse_seek_pending.pop(partition, None)
+                else:
+                    self.fast_sparse_deadline[partition] = monotonic() + _FAST_SPARSE_SEEK_SECONDS
+                continue
+            self._stop_partition(partition, "offset_missing_within_watermarks")
+            self.buffered.pop(partition, None)
+            self.fast_queues.pop(partition, None)
+            self.fast_first_seen.pop(partition, None)
+            self.sparse_seek_pending.pop(partition, None)
+            self.gap_paused.discard(partition)
+            try:
+                self.consumer.pause((KafkaPartition(self.config.topic_name, partition, expected),))
+                self.fast_paused.add(partition)
+            except KafkaConsumerError as error:
+                self._set_state("retrying", kafka_consumer_reason("pause", error))
+            if len(self.stopped_partitions) == len(self.expected_offsets):
+                self._set_state("stopped", "all_partitions_stopped")
+                self.stop_requested.set()
+                return
+        for partition, flight in tuple(self.fast_flights.items()):
+            if not flight.future.done() or now < flight.retry_at:
+                continue
+            try:
+                results = flight.future.result()
+                if len(results) != len(flight.messages):
+                    raise ProcessingSystemError("processing_batch_result_count_invalid")
+            except ProcessingConfigurationError:
+                self._set_state("stopped", "processing_configuration_invalid")
+                self.stop_requested.set()
+                return
+            except (ProcessingStorageError, ProcessingSystemError) as error:
+                reason = str(error)
+                if not reason.startswith("availability_capture_"):
+                    reason = "processing_not_durable"
+                self._fast_fail(partition, flight.messages[0], reason)
+                continue
+            except Exception:  # noqa: BLE001 -- unknown DB outcome must be retried.
+                LOGGER.exception("kafka_batch_processing_failed", extra={"source_id": str(self.config.source_id)})
+                self._fast_fail(partition, flight.messages[0], "processing_not_durable")
+                continue
+            if not self._topic_is_safe():
+                if self.state.status == "stopped":
+                    self.stop_requested.set()
+                    return
+                flight.retry_at = monotonic() + self.retry_delay
+                continue
+            last = flight.messages[-1]
+            try:
+                with span(self.timing, "kafka_commit_total"):
+                    self.consumer.commit(
+                        (KafkaPartition(last.topic, partition, last.offset + 1),),
+                        self.metadata_timeout,
+                    )
+            except KafkaConsumerError as error:
+                self._set_state("retrying", kafka_consumer_reason("commit", error))
+                flight.retry_at = monotonic() + self.retry_delay
+                continue
+            self._set_expected_offset(partition, last.offset + 1)
+            del self.fast_flights[partition]
+            self._set_state("waiting")
+            if self.timing is not None:
+                for result in results:
+                    self.timing.completed(result.outcome)
+            self._fast_resume(partition)
+        for partition, (offset, due) in tuple(self.fast_retry_due.items()):
+            if now < due:
+                continue
+            if not self._topic_is_safe():
+                if self.state.status == "stopped":
+                    self.stop_requested.set()
+                    return
+                self.fast_retry_due[partition] = (offset, monotonic() + self.retry_delay)
+                continue
+            marker = KafkaPartition(self.config.topic_name, partition, offset)
+            try:
+                self.consumer.seek(marker)
+                self.consumer.resume((marker,))
+                self.fast_paused.discard(partition)
+                self.fast_reseek.discard(partition)
+                del self.fast_retry_due[partition]
+                self._set_state("waiting")
+            except KafkaConsumerError as error:
+                self.fast_retry_due[partition] = (offset, monotonic() + self.retry_delay)
+                self._set_state("retrying", kafka_consumer_reason("position", error))
+        for partition, queue in tuple(self.fast_queues.items()):
+            if partition in self.fast_flights or partition in self.fast_retry_due or not queue:
+                continue
+            if (len(queue) < MAX_PROCESSING_BATCH
+                    and now - self.fast_first_seen[partition] < _FAST_BATCH_WAIT_SECONDS):
+                continue
+            if not self._topic_is_safe():
+                if self.state.status == "stopped":
+                    self.stop_requested.set()
+                return
+            batch: list[KafkaMessage] = []
+            total_bytes = 0
+            while queue and len(batch) < MAX_PROCESSING_BATCH:
+                size = len(queue[0].value or b"")
+                if batch and total_bytes + size > MAX_PROCESSING_BATCH_BYTES:
+                    break
+                message = queue.popleft()
+                batch.append(message)
+                total_bytes += size
+            if queue:
+                self.fast_first_seen[partition] = monotonic()
+            else:
+                del self.fast_queues[partition]
+                self.fast_first_seen.pop(partition, None)
+            assert self.fast_executor is not None
+            self.fast_flights[partition] = _BatchFlight(
+                tuple(batch), self.fast_executor.submit(self._process_batch, tuple(batch), self.config),
+            )
+            self._set_state("processing")
+            self._fast_resume(partition)
+        for partition in tuple(self.fast_paused):
+            self._fast_resume(partition)
+
+    def _record_timing_state(self) -> None:
+        if self.timing is None or monotonic() < self._next_timing_state:
+            return
+        self._next_timing_state = monotonic() + 5
+        logging.getLogger("uvicorn.error").info("ingest_worker_state %s", json.dumps({
+            "source_id": str(self.config.source_id),
+            "status": self.state.status,
+            "expected": self.expected_offsets,
+            "queues": {part: (len(queue), queue[0].offset, queue[-1].offset)
+                       for part, queue in self.fast_queues.items() if queue},
+            "flights": {part: (flight.messages[0].offset, flight.messages[-1].offset,
+                               flight.future.done()) for part, flight in self.fast_flights.items()},
+            "paused": sorted(self.fast_paused),
+            "reseek": sorted(self.fast_reseek),
+            "gap_paused": sorted(self.gap_paused),
+            "sparse_seek": self.sparse_seek_pending,
+            "buffered": {part: sorted(messages)[:3] for part, messages in self.buffered.items()},
+            "retry": sorted(self.fast_retry_due),
+        }, separators=(",", ":")))
+
+    def _fast_reset(self) -> None:
+        for flight in self.fast_flights.values():
+            try:
+                flight.future.result()
+            except Exception:  # noqa: BLE001 -- durable repeats are resolved by the next assignment.
+                pass
+        self.fast_flights.clear()
+        self.fast_queues.clear()
+        self.fast_first_seen.clear()
+        self.fast_paused.clear()
+        self.fast_reseek.clear()
+        self.fast_retry_due.clear()
+        self.fast_sparse_deadline.clear()
+        self.sparse_seek_pending.clear()
+        self.fast_mode = False
+        if self.fast_executor is not None:
+            self.fast_executor.shutdown(wait=True, cancel_futures=True)
+            self.fast_executor = None
+
     def _handle_message(self, message: KafkaMessage) -> None:
+        if message.value is not None and len(message.value) > MAX_INGEST_RECORD_BYTES:
+            message = replace(message, value=b"", rejected_size=len(message.value))
+        if self.fast_mode:
+            self._fast_message(message)
+            return
         if message.partition in self.stopped_partitions:
+            return
+        if message.partition in self.buffer_reseek:
             return
         expected = self.expected_offsets.get(message.partition)
         if (
@@ -551,12 +991,14 @@ class _SourceWorker:
         if expected is not None and message.offset == expected:
             self.sparse_seek_pending.pop(message.partition, None)
         if expected is None or message.offset > expected or message.partition in self.blocked:
-            self.buffered[message.partition][message.offset] = message
+            self._buffer_message(message)
+            if message.partition in self.buffer_reseek:
+                return
             if expected is not None and message.offset > expected and message.partition not in self.gap_paused:
                 assert self.consumer is not None
+                self.gap_paused.add(message.partition)
                 try:
                     self.consumer.pause((KafkaPartition(message.topic, message.partition, message.offset),))
-                    self.gap_paused.add(message.partition)
                 except KafkaConsumerError as error:
                     self._set_state("retrying", kafka_consumer_reason("pause", error))
             return
@@ -567,6 +1009,10 @@ class _SourceWorker:
 
     def _drain_buffered(self) -> bool:
         for partition, messages in tuple(self.buffered.items()):
+            if (self.fast_mode and (partition in self.fast_flights
+                                    or self.fast_queues.get(partition)
+                                    or partition in self.fast_retry_due)):
+                continue
             if partition in self.stopped_partitions:
                 del self.buffered[partition]
                 continue
@@ -575,6 +1021,35 @@ class _SourceWorker:
             if self.gap_retry_due.get(partition, 0) > monotonic():
                 continue
             expected = self.expected_offsets.get(partition)
+            if expected is not None:
+                for old_offset in tuple(messages):
+                    if old_offset < expected:
+                        del messages[old_offset]
+            if not messages:
+                if partition in self.gap_paused and expected is not None:
+                    if partition in self.buffer_reseek:
+                        count, size = self._fast_owned()
+                        if count >= _FAST_SOURCE_MESSAGE_LIMIT or size >= _FAST_SOURCE_BYTES:
+                            continue
+                    assert self.consumer is not None
+                    marker = KafkaPartition(self.config.topic_name, partition, expected)
+                    try:
+                        self.consumer.seek(marker)
+                        self.consumer.resume((marker,))
+                    except KafkaConsumerError as error:
+                        self._set_state("retrying", kafka_consumer_reason("position", error))
+                        self.gap_retry_due[partition] = monotonic() + self.retry_delay
+                        continue
+                    self.gap_paused.remove(partition)
+                    self.buffer_reseek.discard(partition)
+                    self.fast_paused.discard(partition)
+                    self.fast_reseek.discard(partition)
+                    self.sparse_seek_pending.pop(partition, None)
+                    self.fast_sparse_deadline.pop(partition, None)
+                    self.gap_retry_due.pop(partition, None)
+                if expected is not None or partition not in self.buffer_reseek:
+                    del self.buffered[partition]
+                continue
             if expected is not None and messages and min(messages) > expected:
                 if self.sparse_seek_pending.get(partition) == expected:
                     continue
@@ -621,12 +1096,18 @@ class _SourceWorker:
                             self._set_state("stopped", "source_configuration_changed")
                             self.stop_requested.set()
                             return False
-                    else:
-                        self.sparse_seek_pending[partition] = expected
                     self.consumer.seek(KafkaPartition(self.config.topic_name, partition, recovered))
                     if partition in self.gap_paused:
                         self.consumer.resume((KafkaPartition(self.config.topic_name, partition, recovered),))
                         self.gap_paused.remove(partition)
+                        self.fast_paused.discard(partition)
+                        self.fast_reseek.discard(partition)
+                    if low <= expected:
+                        self.sparse_seek_pending[partition] = expected
+                        if self.fast_mode:
+                            self.fast_sparse_deadline[partition] = (
+                                monotonic() + _FAST_SPARSE_SEEK_SECONDS
+                            )
                     self._set_expected_offset(partition, recovered)
                     expected = recovered
                     for old_offset in tuple(messages):
@@ -675,6 +1156,7 @@ class _SourceWorker:
                         ),
                         payload=message.value,
                         received_at=message.received_at,
+                        rejected_size=message.rejected_size,
                     )
             if result.outcome not in {
                 "stored_complete",
@@ -757,6 +1239,9 @@ class _SourceWorker:
                         self.stop_requested.wait(self.retry_delay)
                         continue
                     next_identity_check = monotonic() + max(self.poll_timeout, self.retry_delay, 1)
+                self._fast_tick()
+                if self.stop_requested.is_set():
+                    return
                 self._retry_blocked()
                 if not self._drain_buffered():
                     if self.state.status == "stopped":
@@ -764,6 +1249,8 @@ class _SourceWorker:
                     self.stop_requested.wait(self.retry_delay)
                     continue
                 if pending_assignment is not None and monotonic() >= assignment_retry_at:
+                    if self.fast_mode:
+                        self._fast_reset()
                     if self._assign(pending_assignment):
                         pending_assignment = None
                     elif not self.stop_requested.is_set():
@@ -774,15 +1261,21 @@ class _SourceWorker:
                 if pending_assignment is not None and not self.expected_offsets:
                     self.stop_requested.wait(self.retry_delay)
                     continue
+                self._maybe_enable_fast()
                 try:
-                    event = self.consumer.poll(self.poll_timeout)
+                    timeout = min(self.poll_timeout, _FAST_POLL_SECONDS) if (
+                        self.fast_queues or self.fast_flights or self.fast_retry_due
+                    ) else self.poll_timeout
+                    event = self.consumer.poll(timeout)
                 except KafkaConsumerError as error:
                     self._set_state("retrying", kafka_consumer_reason("poll", error))
+                    self.fast_sparse_deadline.clear()
                     self.stop_requested.wait(self.retry_delay)
                     continue
                 if event is None:
                     if self.timing is not None:
                         self.timing.flush()
+                        self._record_timing_state()
                     if monotonic() >= self._next_checkpoint:
                         self._next_checkpoint = monotonic() + 5
                         self._record_checkpoint()
@@ -792,10 +1285,12 @@ class _SourceWorker:
                     assignment_retry_at = monotonic()
                 elif isinstance(event, KafkaRevocation):
                     self._worker_instance = uuid4()
+                    self._fast_reset()
                     self.blocked.clear()
                     self.buffered.clear()
                     self._clear_expected_offsets()
                     self.gap_paused.clear()
+                    self.buffer_reseek.clear()
                     self.gap_retry_due.clear()
                     self.sparse_seek_pending.clear()
                     try:
@@ -804,12 +1299,12 @@ class _SourceWorker:
                         self._set_state("retrying", kafka_consumer_reason("revoke", error))
                     self._set_state("waiting")
                 elif isinstance(event, KafkaMessage) and event.topic == self.config.topic_name:
-                    if self._topic_is_safe():
+                    if self.fast_mode or self._topic_is_safe():
                         self._handle_message(event)
                     elif self.state.status == "stopped":
                         return
                     else:
-                        self.buffered[event.partition][event.offset] = event
+                        self._buffer_message(event)
         except Exception:
             self._record_processing_stop()
             LOGGER.exception(
@@ -818,6 +1313,7 @@ class _SourceWorker:
             )
             self._set_state("stopped", "consumer_runtime_failure")
         finally:
+            self._fast_reset()
             if self.timing is not None:
                 self.timing.flush(force=True)
             self._record_processing_stop()

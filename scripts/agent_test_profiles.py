@@ -41,6 +41,8 @@ ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ["docker", "compose", "-f", str(ROOT / "docker-compose.yml")]
 NPM = "npm.cmd" if os.name == "nt" else "npm"
 INGEST_MATRIX_CASES = ("single10", "single30", "triple10", "mixed") * 2
+INGEST_THROUGHPUT_CASES = ("single350", "triple350", "mixed350", "single350")
+INGEST_MATRIX_SELECTORS = {"all", "throughput-all"}
 BUILDKIT_IMAGE = "moby/buildkit:buildx-stable-1"
 BUILDKIT_PULL_ATTEMPTS = 3
 BUILDKIT_PULL_TIMEOUT_SECONDS = 240
@@ -451,15 +453,16 @@ def verify_ingest_matrix_volumes(volumes: set[str], project: str,
 
 
 def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run: Path,
-                      before: dict, services: list[str]) -> None:
-    """Run eight fresh-data measurements with one build and identical images."""
+                      before: dict, services: list[str],
+                      cases: tuple[str, ...] = INGEST_MATRIX_CASES) -> None:
+    """Run fresh-data measurements with one build and identical images."""
     from ingest_baseline import _is_drained, _version_metadata, run_ingest_baseline
 
     volumes = ingest_matrix_volume_names(compose, project, env)
     verify_ingest_matrix_volumes(volumes, project, env, before)
     baseline_identity = None
     results = []
-    for index, case in enumerate(INGEST_MATRIX_CASES, start=1):
+    for index, case in enumerate(cases, start=1):
         if index > 1:
             reset_ingest_matrix_stand(compose, project, env, run, before, volumes)
             check_config(compose, project, env, run)
@@ -475,7 +478,7 @@ def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run
         case_run = run / f"ingest-case-{index:02d}-{case}"
         case_run.mkdir(exist_ok=False)
         case_env = {**env, "TEMP": str(case_run), "TMP": str(case_run), "TMPDIR": str(case_run)}
-        print(f"Ingest matrix case {index}/8: {case}", flush=True)
+        print(f"Ingest matrix case {index}/{len(cases)}: {case}", flush=True)
         report = run_ingest_baseline(compose, project, case_env, case_run, command, case, False)
         identity = ingest_matrix_identity(report["versions_and_limits"])
         if baseline_identity is None:
@@ -490,8 +493,10 @@ def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run
             for name, state in reconciliation.items()}
         unexplained = sum(item["unexplained_residual"] for item in residual.values())
         fully_drained = _is_drained(reconciliation) if reconciliation else False
+        throughput = case in INGEST_THROUGHPUT_CASES
         comparable = (report["status"] == "measured" and report.get("input_profile_valid") is True
-                      and api_errors == 0 and unexplained == 0 and fully_drained)
+                      and api_errors == 0 and unexplained == 0
+                      and (throughput or fully_drained))
         results.append({"index": index, "case": case, "status": report["status"],
                         "input_profile_valid": report.get("input_profile_valid"),
                         "api_observation_error_count": api_errors,
@@ -1909,7 +1914,8 @@ def main() -> None:
     parser.add_argument("--aggregate-performance", action="store_true", help="Measure controlled aggregate load using the same isolated smoke services")
     parser.add_argument("--aggregate-performance-group", choices=("baseline-through-20", "shared-30", "distributed-30"),
         help="Select one approved aggregate load group; each isolated profile retains its 1200-second budget")
-    parser.add_argument("--ingest-baseline", choices=("single10", "single30", "triple10", "mixed", "restart", "all"),
+    parser.add_argument("--ingest-baseline", choices=("single10", "single30", "triple10", "mixed", "restart", "all",
+                                                      "single350", "triple350", "mixed350", "throughput-all"),
         help="Measure one TASK-46 ingest case or all eight fresh-data baseline measurements")
     parser.add_argument("--ingest-detailed", action="store_true",
         help="Enable opt-in consumer phase timing for an ingest baseline case")
@@ -1940,10 +1946,10 @@ def main() -> None:
         parser.error("--ingest-baseline requires end-to-end")
     if args.ingest_detailed and not args.ingest_baseline:
         parser.error("--ingest-detailed requires --ingest-baseline")
-    if args.ingest_detailed and args.ingest_baseline == "all":
+    if args.ingest_detailed and args.ingest_baseline in INGEST_MATRIX_SELECTORS:
         parser.error("--ingest-detailed requires one selected baseline case")
     if args.ingest_run_dir or args.ingest_keep_run:
-        if args.profile != "end-to-end" or args.ingest_baseline != "all":
+        if args.profile != "end-to-end" or args.ingest_baseline not in INGEST_MATRIX_SELECTORS:
             parser.error("--ingest-run-dir and --ingest-keep-run require end-to-end --ingest-baseline all")
         if not args.ingest_run_dir or not args.ingest_keep_run:
             parser.error("--ingest-run-dir and --ingest-keep-run must be used together")
@@ -2043,19 +2049,19 @@ def main() -> None:
         print(f"Addresses: PostgreSQL={env['POSTGRES_BIND']}, Kafka={env['KAFKA_TEST_BOOTSTRAP_SERVERS']}, proxy={env.get('HTTPS_BIND', env['PROXY_BIND'])}", flush=True)
         print("Secret variables: POSTGRES_PASSWORD_FILE, KAFKA_ADMIN_PASSWORD_FILE, KAFKA_READER_PASSWORD_FILE, AGENT_CREDENTIALS_KEY_FILE", flush=True)
         check_config(compose, project, env, run)
-        if args.ingest_baseline == "all":
+        if args.ingest_baseline in INGEST_MATRIX_SELECTORS:
             volumes = ingest_matrix_volume_names(compose, project, env)
         if args.check_only:
             print("Resolved Compose config passed isolated-resource checks", flush=True)
             successful = True
             return
-        if args.ingest_baseline == "all":
+        if args.ingest_baseline in INGEST_MATRIX_SELECTORS:
             assert_ingest_matrix_project_absent(project, env, volumes)
             if any(entry.split(" ", 1)[1].startswith(f"{project}-") for entry in before["images"]):
                 raise RuntimeError("Ingest matrix project images existed before this run")
             matrix_ownership_verified = True
         if args.rcf or args.wal or args.profile in {"kafka-integration", "smoke-development", "smoke-production", "end-to-end", "external-end-to-end"}:
-            if args.ingest_baseline == "all":
+            if args.ingest_baseline in INGEST_MATRIX_SELECTORS:
                 pull_buildkit_for_ingest_matrix(env)
             builder = project + "_builder"
             command(["docker", "buildx", "create", "--name", builder, "--driver", "docker-container",
@@ -2118,7 +2124,7 @@ def main() -> None:
                 services.append("frontend")
             command([*compose, "up", "--build", "-d", *(services if args.browser_only or args.aggregate_only or args.aggregate_performance else [] if args.profile.startswith("smoke-") else services)], env=env)
             command([*compose, "up", "-d", "--wait",
-                     *(["--no-build"] if args.ingest_baseline == "all" else []), *services], env=env)
+                     *(["--no-build"] if args.ingest_baseline in INGEST_MATRIX_SELECTORS else []), *services], env=env)
             if args.aggregate_performance:
                 from aggregate_performance import run_aggregate_performance
                 smoke_http(env, production)
@@ -2163,8 +2169,10 @@ def main() -> None:
             smoke_http(env, production)
             if args.ingest_baseline:
                 from ingest_baseline import run_ingest_baseline
-                if args.ingest_baseline == "all":
-                    run_ingest_matrix(compose, project, env, run, before, services)
+                if args.ingest_baseline in INGEST_MATRIX_SELECTORS:
+                    cases = (INGEST_THROUGHPUT_CASES if args.ingest_baseline == "throughput-all"
+                             else INGEST_MATRIX_CASES)
+                    run_ingest_matrix(compose, project, env, run, before, services, cases)
                 else:
                     run_ingest_baseline(compose, project, env, run, command,
                                         args.ingest_baseline, args.ingest_detailed)
@@ -2244,8 +2252,8 @@ def main() -> None:
             try:
                 agent_cleanup_error = None
                 if (compose and project and not args.check_only
-                        and (args.ingest_baseline != "all" or matrix_ownership_verified)):
-                    if args.ingest_baseline == "all":
+                        and (args.ingest_baseline not in INGEST_MATRIX_SELECTORS or matrix_ownership_verified)):
+                    if args.ingest_baseline in INGEST_MATRIX_SELECTORS:
                         try:
                             remove_owned_ingest_agents(project, env)
                         except (RuntimeError, ValueError) as exc:
@@ -2271,7 +2279,7 @@ def main() -> None:
                 remove_new_images(before, env, project or "", args.profile, owned_builder_images)
                 after = inventory(env)
                 (run / "docker-after.json").write_text(json.dumps(after, indent=2), encoding="utf-8")
-                if project and (args.ingest_baseline != "all" or matrix_ownership_verified):
+                if project and (args.ingest_baseline not in INGEST_MATRIX_SELECTORS or matrix_ownership_verified):
                     residual = command(["docker", "ps", "-a", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.ID}}"], env=env, capture=True).strip()
                     volumes = command(["docker", "volume", "ls", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Name}}"], env=env, capture=True).strip()
                     networks = command(["docker", "network", "ls", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Name}}"], env=env, capture=True).strip()

@@ -21,6 +21,7 @@ from app.kafka import (
     KafkaConnectionConfig,
     KafkaConsumerError,
     KafkaMessage,
+    MAX_INGEST_RECORD_BYTES,
     KafkaMetadata,
     KafkaPartition,
     KafkaRevocation,
@@ -44,7 +45,7 @@ from app.repositories.sqlalchemy.connections import (
 )
 from app.schemas.connections import SourcePatch
 from app.services.implementations.connections import SourceServiceImpl
-from app.services.implementations.consumers import KafkaSourceSupervisor
+from app.services.implementations.consumers import KafkaSourceSupervisor, _SourceWorker
 from app.services.implementations.processing import (
     DurableProcessingServiceImpl,
     ProcessingStorageError,
@@ -1370,6 +1371,26 @@ def test_adapter_preserves_message_when_assignment_callback_shares_poll() -> Non
     assert event.value == b"payload"
 
 
+def test_adapter_seek_and_revoke_discard_only_stale_prefetched_messages() -> None:
+    class Client:
+        def seek(self, partition):
+            self.sought = partition
+
+        def assign(self, partitions):
+            assert partitions == []
+
+    consumer = ConfluentKafkaConsumer(Client())
+    consumer.messages.extend([
+        KafkaMessage("events", 0, 7, b"old", RECEIVED_AT),
+        KafkaMessage("events", 1, 3, b"other", RECEIVED_AT),
+        KafkaMessage("events", 0, 8, b"old", RECEIVED_AT),
+    ])
+    consumer.seek(KafkaPartition("events", 0, 5))
+    assert [(message.partition, message.offset) for message in consumer.messages] == [(1, 3)]
+    consumer.unassign()
+    assert list(consumer.messages) == []
+
+
 def test_adapter_commit_wait_obeys_deadline_and_checks_callback() -> None:
     class Client:
         def commit(self, *, offsets, asynchronous):
@@ -1416,6 +1437,140 @@ def test_adapter_commit_wait_obeys_deadline_and_checks_callback() -> None:
     with pytest.raises(KafkaConsumerError) as error:
         rejected.commit((KafkaPartition("events", 0, 11),), 0.2)
     assert error.value.kind == "unavailable"
+
+
+@pytest.mark.parametrize("payload_size", [16, 10 * 1024])
+def test_adapter_commit_wait_bounds_prefetch_and_replays_each_partition(payload_size):
+    from confluent_kafka import KafkaError
+
+    class Message:
+        def __init__(self, partition, offset):
+            self._partition = partition
+            self._offset = offset
+
+        def error(self):
+            return None
+
+        def topic(self):
+            return "events"
+
+        def partition(self):
+            return self._partition
+
+        def offset(self):
+            return self._offset
+
+        def value(self):
+            return b"x" * payload_size
+
+    class Client:
+        def __init__(self):
+            self.next_offsets = {0: 0, 1: 0}
+            self.commit_count = 0
+            self.seeks = []
+
+        def commit(self, *, offsets, asynchronous):
+            assert asynchronous
+            self.offsets = offsets
+            self.commit_count += 1
+            self.delivered_during_commit = 0
+
+        def poll(self, timeout):
+            if self.commit_count == 2 and self.delivered_during_commit == 0:
+                self.delivered_during_commit += 1
+                self.consumer._on_commit(None, self.offsets)
+                return None
+            if self.commit_count == 1 and self.delivered_during_commit == 300:
+                self.delivered_during_commit += 1
+                self.consumer._on_commit(KafkaError(KafkaError._ALL_BROKERS_DOWN), [])
+                return None
+            for partition in (0, 1):
+                if self.next_offsets[partition] < 150:
+                    offset = self.next_offsets[partition]
+                    self.next_offsets[partition] += 1
+                    if self.commit_count == 1:
+                        self.delivered_during_commit += 1
+                    return Message(partition, offset)
+            return None
+
+        def seek(self, partition):
+            self.seeks.append((partition.partition, partition.offset))
+            self.next_offsets[partition.partition] = partition.offset
+
+    client = Client()
+    adapter = ConfluentKafkaConsumer(client)
+    adapter.assigned = True
+    client.consumer = adapter
+    with pytest.raises(KafkaConsumerError, match="unavailable"):
+        adapter.commit((KafkaPartition("events", 0, 1),), 2)
+    assert len(adapter.messages) <= 64
+    assert sum(len(item.value or b"") for item in adapter.messages) <= 512 * 1024
+    assert len(client.seeks) == 2
+    adapter.commit((KafkaPartition("events", 0, 1),), 2)
+    delivered = [adapter.poll(0.01) for _ in range(300)]
+    assert all(isinstance(item, KafkaMessage) for item in delivered)
+    assert [item.offset for item in delivered if item.partition == 0] == list(range(150))
+    assert [item.offset for item in delivered if item.partition == 1] == list(range(150))
+
+
+def test_adapter_large_record_is_replayed_or_durably_rejected():
+    class Message:
+        def __init__(self, offset, size):
+            self._offset = offset
+            self._size = size
+
+        def error(self):
+            return None
+
+        def topic(self):
+            return "events"
+
+        def partition(self):
+            return 0
+
+        def offset(self):
+            return self._offset
+
+        def value(self):
+            return b"x" * self._size
+
+    class Client:
+        def __init__(self):
+            self.offset = 0
+            self.seeks = []
+
+        def commit(self, *, offsets, asynchronous):
+            self.offsets = offsets
+
+        def poll(self, timeout):
+            if self.offset == 2 and not self.acknowledged:
+                self.acknowledged = True
+                self.consumer._on_commit(None, self.offsets)
+                return None
+            if self.offset < 2:
+                offset = self.offset
+                self.offset += 1
+                return Message(offset, (600 * 1024, MAX_INGEST_RECORD_BYTES + 1)[offset])
+            return None
+
+        def seek(self, partition):
+            self.seeks.append(partition.offset)
+            self.offset = partition.offset
+
+    at_limit = ConfluentKafkaConsumer._message(Message(0, MAX_INGEST_RECORD_BYTES))
+    assert len(at_limit.value) == MAX_INGEST_RECORD_BYTES
+    assert at_limit.rejected_size is None
+    client = Client()
+    client.acknowledged = False
+    adapter = ConfluentKafkaConsumer(client)
+    adapter.assigned = True
+    client.consumer = adapter
+    adapter.commit((KafkaPartition("events", 0, 0),), 1)
+    assert list(adapter.messages) == []
+    assert client.seeks == [0]
+    first, second = adapter.poll(0.01), adapter.poll(0.01)
+    assert len(first.value) == 600 * 1024 and first.rejected_size is None
+    assert second.value == b"" and second.rejected_size == MAX_INGEST_RECORD_BYTES + 1
 
 
 @pytest.mark.parametrize(
@@ -1870,3 +2025,811 @@ def test_failure_in_one_source_does_not_block_another_source(
                 ProcessedKafkaRecord.source_id == healthy_source_id
             )
         ) is not None
+
+
+class _BatchMetadata:
+    def __init__(self, partitions=1):
+        self.partitions = partitions
+        self.identity = "topic-id"
+
+    def metadata(self, config, timeout):
+        return KafkaMetadata(
+            broker_count=1,
+            topics=(KafkaTopic("events", self.partitions, self.identity),),
+            latency_ms=1,
+            cluster_identity=config.bootstrap_servers[0],
+        )
+
+
+def _batch_messages(partition, count=32):
+    return [KafkaMessage(
+        "events", partition, offset,
+        b'{"timestamp":"2026-03-02T11:59:00Z","log":"ok batch"}', RECEIVED_AT,
+    ) for offset in range(count)]
+
+
+def test_high_lag_batches_commit_each_partition_after_its_durable_prefix(
+    consumer_database, clean_consumer_data, monkeypatch,
+):
+    _, source_id = _source(consumer_database)
+    consumer = FakeConsumer([
+        KafkaAssignment("events", (0, 1, 2)),
+        *_batch_messages(0), *_batch_messages(1), *_batch_messages(2),
+    ], high=1000)
+    original = DurableProcessingServiceImpl.process_batch
+
+    def slow_first_partition(service, source, records):
+        if records[0].coordinates.partition == 0:
+            sleep(2)
+        return original(service, source, records)
+
+    monkeypatch.setattr(DurableProcessingServiceImpl, "process_batch", slow_first_partition)
+    supervisor = _supervisor(consumer_database, consumer, _BatchMetadata(3))
+    supervisor.start()
+    try:
+        _wait(lambda: consumer.committed_offsets == {0: 32, 1: 32, 2: 32}, timeout=20)
+    finally:
+        assert supervisor.stop()
+    completed = [item for item in consumer.commits if item[0].offset > 0]
+    assert completed[0][0].partition != 0
+    assert sorted((item[0].partition, item[0].offset) for item in completed) == [
+        (0, 32), (1, 32), (2, 32),
+    ]
+    with consumer_database.session_factory() as session:
+        rows = list(session.scalars(select(ProcessedKafkaRecord).where(
+            ProcessedKafkaRecord.source_id == source_id
+        )))
+        assert len(rows) == 96
+        assert all({row.kafka_offset for row in rows if row.kafka_partition == part}
+                   == set(range(32)) for part in (0, 1, 2))
+
+
+def test_high_lag_unknown_kafka_commit_retries_without_duplicate_events(
+    consumer_database, clean_consumer_data,
+):
+    _, source_id = _source(consumer_database)
+    class BatchCommitFailsOnce(FakeConsumer):
+        failed_batch = False
+
+        def commit(self, offsets, timeout):
+            if offsets[0].offset > 0 and not self.failed_batch:
+                self.failed_batch = True
+                self.commits.append(offsets)
+                raise KafkaConsumerError("commit_failed")
+            return super().commit(offsets, timeout)
+
+    consumer = BatchCommitFailsOnce([
+        KafkaAssignment("events", (0,)), *_batch_messages(0),
+    ], high=1000)
+    supervisor = _supervisor(consumer_database, consumer, _BatchMetadata())
+    supervisor.start()
+    try:
+        _wait(lambda: consumer.committed_offsets.get(0) == 32, timeout=20)
+    finally:
+        assert supervisor.stop()
+    assert [item[0].offset for item in consumer.commits] == [0, 32, 32]
+    with consumer_database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(ProcessedKafkaRecord).where(
+            ProcessedKafkaRecord.source_id == source_id
+        )) == 32
+        assert session.scalar(select(func.count()).select_from(ParsedLog).where(
+            ParsedLog.source_id == source_id
+        )) == 32
+
+
+def test_topic_recreated_during_batch_prevents_kafka_commit(
+    consumer_database, clean_consumer_data, monkeypatch,
+):
+    _, source_id = _source(consumer_database)
+    metadata = _BatchMetadata()
+    consumer = FakeConsumer([
+        KafkaAssignment("events", (0,)), *_batch_messages(0),
+    ], high=1000)
+    original = DurableProcessingServiceImpl.process_batch
+
+    def switch_after_durable_batch(service, source, records):
+        result = original(service, source, records)
+        metadata.identity = "recreated-topic-id"
+        return result
+
+    monkeypatch.setattr(DurableProcessingServiceImpl, "process_batch", switch_after_durable_batch)
+    supervisor = _supervisor(consumer_database, consumer, metadata)
+    supervisor.start()
+    try:
+        _wait(lambda: consumer.closed, timeout=20)
+    finally:
+        assert supervisor.stop()
+    assert [item[0].offset for item in consumer.commits] == [0]
+    assert consumer.committed_offsets == {0: 0}
+
+
+def test_rebalance_discards_unconfirmed_batch_and_replays_once(
+    consumer_database, clean_consumer_data,
+):
+    _, source_id = _source(consumer_database)
+    consumer = FakeConsumer([
+        KafkaAssignment("events", (0,)), *_batch_messages(0),
+        KafkaRevocation("events", (0,)),
+        KafkaAssignment("events", (0,)), *_batch_messages(0),
+    ], high=1000)
+    supervisor = _supervisor(consumer_database, consumer, _BatchMetadata())
+    supervisor.start()
+    try:
+        _wait(lambda: consumer.committed_offsets.get(0) == 32, timeout=20)
+    finally:
+        assert supervisor.stop()
+    assert consumer.unassigned >= 1
+    with consumer_database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(ProcessedKafkaRecord).where(
+            ProcessedKafkaRecord.source_id == source_id
+        )) == 32
+
+
+def test_shutdown_with_pending_batch_never_confirms_unfinished_work(
+    consumer_database, clean_consumer_data, monkeypatch,
+):
+    _source(consumer_database)
+    entered = threading.Event()
+    release = threading.Event()
+    original = DurableProcessingServiceImpl.process_batch
+
+    def held_batch(service, source, records):
+        entered.set()
+        assert release.wait(5)
+        return original(service, source, records)
+
+    monkeypatch.setattr(DurableProcessingServiceImpl, "process_batch", held_batch)
+    consumer = FakeConsumer([
+        KafkaAssignment("events", (0,)), *_batch_messages(0),
+    ], high=1000)
+    supervisor = _supervisor(consumer_database, consumer, _BatchMetadata())
+    supervisor.start()
+    try:
+        _wait(entered.is_set, timeout=10)
+        stopped = []
+        thread = threading.Thread(target=lambda: stopped.append(supervisor.stop()))
+        thread.start()
+        sleep(0.05)
+        release.set()
+        thread.join(10)
+        assert stopped == [True]
+    finally:
+        release.set()
+        if not supervisor._stop.is_set():
+            supervisor.stop()
+    assert [item[0].offset for item in consumer.commits] == [0]
+
+
+class _PausedPrefetchConsumer(FakeConsumer):
+    def __init__(self, events, **kwargs):
+        super().__init__(events, **kwargs)
+        self.paused_partitions = set()
+
+    def pause(self, partitions):
+        super().pause(partitions)
+        self.paused_partitions.update(item.partition for item in partitions)
+
+    def resume(self, partitions):
+        self.paused_partitions.difference_update(item.partition for item in partitions)
+        super().resume(partitions)
+
+    def poll(self, timeout):
+        with self.lock:
+            paused = bool(self.events and isinstance(self.events[0], KafkaMessage)
+                          and self.events[0].partition in self.paused_partitions)
+        if paused:
+            sleep(min(timeout, 0.005))
+            return None
+        return super().poll(timeout)
+
+
+def test_buffered_offset_behind_durable_prefix_releases_paused_partition():
+    from types import SimpleNamespace
+
+    config = SimpleNamespace(source_id=uuid4(), topic_name="events")
+    worker = _SourceWorker(config, None, None, None, None, 1, 0.02, 0.02)
+    consumer = FakeConsumer([])
+    worker.consumer = consumer
+    worker.fast_mode = True
+    worker.expected_offsets[0] = 196
+    worker.buffered[0][99] = KafkaMessage("events", 0, 99, b"stale", RECEIVED_AT)
+    worker.gap_paused.add(0)
+    worker.fast_paused.add(0)
+
+    assert worker._drain_buffered()
+    assert worker.buffered == {}
+    assert worker.gap_paused == set()
+    assert worker.fast_paused == set()
+    assert consumer.seeks == [KafkaPartition("events", 0, 196)]
+    assert consumer.resumed == [(KafkaPartition("events", 0, 196),)]
+
+
+def test_capacity_resume_seeks_only_after_discarded_message():
+    from types import SimpleNamespace
+
+    config = SimpleNamespace(source_id=uuid4(), topic_name="events")
+    worker = _SourceWorker(config, None, None, None, None, 1, 0.02, 0.02)
+    consumer = FakeConsumer([])
+    worker.consumer = consumer
+    worker.expected_offsets[0] = 32
+    worker.fast_queues[0].extend(KafkaMessage("events", 0, offset, b"ok", RECEIVED_AT)
+                                  for offset in range(32, 64))
+
+    worker.fast_paused.add(0)
+    worker._fast_resume(0)
+    assert consumer.seeks == []
+    assert consumer.resumed == [(KafkaPartition("events", 0, 64),)]
+
+    worker.fast_paused.add(0)
+    worker.fast_reseek.add(0)
+    worker._fast_resume(0)
+    assert consumer.seeks == [KafkaPartition("events", 0, 64)]
+    assert worker.fast_reseek == set()
+
+
+def test_batch_sparse_seek_ignores_stale_prefetch_then_reads_expected_offset(
+    consumer_database, clean_consumer_data,
+):
+    _, source_id = _source(consumer_database)
+    consumer = _PausedPrefetchConsumer([
+        KafkaAssignment("events", (0,)), *_batch_messages(0),
+        KafkaMessage("events", 0, 33, b"stale", RECEIVED_AT),
+    ], high=1000, resume_events=[
+        KafkaMessage("events", 0, 33, b"stale", RECEIVED_AT),
+        KafkaMessage("events", 0, 32,
+                     b'{"timestamp":"2026-03-02T11:59:00Z","log":"ok recovered"}', RECEIVED_AT),
+    ])
+    supervisor = _supervisor(consumer_database, consumer, _BatchMetadata())
+    supervisor.start()
+    try:
+        _wait(lambda: consumer.committed_offsets.get(0) == 34, timeout=20)
+    finally:
+        assert supervisor.stop()
+    with consumer_database.session_factory() as session:
+        rows = list(session.scalars(select(ProcessedKafkaRecord).where(
+            ProcessedKafkaRecord.source_id == source_id
+        )))
+        assert {row.kafka_offset for row in rows} == set(range(34))
+
+
+def test_batch_sparse_seek_stops_real_missing_offset_after_bound(
+    consumer_database, clean_consumer_data, monkeypatch,
+):
+    monkeypatch.setattr("app.services.implementations.consumers._FAST_SPARSE_SEEK_SECONDS", 0.1)
+    _, source_id = _source(consumer_database)
+    consumer = _PausedPrefetchConsumer([
+        KafkaAssignment("events", (0,)), *_batch_messages(0),
+        KafkaMessage("events", 0, 33, b"stale", RECEIVED_AT),
+    ], high=1000, resume_events=[KafkaMessage("events", 0, 33, b"stale", RECEIVED_AT)])
+    supervisor = _supervisor(consumer_database, consumer, _BatchMetadata())
+    supervisor.start()
+    try:
+        _wait(lambda: bool(supervisor.diagnostic_snapshots().get(source_id, (None, (), (), False))[1]), timeout=20)
+    finally:
+        assert supervisor.stop()
+    assert consumer.committed_offsets == {0: 32}
+    with consumer_database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(ProcessedKafkaRecord).where(
+            ProcessedKafkaRecord.source_id == source_id
+        )) == 32
+
+
+@pytest.mark.parametrize("failure", ["seek", "resume"])
+def test_batch_sparse_recovery_retries_transient_position_error_without_false_gap(failure):
+    from types import SimpleNamespace
+
+    class UnstableConsumer(FakeConsumer):
+        remaining = 1
+        unavailable = False
+
+        def seek(self, partition):
+            self.seeks.append(partition)
+            if failure == "seek" and self.remaining:
+                self.remaining -= 1
+                raise KafkaConsumerError("unavailable")
+
+        def resume(self, partitions):
+            self.resumed.append(partitions)
+            if failure == "resume" and self.remaining:
+                self.remaining -= 1
+                raise KafkaConsumerError("unavailable")
+
+        def watermarks(self, topic, partition, timeout):
+            if self.unavailable:
+                raise KafkaConsumerError("unavailable")
+            return 0, 100
+
+    config = SimpleNamespace(source_id=uuid4(), connection_id=uuid4(),
+                             kafka_topic_identity="topic-id", topic_name="events")
+    worker = _SourceWorker(config, None, None, None, None, 1, 0.01, 0.01)
+    consumer = UnstableConsumer([])
+    worker.consumer = consumer
+    worker.fast_mode = True
+    worker.expected_offsets[0] = 0
+    worker.buffered[0][1] = KafkaMessage("events", 0, 1, b"later", RECEIVED_AT)
+    worker.gap_paused.add(0)
+    worker.fast_paused.add(0)
+    worker._repository = lambda callback: callback(SimpleNamespace(known_gap_end=lambda *args: None), None)
+    worker._topic_is_safe = lambda **kwargs: True
+
+    assert worker._drain_buffered()
+    assert worker.sparse_seek_pending == {}
+    assert worker.fast_sparse_deadline == {}
+    worker.gap_retry_due[0] = 0
+    assert worker._drain_buffered()
+    assert len(consumer.seeks) == 2
+    assert worker.sparse_seek_pending == {0: 0}
+    assert 0 in worker.fast_sparse_deadline
+
+    worker._fast_message(KafkaMessage("events", 0, 1, b"later", RECEIVED_AT))
+    assert 0 in worker.fast_sparse_deadline
+    consumer.unavailable = True
+    worker.fast_sparse_deadline[0] = monotonic() - 1
+    worker._fast_tick()
+    assert worker.stopped_partitions == {}
+    assert worker.fast_sparse_deadline[0] > monotonic()
+    worker._fast_message(KafkaMessage("events", 0, 0, b"expected", RECEIVED_AT))
+    assert worker.sparse_seek_pending == {}
+    assert worker.fast_sparse_deadline == {}
+    assert [item.offset for item in worker.fast_queues[0]] == [0]
+
+
+def test_batch_input_queue_limits_count_bytes_and_large_record():
+    from types import SimpleNamespace
+
+    config = SimpleNamespace(source_id=uuid4(), topic_name="events")
+    worker = _SourceWorker(config, None, None, None, None, 1, 0.01, 0.01)
+    consumer = FakeConsumer([])
+    worker.consumer = consumer
+    worker.fast_mode = True
+    worker.expected_offsets[0] = 0
+    for offset in range(129):
+        worker._fast_message(KafkaMessage("events", 0, offset, b"x", RECEIVED_AT))
+    assert len(worker.fast_queues[0]) == 128
+    assert 0 in worker.fast_reseek
+    assert 0 in worker.fast_paused
+
+    other = _SourceWorker(config, None, None, None, None, 1, 0.01, 0.01)
+    other.consumer = FakeConsumer([])
+    other.fast_mode = True
+    other.expected_offsets[0] = 0
+    other._fast_message(KafkaMessage("events", 0, 0, b"x" * (600 * 1024), RECEIVED_AT))
+    other._fast_message(KafkaMessage("events", 0, 1, b"x" * (600 * 1024), RECEIVED_AT))
+    assert len(other.fast_queues[0]) == 1
+    assert sum(len(item.value or b"") for item in other.fast_queues[0]) <= 1024 * 1024
+    assert 0 in other.fast_reseek
+    oversized = KafkaMessage("events", 0, 1, b"x" * (MAX_INGEST_RECORD_BYTES + 1), RECEIVED_AT)
+    third = _SourceWorker(config, None, None, None, None, 1, 0.01, 0.01)
+    third.consumer = FakeConsumer([])
+    third.fast_mode = True
+    third.expected_offsets[0] = 1
+    third._fast_message(oversized)
+    assert third.fast_queues[0][0].value == b""
+    assert third.fast_queues[0][0].rejected_size == MAX_INGEST_RECORD_BYTES + 1
+
+    many = _SourceWorker(config, None, None, None, None, 1, 0.01, 0.01)
+    many.consumer = FakeConsumer([])
+    many.fast_mode = True
+    many.expected_offsets.update({partition: 0 for partition in range(10)})
+    for partition in range(10):
+        for offset in range(64):
+            many._fast_message(KafkaMessage("events", partition, offset, b"x", RECEIVED_AT))
+    many._fast_message(KafkaMessage("events", 0, 64, b"x", RECEIVED_AT))
+    assert many._fast_owned() == (640, 640)
+    assert 0 in many.fast_reseek
+
+    byte_limited = _SourceWorker(config, None, None, None, None, 1, 0.01, 0.01)
+    byte_limited.consumer = FakeConsumer([])
+    byte_limited.fast_mode = True
+    byte_limited.expected_offsets.update({partition: 0 for partition in range(9)})
+    for partition in range(9):
+        byte_limited._fast_message(KafkaMessage(
+            "events", partition, 0, b"x" * MAX_INGEST_RECORD_BYTES, RECEIVED_AT,
+        ))
+    assert byte_limited._fast_owned() == (8, 8 * MAX_INGEST_RECORD_BYTES)
+    assert 8 in byte_limited.fast_reseek
+
+
+def test_failed_capacity_pause_replays_last_offset_without_new_input(
+    consumer_database, clean_consumer_data, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("app.services.implementations.consumers._FAST_BATCH_WAIT_SECONDS", 0.01)
+    connection_id, source_id = _source(consumer_database)
+    records = _batch_messages(0, 129)
+
+    class PauseFailsOnce(FakeConsumer):
+        failed = False
+
+        def pause(self, partitions):
+            if not self.failed:
+                self.failed = True
+                raise KafkaConsumerError("temporary_pause_failure")
+            super().pause(partitions)
+
+        def seek(self, partition):
+            super().seek(partition)
+            with self.lock:
+                self.events = [records[partition.offset]]
+
+    consumer = PauseFailsOnce([])
+    config = SimpleNamespace(source_id=source_id, connection_id=connection_id,
+                             kafka_topic_identity="topic-id", topic_name="events")
+    worker = _SourceWorker(config, consumer_database.session_factory,
+                           NormalizationEngine(PackagedEcsCatalog.load()),
+                           None, None, 1, 0.01, 0.01)
+    worker.consumer = consumer
+    worker.fast_mode = True
+    worker.expected_offsets[0] = 0
+    worker._topic_is_safe = lambda **kwargs: True
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as worker.fast_executor:
+        for message in records:
+            worker._fast_message(message)
+        assert [item.offset for item in worker.fast_queues[0]] == list(range(128))
+        assert worker.fast_reseek == {0}
+        assert worker.fast_paused == {0}
+        assert consumer.seeks == []
+        worker._fast_tick()
+        assert consumer.seeks == [KafkaPartition("events", 0, 128)]
+        assert consumer.resumed == [(KafkaPartition("events", 0, 128),)]
+        replayed = consumer.poll(0)
+        assert replayed == records[128]
+        worker._fast_message(replayed)
+        _wait(lambda: _tick_until_committed(worker, consumer, 129), timeout=20)
+    worker.fast_executor = None
+    assert consumer.committed_offsets == {0: 129}
+    assert [item[0].offset for item in consumer.commits] == [64, 128, 129]
+    with consumer_database.session_factory() as session:
+        rows = list(session.scalars(select(ProcessedKafkaRecord).where(
+            ProcessedKafkaRecord.source_id == source_id
+        )))
+        assert {row.kafka_offset for row in rows} == set(range(129))
+        assert session.scalar(select(func.count()).select_from(ParsedLog).where(
+            ParsedLog.source_id == source_id
+        )) == 129
+
+
+def _tick_until_committed(worker, consumer, offset):
+    worker._fast_tick()
+    return consumer.committed_offsets.get(0) == offset
+
+
+@pytest.mark.parametrize("count,payload_size", [(1100, 8192), (80, 128 * 1024)])
+def test_blocked_prefetch_has_global_count_and_byte_cap_then_replays(count, payload_size):
+    from types import SimpleNamespace
+
+    config = SimpleNamespace(source_id=uuid4(), connection_id=uuid4(), topic_name="events")
+    worker = _SourceWorker(config, None, None, None, None, 1, 0.01, 0.01)
+    consumer = FakeConsumer([])
+    worker.consumer = consumer
+    worker.expected_offsets[0] = 0
+    worker.blocked[0] = (KafkaPartition("events", 0, 0), "commit", 0)
+    records = [KafkaMessage("events", 0, offset, b"x" * payload_size, RECEIVED_AT)
+               for offset in range(1, count + 1)]
+    for message in records:
+        worker._handle_message(message)
+        owned_count, owned_bytes = worker._fast_owned()
+        assert owned_count <= 640
+        assert owned_bytes <= 8 * 1024 * 1024
+    assert worker.buffer_reseek == {0}
+    assert worker.gap_paused == {0}
+    assert worker.buffered[0] == {}
+    assert consumer.commits == []
+
+    del worker.blocked[0]
+    worker._set_expected_offset(0, 1)
+    assert worker._drain_buffered()
+    assert consumer.seeks[-1] == KafkaPartition("events", 0, 1)
+    assert consumer.resumed[-1] == (KafkaPartition("events", 0, 1),)
+    assert worker.buffer_reseek == set()
+    processed = []
+
+    def process(message):
+        processed.append(message.offset)
+        consumer.commit((KafkaPartition("events", 0, message.offset + 1),), 1)
+        worker._set_expected_offset(0, message.offset + 1)
+
+    worker._process = process
+    for message in records:
+        worker._handle_message(message)
+    assert processed == list(range(1, count + 1))
+    assert consumer.committed_offsets == {0: count + 1}
+
+
+@pytest.mark.parametrize("failure", ["seek", "resume"])
+def test_bounded_buffer_retries_failed_position_without_committing(failure, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("app.services.implementations.consumers._FAST_SOURCE_MESSAGE_LIMIT", 1)
+
+    class PositionFailsOnce(FakeConsumer):
+        remaining = 1
+
+        def seek(self, partition):
+            super().seek(partition)
+            if failure == "seek" and self.remaining:
+                self.remaining -= 1
+                raise KafkaConsumerError("temporary_seek_failure")
+
+        def resume(self, partitions):
+            super().resume(partitions)
+            if failure == "resume" and self.remaining:
+                self.remaining -= 1
+                raise KafkaConsumerError("temporary_resume_failure")
+
+    config = SimpleNamespace(source_id=uuid4(), connection_id=uuid4(), topic_name="events")
+    worker = _SourceWorker(config, None, None, None, None, 1, 0.01, 0.01)
+    consumer = PositionFailsOnce([])
+    worker.consumer = consumer
+    worker.expected_offsets[0] = 0
+    worker.blocked[0] = (KafkaPartition("events", 0, 0), "commit", 0)
+    worker._handle_message(KafkaMessage("events", 0, 1, b"later", RECEIVED_AT))
+    worker._handle_message(KafkaMessage("events", 0, 2, b"later", RECEIVED_AT))
+    assert worker.buffer_reseek == {0}
+    del worker.blocked[0]
+    worker._set_expected_offset(0, 1)
+    assert worker._drain_buffered()
+    assert worker.buffer_reseek == {0}
+    assert consumer.commits == []
+    worker.gap_retry_due[0] = 0
+    assert worker._drain_buffered()
+    assert worker.buffer_reseek == set()
+    assert consumer.seeks[-1] == KafkaPartition("events", 0, 1)
+    assert consumer.commits == []
+
+
+def test_newly_blocked_partition_keeps_only_coordinates(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("app.services.implementations.consumers._FAST_SOURCE_MESSAGE_LIMIT", 2)
+    config = SimpleNamespace(source_id=uuid4(), connection_id=uuid4(), topic_name="events")
+    worker = _SourceWorker(config, None, None, None, None, 1, 0.01, 0.01)
+    consumer = FakeConsumer([])
+    worker.consumer = consumer
+    worker.expected_offsets.update({0: 0, 1: 0, 2: 0})
+    worker.buffered[1][1] = KafkaMessage("events", 1, 1, b"one", RECEIVED_AT)
+    worker.buffered[2][1] = KafkaMessage("events", 2, 1, b"two", RECEIVED_AT)
+
+    worker._block(KafkaMessage("events", 0, 0, b"blocked", RECEIVED_AT), "process")
+
+    assert worker._fast_owned()[0] == 2
+    assert worker.buffer_reseek == set()
+    assert worker.blocked[0][0] == KafkaPartition("events", 0, 0)
+    assert consumer.commits == []
+
+
+def test_many_large_blocked_partitions_replay_after_pause_and_position_failures(
+    consumer_database, clean_consumer_data,
+):
+    from types import SimpleNamespace
+
+    class UnstableConsumer(FakeConsumer):
+        fail_pause = True
+        fail_seek = True
+        fail_resume = True
+
+        def pause(self, partitions):
+            if partitions[0].partition == 0 and self.fail_pause:
+                self.fail_pause = False
+                raise KafkaConsumerError("temporary_pause_failure")
+            super().pause(partitions)
+
+        def seek(self, partition):
+            super().seek(partition)
+            if partition.partition == 0 and self.fail_seek:
+                self.fail_seek = False
+                raise KafkaConsumerError("temporary_seek_failure")
+
+        def resume(self, partitions):
+            super().resume(partitions)
+            if partitions[0].partition == 1 and self.fail_resume:
+                self.fail_resume = False
+                raise KafkaConsumerError("temporary_resume_failure")
+
+    connection_id, source_id = _source(consumer_database)
+    config = SimpleNamespace(source_id=source_id, connection_id=connection_id,
+                             kafka_topic_identity="topic-id", topic_name="events")
+    worker = _SourceWorker(config, consumer_database.session_factory,
+                           NormalizationEngine(PackagedEcsCatalog.load()),
+                           None, None, 1, 0.01, 0.01)
+    consumer = UnstableConsumer([])
+    worker.consumer = consumer
+    worker.expected_offsets.update({part: 0 for part in range(9)})
+    worker._topic_is_safe = lambda **kwargs: True
+    records = [KafkaMessage("events", part, 0, b"x" * MAX_INGEST_RECORD_BYTES, RECEIVED_AT)
+               for part in range(9)]
+
+    for message in records:
+        worker._block(message, "process")
+        assert worker._fast_owned() == (0, 0)
+        assert all(isinstance(item[0], KafkaPartition) for item in worker.blocked.values())
+    assert len(worker.blocked) == 9
+    assert consumer.commits == []
+
+    for part, (marker, action, _) in tuple(worker.blocked.items()):
+        worker.blocked[part] = (marker, action, 0)
+    worker._retry_blocked()
+    assert set(worker.blocked) == {0, 1}
+    worker._handle_message(records[2])
+    assert consumer.committed_offsets == {2: 1}
+
+    for part, (marker, action, _) in tuple(worker.blocked.items()):
+        worker.blocked[part] = (marker, action, 0)
+    worker._retry_blocked()
+    assert worker.blocked == {}
+    for part in (0, 1, 3, 4, 5, 6, 7, 8):
+        worker._handle_message(records[part])
+    for message in records:
+        worker._handle_message(message)
+    assert consumer.committed_offsets == {part: 1 for part in range(9)}
+    assert sorted((item[0].partition, item[0].offset) for item in consumer.commits) == [
+        (part, 1) for part in range(9)
+    ]
+    with consumer_database.session_factory() as session:
+        rows = list(session.scalars(select(ProcessedKafkaRecord).where(
+            ProcessedKafkaRecord.source_id == source_id
+        )))
+        assert {(row.kafka_partition, row.kafka_offset) for row in rows} == {
+            (part, 0) for part in range(9)
+        }
+        assert all(row.result_status == "failed" for row in rows)
+        errors = list(session.scalars(select(ProcessingError).where(
+            ProcessingError.source_id == source_id
+        )))
+        assert len(errors) == 9
+        assert all(len(error.raw_payload) == MAX_INGEST_RECORD_BYTES for error in errors)
+
+
+def test_blocked_partition_count_above_message_cap_keeps_only_positions():
+    from types import SimpleNamespace
+
+    config = SimpleNamespace(source_id=uuid4(), connection_id=uuid4(), topic_name="events")
+    worker = _SourceWorker(config, None, None, None, None, 1, 0.01, 0.01)
+    consumer = FakeConsumer([])
+    worker.consumer = consumer
+    worker.expected_offsets.update({part: 0 for part in range(641)})
+    for part in range(641):
+        worker._block(KafkaMessage("events", part, 0, b"x", RECEIVED_AT), "process")
+        assert worker._fast_owned() == (0, 0)
+    assert len(worker.blocked) == 641
+    assert consumer.commits == []
+    for part, (marker, action, _) in tuple(worker.blocked.items()):
+        worker.blocked[part] = (marker, action, 0)
+    worker._retry_blocked()
+    assert worker.blocked == {}
+    assert {item.partition for item in consumer.seeks} == set(range(641))
+    assert consumer.commits == []
+
+
+def test_bounded_normal_buffer_replays_durable_prefix_before_kafka_commit(
+    consumer_database, clean_consumer_data, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("app.services.implementations.consumers._FAST_SOURCE_MESSAGE_LIMIT", 3)
+    connection_id, source_id = _source(consumer_database)
+    config = SimpleNamespace(source_id=source_id, connection_id=connection_id,
+                             kafka_topic_identity="topic-id", topic_name="events")
+    worker = _SourceWorker(config, consumer_database.session_factory,
+                           NormalizationEngine(PackagedEcsCatalog.load()),
+                           None, None, 1, 0.01, 0.01)
+    consumer = FakeConsumer([])
+    worker.consumer = consumer
+    worker.expected_offsets[0] = 0
+    worker._topic_is_safe = lambda **kwargs: True
+    records = _batch_messages(0, 6)
+
+    worker._block(records[0], "process")
+    for message in records[1:]:
+        worker._handle_message(message)
+        assert worker._fast_owned()[0] <= 3
+    assert worker.buffer_reseek == {0}
+    assert consumer.commits == []
+
+    worker.blocked[0] = (KafkaPartition("events", 0, 0), "process", 0)
+    worker._retry_blocked()
+    assert worker.blocked == {}
+    assert worker._drain_buffered()
+    assert consumer.seeks[-1] == KafkaPartition("events", 0, 0)
+    for message in records:
+        worker._handle_message(message)
+    assert [item[0].offset for item in consumer.commits] == list(range(1, 7))
+    assert worker.expected_offsets[0] == 6
+    with consumer_database.session_factory() as session:
+        rows = list(session.scalars(select(ProcessedKafkaRecord).where(
+            ProcessedKafkaRecord.source_id == source_id
+        )))
+        assert {row.kafka_offset for row in rows} == set(range(6))
+        assert session.scalar(select(func.count()).select_from(ParsedLog).where(
+            ParsedLog.source_id == source_id
+        )) == 6
+
+
+def test_batch_seek_failure_then_retention_gap_is_recorded_before_recovery():
+    from types import SimpleNamespace
+
+    class Consumer(FakeConsumer):
+        fail_seek = True
+
+        def seek(self, partition):
+            self.seeks.append(partition)
+            if self.fail_seek:
+                self.fail_seek = False
+                raise KafkaConsumerError("unavailable")
+
+    gaps = []
+
+    class Repository:
+        def known_gap_end(self, *args):
+            return None
+
+        def record_retention_gap(self, source_id, topic_id, partition, start, end):
+            gaps.append((partition, start, end))
+            return True
+
+    config = SimpleNamespace(source_id=uuid4(), connection_id=uuid4(),
+                             kafka_topic_identity="topic-id", topic_name="events")
+    worker = _SourceWorker(config, None, None, None, None, 1, 0.01, 0.01)
+    consumer = Consumer([], low=0, high=100)
+    worker.consumer = consumer
+    worker.fast_mode = True
+    worker.expected_offsets[0] = 0
+    worker.buffered[0][2] = KafkaMessage("events", 0, 2, b"later", RECEIVED_AT)
+    worker.gap_paused.add(0)
+    worker.fast_paused.add(0)
+    worker._repository = lambda callback: callback(Repository(), None)
+
+    assert worker._drain_buffered()
+    assert worker.sparse_seek_pending == {}
+    consumer.low = 1
+    worker.gap_retry_due[0] = 0
+    assert worker._drain_buffered()
+    assert gaps == [(0, 0, 1)]
+    assert consumer.seeks == [KafkaPartition("events", 0, 0),
+                              KafkaPartition("events", 0, 1)]
+    assert worker.expected_offsets[0] == 1
+    assert worker.stopped_partitions == {}
+    worker._fast_message(KafkaMessage("events", 0, 1, b"recovered", RECEIVED_AT))
+    assert [item.offset for item in worker.fast_queues[0]] == [1]
+
+
+def test_batch_rejected_middle_record_commits_prefix_and_restart_has_no_duplicates(
+    consumer_database, clean_consumer_data,
+):
+    _, source_id = _source(consumer_database)
+    messages = [
+        KafkaMessage("events", 0, 0,
+                     b'{"timestamp":"2026-03-02T11:59:00Z","log":"ok first"}', RECEIVED_AT),
+        KafkaMessage("events", 0, 1, b"", RECEIVED_AT, MAX_INGEST_RECORD_BYTES + 1),
+        KafkaMessage("events", 0, 2,
+                     b'{"timestamp":"2026-03-02T11:59:00Z","log":"ok last"}', RECEIVED_AT),
+    ]
+    first = FakeConsumer([KafkaAssignment("events", (0,)), *messages], high=1000)
+    supervisor = _supervisor(consumer_database, first, _BatchMetadata())
+    supervisor.start()
+    try:
+        _wait(lambda: first.committed_offsets.get(0) == 3, timeout=20)
+    finally:
+        assert supervisor.stop()
+    replay = FakeConsumer([KafkaAssignment("events", (0,)), *messages],
+                          committed={0: 0}, high=1000)
+    supervisor = _supervisor(consumer_database, replay, _BatchMetadata())
+    supervisor.start()
+    try:
+        _wait(lambda: replay.committed_offsets.get(0) == 3, timeout=20)
+    finally:
+        assert supervisor.stop()
+    with consumer_database.session_factory() as session:
+        rows = list(session.scalars(select(ProcessedKafkaRecord).where(
+            ProcessedKafkaRecord.source_id == source_id
+        ).order_by(ProcessedKafkaRecord.kafka_offset)))
+        events = list(session.scalars(select(ParsedLog).where(ParsedLog.source_id == source_id)))
+        errors = list(session.scalars(select(ProcessingError).where(
+            ProcessingError.source_id == source_id)))
+    assert [row.kafka_offset for row in rows] == [0, 1, 2]
+    assert [row.result_status for row in rows] == ["complete", "failed", "complete"]
+    assert len(events) == 2 and len(errors) == 1
+    assert errors[0].diagnostics == [{"code": "payload_too_large"}]

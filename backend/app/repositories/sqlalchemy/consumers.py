@@ -214,7 +214,7 @@ class SqlAlchemyConsumerStateRepository:
             self.session.scalars(
                 select(ProcessedKafkaRecord.kafka_topic_identity).where(
                     ProcessedKafkaRecord.source_id == source_id,
-                )
+                ).distinct()
             )
         )
 

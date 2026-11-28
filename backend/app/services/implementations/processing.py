@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Sequence
 from uuid import UUID, uuid4
 
 from ...models import ParsedLog, ProcessedKafkaRecord, ProcessingError
@@ -18,11 +18,13 @@ from ...repositories.protocols.processing import (
     ProcessingContext,
     ProcessingRepository,
 )
-from ..protocols.processing import ProcessMessageResult
+from ..protocols.processing import ProcessMessageResult, ProcessingInput
 from .ingest_timing import IngestTiming, span
 from .wal_guard import CaptureGuard, CaptureUnavailable
 
 LOGGER = logging.getLogger("app.durable_processing")
+MAX_PROCESSING_BATCH = 64
+MAX_PROCESSING_BATCH_BYTES = 512 * 1024
 
 
 class ProcessingConfigurationError(RuntimeError):
@@ -125,6 +127,42 @@ class DurableProcessingServiceImpl:
         self.clock = clock or (lambda: datetime.now(UTC))
         self.capture_guard = capture_guard
         self.timing = timing
+        self._batch_active = False
+        self._batch_context: ProcessingContext | None = None
+
+    def process_batch(
+        self, source_id: UUID, records: Sequence[ProcessingInput]
+    ) -> tuple[ProcessMessageResult, ...]:
+        if self._batch_active or not 1 <= len(records) <= MAX_PROCESSING_BATCH:
+            raise ProcessingConfigurationError("processing_batch_size_invalid")
+        first = records[0].coordinates
+        for index, record in enumerate(records):
+            if (record.coordinates.connection_id != first.connection_id
+                    or record.coordinates.kafka_topic_identity != first.kafka_topic_identity
+                    or record.coordinates.topic != first.topic
+                    or record.coordinates.partition != first.partition
+                    or record.coordinates.offset != first.offset + index):
+                raise ProcessingConfigurationError("processing_batch_coordinates_invalid")
+        if (sum(len(item.payload or b"") for item in records)
+                > MAX_PROCESSING_BATCH_BYTES):
+            raise ProcessingConfigurationError("processing_batch_bytes_invalid")
+        self._batch_active = True
+        try:
+            results = tuple(
+                self.process(source_id, item.coordinates, item.payload, item.received_at,
+                             item.rejected_size)
+                for item in records
+            )
+            try:
+                with span(self.timing, "db_commit"):
+                    self.unit_of_work.commit()
+            except Exception as error:  # noqa: BLE001 -- an unknown commit outcome is retried by identity.
+                self.unit_of_work.rollback()
+                raise ProcessingStorageError("processing_batch_not_confirmed") from error
+            return results
+        finally:
+            self._batch_context = None
+            self._batch_active = False
 
     def process(
         self,
@@ -132,6 +170,7 @@ class DurableProcessingServiceImpl:
         coordinates: KafkaCoordinates,
         payload: bytes | None,
         received_at: datetime,
+        rejected_size: int | None = None,
     ) -> ProcessMessageResult:
         self._validate_call(coordinates, payload, received_at)
         record_id = uuid4()
@@ -140,15 +179,18 @@ class DurableProcessingServiceImpl:
             with span(self.timing, "find_result"):
                 prior_status = self.repository.find_result(coordinates)
             if prior_status is not None:
-                with span(self.timing, "db_commit"):
-                    self.unit_of_work.commit()
+                if not self._batch_active:
+                    with span(self.timing, "db_commit"):
+                        self.unit_of_work.commit()
                 return ProcessMessageResult("already_processed")
 
             with span(self.timing, "resolve_context"):
-                context = self.repository.resolve_context(source_id)
+                context = self._batch_context or self.repository.resolve_context(source_id)
             if context is None:
                 raise ProcessingConfigurationError("source_context_unavailable")
             self._validate_context(context, source_id, coordinates)
+            if self._batch_active:
+                self._batch_context = context
             operation = "processing"
             try:
                 with span(self.timing, "compile_rule"):
@@ -160,8 +202,13 @@ class DurableProcessingServiceImpl:
             except RuleValidationError as error:
                 raise ProcessingConfigurationError("normalizer_rule_invalid") from error
 
-            with span(self.timing, "decode_envelope"):
-                envelope, stage, diagnostics, collected_at = _decode_envelope(payload)
+            if rejected_size is not None:
+                envelope, stage, diagnostics, collected_at = (
+                    None, "decode", _diagnostic("payload_too_large"), None,
+                )
+            else:
+                with span(self.timing, "decode_envelope"):
+                    envelope, stage, diagnostics, collected_at = _decode_envelope(payload)
             processed_at = self._processed_at(received_at)
             status = "failed"
             normalized = None
@@ -258,8 +305,9 @@ class DurableProcessingServiceImpl:
                 with span(self.timing, "store_result"):
                     inserted = self.repository.store_event(record, event)
 
-            with span(self.timing, "db_commit"):
-                self.unit_of_work.commit()
+            if not self._batch_active:
+                with span(self.timing, "db_commit"):
+                    self.unit_of_work.commit()
             if not inserted:
                 return ProcessMessageResult("already_processed")
             outcome = {

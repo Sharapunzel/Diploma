@@ -886,7 +886,7 @@ def test_kafka_timeout_and_unexpected_errors_are_classified(monkeypatch):
         raise AssertionError("unexpected adapter errors must propagate")
 
 
-def test_topic_metadata_scopes_admin_client_errors_to_each_request(monkeypatch):
+def test_topic_metadata_reuses_bounded_admin_client_but_fetches_live_identity(monkeypatch):
     from types import SimpleNamespace
 
     created = []
@@ -923,8 +923,13 @@ def test_topic_metadata_scopes_admin_client_errors_to_each_request(monkeypatch):
     assert client.metadata(config, 1).topics[0].identity == "first-id"
     for _ in range(8):
         assert client.metadata_for_topic(config, "events", 1).topics[0].identity == "first-id"
-    assert len(created) == 9
-    assert created[0].full_calls == 1
-    assert created[0].targeted_calls == 1
+    assert len(created) == 1
+    assert created[0].full_calls == 9
+    assert created[0].targeted_calls == 9
+    created[0].topic_id = "recreated-id"
+    assert client.metadata_for_topic(config, "events", 1).topics[0].identity == "recreated-id"
+    assert len(created) == 1
+    created_at, admin, observer = client._thread_clients.clients[config]
+    client._thread_clients.clients[config] = (created_at - 31, admin, observer)
     assert client.metadata_for_topic(config, "events", 1).topics[0].identity == "first-id"
-    assert len(created) == 10 and created[-1].targeted_calls == 1
+    assert len(created) == 2

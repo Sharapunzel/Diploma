@@ -2,8 +2,8 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from threading import RLock
-from time import perf_counter_ns
+from threading import RLock, local
+from time import monotonic, perf_counter_ns
 from typing import Protocol
 
 from .kafka_security import KafkaSecurityConfigurationError, KafkaSecurityProfile
@@ -158,11 +158,21 @@ class ConfluentKafkaMetadataClient:
         self._lock = RLock()
         self._security_profile = security_profile
         self._cluster_ids: dict[KafkaConnectionConfig, str | None] = {}
+        self._thread_clients = local()
 
-    def _client(self, config: KafkaConnectionConfig, observer: KafkaFailureObserver):
+    def _client(self, config: KafkaConnectionConfig):
         from confluent_kafka.admin import AdminClient
 
-        return AdminClient(
+        clients = getattr(self._thread_clients, "clients", None)
+        if clients is None:
+            clients = {}
+            self._thread_clients.clients = clients
+        existing = clients.get(config)
+        if existing is not None and monotonic() - existing[0] < 30:
+            existing[2].clear()
+            return existing[1], existing[2]
+        observer = KafkaFailureObserver()
+        client = AdminClient(
             {
                 "bootstrap.servers": ",".join(config.bootstrap_servers),
                 **client_security_options(config, self._security_profile),
@@ -170,6 +180,16 @@ class ConfluentKafkaMetadataClient:
                 "error_cb": observer,
             }
         )
+        clients[config] = (monotonic(), client, observer)
+        if len(clients) > 4:
+            oldest = min(clients, key=lambda key: clients[key][0])
+            del clients[oldest]
+        return client, observer
+
+    def _invalidate(self, config: KafkaConnectionConfig) -> None:
+        clients = getattr(self._thread_clients, "clients", None)
+        if clients is not None:
+            clients.pop(config, None)
 
     def metadata(self, config: KafkaConnectionConfig, timeout: float) -> KafkaMetadata:
         from time import perf_counter
@@ -180,7 +200,7 @@ class ConfluentKafkaMetadataClient:
         observer = KafkaFailureObserver()
         started = perf_counter()
         try:
-            client = self._client(config, observer)
+            client, observer = self._client(config)
             cluster = client.list_topics(timeout=timeout)
             identities: dict[str, str] = {}
             describe_topics = getattr(client, "describe_topics", None)
@@ -191,6 +211,7 @@ class ConfluentKafkaMetadataClient:
                     for name, description in descriptions.items()
                 }
         except KafkaException as error:
+            self._invalidate(config)
             kind = observer.classify(error)
             if kind == "unavailable":
                 kind = diagnose_security_failure(config, self._security_profile)
@@ -198,6 +219,7 @@ class ConfluentKafkaMetadataClient:
         except KafkaSecurityConfigurationError as error:
             raise KafkaMetadataError("configuration") from error
         except TimeoutError as error:
+            self._invalidate(config)
             kind = observer.classify(error)
             if kind == "unavailable":
                 kind = diagnose_security_failure(config, self._security_profile)
@@ -236,13 +258,14 @@ class ConfluentKafkaMetadataClient:
         observer = KafkaFailureObserver()
         started = perf_counter()
         try:
-            client = self._client(config, observer)
+            client, observer = self._client(config)
             cluster = client.list_topics(topic=topic_name, timeout=timeout)
             descriptions = client.describe_topics(
                 _TopicCollection([topic_name])
             )
             description = descriptions[topic_name].result(timeout)
         except KafkaException as error:
+            self._invalidate(config)
             code = getattr(error.args[0], "code", lambda: None)() if error.args else None
             if code == KafkaError.UNKNOWN_TOPIC_OR_PART:
                 return KafkaMetadata(0, (), round((perf_counter() - started) * 1000, 3), None)
@@ -253,6 +276,7 @@ class ConfluentKafkaMetadataClient:
         except KafkaSecurityConfigurationError as error:
             raise KafkaMetadataError("configuration") from error
         except TimeoutError as error:
+            self._invalidate(config)
             kind = observer.classify(error)
             if kind == "unavailable":
                 kind = diagnose_security_failure(config, self._security_profile)
@@ -279,6 +303,7 @@ class KafkaMessage:
     offset: int
     value: bytes | None
     received_at: datetime
+    rejected_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -300,6 +325,11 @@ class KafkaConsumerError(RuntimeError):
 
 
 KafkaConsumerEvent = KafkaMessage | KafkaAssignment | KafkaRevocation
+
+
+MAX_INGEST_RECORD_BYTES = 1024 * 1024
+_COMMIT_BUFFER_MESSAGES = 64
+_COMMIT_BUFFER_BYTES = 512 * 1024
 
 
 class KafkaConsumer(Protocol):
@@ -327,6 +357,7 @@ class ConfluentKafkaConsumer:
         self.client = client
         self.events: deque[KafkaAssignment | KafkaRevocation] = deque()
         self.messages: deque[KafkaMessage] = deque()
+        self.replay_offsets: dict[tuple[str, int], int] = {}
         self.commit_results: deque[tuple[object, tuple[object, ...]]] = deque()
         self.failure_observer = KafkaFailureObserver()
         self.assigned = False
@@ -373,9 +404,35 @@ class ConfluentKafkaConsumer:
             )
         )
 
+    @staticmethod
+    def _message(message) -> KafkaMessage:
+        value = message.value()
+        rejected_size = None
+        if value is not None and len(value) > MAX_INGEST_RECORD_BYTES:
+            rejected_size = len(value)
+            value = b""
+        return KafkaMessage(
+            message.topic(), message.partition(), message.offset(), value,
+            datetime.now(UTC), rejected_size,
+        )
+
+    def _restore_replay(self) -> None:
+        from confluent_kafka import KafkaException, TopicPartition
+
+        for key, offset in tuple(self.replay_offsets.items()):
+            try:
+                # Keep earlier buffered records. The broker replays the first
+                # discarded offset after those records have been delivered.
+                self.client.seek(TopicPartition(key[0], key[1], offset))
+            except KafkaException as error:
+                raise self._failure(error) from error
+            del self.replay_offsets[key]
+
     def poll(self, timeout: float) -> KafkaConsumerEvent | None:
         if self.events:
             return self.events.popleft()
+        if self.replay_offsets:
+            self._restore_replay()
         if self.assigned and self.messages:
             return self.messages.popleft()
         from confluent_kafka import KafkaError, KafkaException
@@ -388,15 +445,7 @@ class ConfluentKafkaConsumer:
             raise KafkaConsumerError(kind)
         if message is not None and message.error() is None:
             self.failure_observer.clear()
-            self.messages.append(
-                KafkaMessage(
-                    topic=message.topic(),
-                    partition=message.partition(),
-                    offset=message.offset(),
-                    value=message.value(),
-                    received_at=datetime.now(UTC),
-                )
-            )
+            self.messages.append(self._message(message))
         if self.events:
             return self.events.popleft()
         if self.assigned and self.messages:
@@ -420,6 +469,7 @@ class ConfluentKafkaConsumer:
                 [TopicPartition(item.topic, item.partition, item.offset) for item in partitions]
             )
             self.assigned = True
+            self.replay_offsets.clear()
         except KafkaException as error:
             raise self._failure(error) from error
 
@@ -429,6 +479,8 @@ class ConfluentKafkaConsumer:
         try:
             self.client.assign([])
             self.assigned = False
+            self.messages.clear()
+            self.replay_offsets.clear()
         except KafkaException as error:
             raise self._failure(error) from error
 
@@ -439,6 +491,11 @@ class ConfluentKafkaConsumer:
             self.client.seek(
                 TopicPartition(partition.topic, partition.partition, partition.offset)
             )
+            self.messages = deque(
+                message for message in self.messages
+                if (message.topic, message.partition) != (partition.topic, partition.partition)
+            )
+            self.replay_offsets.pop((partition.topic, partition.partition), None)
         except KafkaException as error:
             raise self._failure(error) from error
 
@@ -493,6 +550,8 @@ class ConfluentKafkaConsumer:
 
         if timeout <= 0:
             raise KafkaConsumerError("timeout")
+        if self.replay_offsets:
+            self._restore_replay()
 
         timing = self._commit_timing
         started = perf_counter_ns() if timing is not None else 0
@@ -528,15 +587,17 @@ class ConfluentKafkaConsumer:
                         raise KafkaConsumerError(kind)
                     continue
                 if message.error() is None:
-                    self.messages.append(
-                        KafkaMessage(
-                            topic=message.topic(),
-                            partition=message.partition(),
-                            offset=message.offset(),
-                            value=message.value(),
-                            received_at=datetime.now(UTC),
+                    item = self._message(message)
+                    key = (item.topic, item.partition)
+                    if (key in self.replay_offsets
+                            or len(self.messages) >= _COMMIT_BUFFER_MESSAGES
+                            or sum(len(value.value or b"") for value in self.messages)
+                            + len(item.value or b"") > _COMMIT_BUFFER_BYTES):
+                        self.replay_offsets[key] = min(
+                            item.offset, self.replay_offsets.get(key, item.offset)
                         )
-                    )
+                    else:
+                        self.messages.append(item)
                     if kind := self.failure_observer.take():
                         raise KafkaConsumerError(kind)
                 else:
@@ -552,6 +613,8 @@ class ConfluentKafkaConsumer:
         finally:
             if timing is not None:
                 timing("kafka_commit_wait", perf_counter_ns() - started)
+            if self.replay_offsets and self.assigned:
+                self._restore_replay()
         started = perf_counter_ns() if timing is not None else 0
         try:
             error, partitions = self.commit_results.popleft()

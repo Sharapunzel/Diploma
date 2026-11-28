@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Literal, Protocol, Sequence
 from uuid import UUID
 
 from ...repositories.protocols.processing import KafkaCoordinates
@@ -16,6 +16,14 @@ class ProcessMessageResult:
     processed_record_id: UUID | None = None
 
 
+@dataclass(frozen=True)
+class ProcessingInput:
+    coordinates: KafkaCoordinates
+    payload: bytes | None
+    received_at: datetime
+    rejected_size: int | None = None
+
+
 class DurableProcessingService(Protocol):
     def process(
         self,
@@ -23,4 +31,9 @@ class DurableProcessingService(Protocol):
         coordinates: KafkaCoordinates,
         payload: bytes | None,
         received_at: datetime,
+        rejected_size: int | None = None,
     ) -> ProcessMessageResult: ...
+
+    def process_batch(
+        self, source_id: UUID, records: Sequence[ProcessingInput]
+    ) -> tuple[ProcessMessageResult, ...]: ...

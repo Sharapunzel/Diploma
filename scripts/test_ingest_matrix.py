@@ -4,15 +4,57 @@ from __future__ import annotations
 
 import json
 import sys
+import time
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
 from scripts import agent_test_profiles as profiles
+from scripts import ingest_baseline
 
 PROJECT = "diploma_t21_matrix_test"
 VOLUMES = {f"{PROJECT}_{name}" for name in ("postgres_data", "kafka_data", "frontend_node_modules")}
 DETACHED_NAME = "task46-detached-" + "0" * 32
+
+
+def test_throughput_cases_offer_sufficient_input_and_independent_sources():
+    single = ingest_baseline._case_plan("single350")
+    triple = ingest_baseline._case_plan("triple350")
+    mixed = ingest_baseline._case_plan("mixed350")
+    assert sum(rate for _, rate, file_input in single if not file_input) >= 350
+    assert sum(rate for _, rate, file_input in triple if not file_input) >= 350
+    assert len({name for name, _, _ in triple}) == 3
+    assert mixed[0][1] >= 350 and mixed[1][2] is True
+    assert profiles.INGEST_THROUGHPUT_CASES.count("single350") == 2
+
+
+def test_rate_report_counts_only_complete_ecs_toward_throughput():
+    def snapshot(seconds, records, complete):
+        return {"elapsed_seconds": seconds,
+                "kafka": {"current1": {"partitions": [
+                    {"low": 0, "high": records, "committed_next": records}]}},
+                "database": {"sources": {"current1": {
+                    "processed_records": records, "events": {"complete": complete}}}}}
+
+    source = SimpleNamespace(name="current1")
+    rates = ingest_baseline._interval_rates(snapshot(30, 100, 90),
+                                             snapshot(70, 500, 450), [source])
+    assert rates["sources"]["current1"]["durable_rate_per_second"] == 10
+    assert rates["sources"]["current1"]["complete_ecs_rate_per_second"] == 9
+
+
+def test_feed_finishes_all_scheduled_rows_at_time_boundary(tmp_path, monkeypatch):
+    monkeypatch.setattr(ingest_baseline, "WARMUP_SECONDS", 0)
+    monkeypatch.setattr(ingest_baseline, "MEASURE_SECONDS", 1)
+    monkeypatch.setattr(ingest_baseline, "_planned_sample", lambda *_: False)
+    source = SimpleNamespace(name="current1", rate=3, existing_file=False,
+                             path=tmp_path / "current1.log",
+                             submitted=0, schedule_lag_ms=[], appearance_mono=[])
+    errors, done_at = [], []
+    ingest_baseline._feed([source], time.monotonic() - 1.001, Event(), [], errors, done_at)
+    assert source.submitted == 3 and not errors and len(done_at) == 1
+    assert len(source.path.read_text(encoding="utf-8").splitlines()) == 3
 
 
 def metadata(api_id: str = "sha256:api") -> dict:
