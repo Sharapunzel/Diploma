@@ -192,6 +192,7 @@ def get_parsed_log_service(
     catalog: EcsCatalog = Depends(get_ecs_catalog),
     cursor_codec: CursorCodec = Depends(get_cursor_codec),
 ) -> ParsedLogService:
+    from .repositories.sqlalchemy.event_archive import SqlAlchemyEventArchiveRepository
     from .repositories.sqlalchemy.parsed_logs import SqlAlchemyParsedLogRepository
 
     return ParsedLogServiceImpl(
@@ -199,6 +200,7 @@ def get_parsed_log_service(
         SqlAlchemyUnitOfWork(session),
         catalog,
         cursor_codec,
+        SqlAlchemyEventArchiveRepository(session),
     )
 
 
@@ -208,13 +210,22 @@ def get_event_query_service(
     app_settings: Settings = Depends(get_settings),
     catalog: EcsCatalog = Depends(get_ecs_catalog),
 ) -> EventQueryService:
+    from .adapters.event_archive_files import ArchiveFileError, ArchiveFileStore
+    from .repositories.sqlalchemy.event_archive import SqlAlchemyEventArchiveRepository
     from .repositories.sqlalchemy.events import SqlAlchemyEventQueryRepository
+    from .services.implementations.event_archive import EventArchiveServiceImpl
 
     repository = SqlAlchemyEventQueryRepository(session)
+    try:
+        files = ArchiveFileStore(app_settings.archive_root) if app_settings.archive_root else None
+    except ArchiveFileError:
+        files = None
+    archive = EventArchiveServiceImpl(SqlAlchemyEventArchiveRepository(session), files)
     provider = PostgreSqlEventQueryProvider(
         repository,
         catalog,
         app_settings.oidc_state_secret.get_secret_value(),
+        archive,
     )
     secret = app_settings.external_secret_key
     providers = {provider.source_type: provider}
@@ -231,6 +242,7 @@ def get_local_event_deletion_service(
     session: Session = Depends(get_session),
     app_settings: Settings = Depends(get_settings),
 ) -> EventDeletionService:
+    from .repositories.sqlalchemy.event_archive import SqlAlchemyEventArchiveRepository
     from .repositories.sqlalchemy.events import SqlAlchemyEventQueryRepository
     from .repositories.sqlalchemy.parsed_logs import SqlAlchemyParsedLogRepository
     from .services.implementations.event_deletion import LocalEventDeletionService
@@ -243,6 +255,7 @@ def get_local_event_deletion_service(
         LocalEventIdCodec(app_settings.oidc_state_secret.get_secret_value()),
         SqlAlchemyParsedLogRepository(session),
         SqlAlchemyUnitOfWork(session),
+        SqlAlchemyEventArchiveRepository(session),
     )
 
 

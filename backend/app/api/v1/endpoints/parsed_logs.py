@@ -24,6 +24,8 @@ READ_ERRORS = {
 }
 DELETE_ERRORS = READ_ERRORS | {
     404: {"model": ErrorResponse, "description": "Parsed log not found"},
+    409: {"model": ErrorResponse, "description": "Archived event needs physical cleanup"},
+    503: {"model": ErrorResponse, "description": "Archive is busy"},
 }
 
 
@@ -48,7 +50,9 @@ def delete_parsed_log(_: DeletePermission, log_id: UUID, service: Service):
 
 
 @router.post("/actions/delete", response_model=ParsedLogBulkDeleteResponse, responses=READ_ERRORS | {
+    409: {"model": ErrorResponse, "description": "Deletion includes archived events"},
     422: {"model": ErrorResponse, "description": "Invalid or missing deletion scope"},
+    503: {"model": ErrorResponse, "description": "Archive is busy"},
 })
 def delete_parsed_logs(
     _: DeletePermission, body: ParsedLogBulkDeleteRequest, service: Service

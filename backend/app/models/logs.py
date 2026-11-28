@@ -43,6 +43,7 @@ class ParsedLog(Base):
             name="processing_after_receipt",
         ),
         Index("ix_parsed_logs_source_processed", "source_id", "backend_processed_at"),
+        Index("ix_parsed_logs_source_identity", "source_identity"),
         Index("ix_parsed_logs_source_event_time", "source_id", "event_time_utc", "id",
             postgresql_where=text("event_time_reason IS NULL")),
         Index("ix_parsed_logs_connection_id", "connection_id"),
@@ -63,6 +64,7 @@ class ParsedLog(Base):
     source_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("app.sources.id", ondelete="SET NULL")
     )
+    source_identity: Mapped[UUID | None] = mapped_column()
     connection_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("app.kafka_connections.id", ondelete="SET NULL")
     )

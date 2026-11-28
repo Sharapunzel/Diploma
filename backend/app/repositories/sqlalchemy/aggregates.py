@@ -100,6 +100,12 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
     def idempotency_lock(self, key):
         self.session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
 
+    def try_archive_read_lock(self, source_identity: UUID) -> bool:
+        # The archive deletion lock spans the check and catalog switch. A new
+        # calculation must reserve its window on the other side of that boundary.
+        return bool(self.session.scalar(select(func.pg_try_advisory_xact_lock_shared(
+            48001, func.hashtext(str(source_identity))))))
+
     def by_key(self, key):
         return self.session.scalar(select(Aggregate).where(Aggregate.request_key == key))
 

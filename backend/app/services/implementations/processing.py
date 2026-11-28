@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Any, Sequence
+from typing import Any
 from uuid import UUID, uuid4
 
 from ...models import ParsedLog, ProcessedKafkaRecord, ProcessingError
@@ -18,7 +19,7 @@ from ...repositories.protocols.processing import (
     ProcessingContext,
     ProcessingRepository,
 )
-from ..protocols.processing import ProcessMessageResult, ProcessingInput
+from ..protocols.processing import ProcessingInput, ProcessMessageResult
 from .ingest_timing import IngestTiming, span
 from .wal_guard import CaptureGuard, CaptureUnavailable
 
@@ -156,7 +157,7 @@ class DurableProcessingServiceImpl:
             try:
                 with span(self.timing, "db_commit"):
                     self.unit_of_work.commit()
-            except Exception as error:  # noqa: BLE001 -- an unknown commit outcome is retried by identity.
+            except Exception as error:
                 self.unit_of_work.rollback()
                 raise ProcessingStorageError("processing_batch_not_confirmed") from error
             return results
@@ -277,6 +278,7 @@ class DurableProcessingServiceImpl:
                     raise ProcessingSystemError("normalizer_returned_no_ecs_data")
                 event = ParsedLog(
                     source_id=context.source_id,
+                    source_identity=context.source_id,
                     connection_id=context.connection_id,
                     normalizer_id=context.normalizer_id,
                     normalizer_version=context.normalizer_version,

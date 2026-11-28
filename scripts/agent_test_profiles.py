@@ -87,8 +87,8 @@ def command(args: list[str], *, env: dict[str, str], cwd: Path = ROOT, capture=F
     try:
         result = subprocess.run(args, cwd=cwd, env=env, check=False,
                                 text=True, capture_output=capture, timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"Command timed out after {timeout}s: {' '.join(args[:5])}") from exc
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Command timed out after {timeout}s: {' '.join(args[:5])}") from None
     if result.returncode:
         raise RuntimeError(f"Command failed ({result.returncode}): {' '.join(args[:5])}")
     return result.stdout if capture else ""
@@ -1329,7 +1329,8 @@ def systemd_filter_smoke(env: dict[str, str], run: Path) -> None:
     print("Fluent Bit 4.2.3 systemd inline Lua smoke passed on synthetic journald input", flush=True)
 
 
-def end_to_end(compose: list[str], project: str, env: dict[str, str], run: Path) -> None:
+def end_to_end(compose: list[str], project: str, env: dict[str, str], run: Path,
+               archive_only: bool = False, services: list[str] | None = None) -> None:
     """Use the real UI, Fluent Bit, Kafka and PostgreSQL on the same isolated Compose network."""
     password = secrets.token_urlsafe(24)
     topic = "task21-" + uuid4().hex[:12]
@@ -1515,7 +1516,7 @@ def end_to_end(compose: list[str], project: str, env: dict[str, str], run: Path)
         while time.monotonic() < deadline:
             with engine.connect() as connection:
                 record = connection.execute(sql_text(
-                    "SELECT raw, ecs_data->>'message' AS message, kafka_topic, "
+                    "SELECT id, raw, ecs_data->>'message' AS message, kafka_topic, "
                     "kafka_partition, kafka_offset, source_id, connection_id, "
                     "normalizer_id, processed_record_id FROM logs.parsed_logs "
                     "WHERE source_id=:id ORDER BY backend_processed_at DESC LIMIT 1"
@@ -1537,6 +1538,13 @@ def end_to_end(compose: list[str], project: str, env: dict[str, str], run: Path)
             ), {"id": source, "raw": "task21 smoke event"}).scalar_one()
         if saved_count != 1:
             raise RuntimeError("The synthetic Kafka record was duplicated before restart")
+        if archive_only:
+            from archive_test_scenarios import verify_archive_lifecycle
+            verify_archive_lifecycle(compose, project, env, run, source, record["id"], command,
+                                     password=password, raw="task21 smoke event",
+                                     production=False, services=services,
+                                     record_volumes=record_compose_volumes)
+            return
         diagnostic_delivery = []
         diagnostic_producer = Producer({**agent_options, "message.timeout.ms": 10000})
         diagnostic_producer.produce(topic, b"task23-invalid-envelope", callback=lambda error, _: diagnostic_delivery.append(error))
@@ -1591,7 +1599,8 @@ def end_to_end(compose: list[str], project: str, env: dict[str, str], run: Path)
     print("UI Events page shows the normalized PostgreSQL record", flush=True)
 
 
-def tls_agent_smoke(compose: list[str], project: str, env: dict[str, str], run: Path) -> None:
+def tls_agent_smoke(compose: list[str], project: str, env: dict[str, str], run: Path,
+                    *, archive_only: bool = False) -> tuple[str, str]:
     """Exercise the frontend renderer, claimed credentials and CA against the TLS listener."""
     password = secrets.token_urlsafe(24)
     topic = "task21-tls-" + uuid4().hex[:12]
@@ -1654,13 +1663,18 @@ def tls_agent_smoke(compose: list[str], project: str, env: dict[str, str], run: 
             "npx playwright test browser/proxy.session.spec.ts --output /results"
         ),
     ]
-    try:
-        command(browser_command, env=profile_env, timeout=600)
-    finally:
-        subprocess.run(["docker", "rm", "-f", browser_container], env=profile_env,
-                       cwd=ROOT, check=False, capture_output=True, timeout=30)
+    if not archive_only:
+        try:
+            command(browser_command, env=profile_env, timeout=600)
+        finally:
+            subprocess.run(["docker", "rm", "-f", browser_container], env=profile_env,
+                           cwd=ROOT, check=False, capture_output=True, timeout=30)
     command([NPM, "run", "test:browser", "--", "agents.tls.spec.ts", "--output", str(run / "playwright")],
             env=profile_env, cwd=ROOT / "frontend")
+    if archive_only:
+        from archive_test_scenarios import configure_production_source
+
+        configure_production_source(env, password, topic)
     rendered = (run / "fluent-bit.conf").read_text(encoding="utf-8")
     expected = f"Brokers {env['KAFKA_PUBLIC_HOST']}:{env['KAFKA_HOST_PORT']}"
     if expected not in rendered or "rdkafka.security.protocol SASL_SSL" not in rendered:
@@ -1712,6 +1726,39 @@ def tls_agent_smoke(compose: list[str], project: str, env: dict[str, str], run: 
             consumer.close()
     finally:
         command(["docker", "rm", "-f", container], env=env)
+    return password, topic
+
+
+def production_archive_smoke(compose: list[str], project: str, env: dict[str, str],
+                             run: Path, services: list[str]) -> None:
+    """Pass the real TLS Fluent Bit event to the shared archive lifecycle."""
+    from archive_test_scenarios import verify_archive_lifecycle
+
+    password, topic = tls_agent_smoke(compose, project, env, run, archive_only=True)
+    query = (
+        "import os; from sqlalchemy import create_engine,text; "
+        "from app.adapters.wal_bootstrap import read_setting; "
+        "engine=create_engine(read_setting('DATABASE_URL')); "
+        "row=engine.connect().execute(text("
+        "\"SELECT s.id, l.id FROM app.sources s JOIN logs.parsed_logs l ON l.source_id=s.id "
+        "WHERE s.topic_name=:topic AND l.raw=:raw ORDER BY l.backend_processed_at DESC LIMIT 1\""
+        "), {'topic':os.environ['TASK48_TOPIC'], 'raw':'task21 TLS smoke event'}).one_or_none(); "
+        "print(str(row[0])+' '+str(row[1]) if row else '')"
+    )
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        result = command([*compose, "exec", "-T", "-e", f"TASK48_TOPIC={topic}",
+                          "api", "python", "-c", query], env=env, capture=True).strip()
+        if result:
+            source_id, event_id = result.split()
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("TLS Fluent Bit event did not reach PostgreSQL")
+    verify_archive_lifecycle(compose, project, env, run, source_id, event_id, command,
+                             password=password, raw="task21 TLS smoke event",
+                             production=True, services=services,
+                             record_volumes=record_compose_volumes)
 
 
 def external_end_to_end(compose: list[str], project: str, env: dict[str, str], run: Path) -> None:
@@ -1919,6 +1966,8 @@ def main() -> None:
         help="Measure one TASK-46 ingest case or all eight fresh-data baseline measurements")
     parser.add_argument("--ingest-detailed", action="store_true",
         help="Enable opt-in consumer phase timing for an ingest baseline case")
+    parser.add_argument("--archive-only", action="store_true",
+        help="Verify real Fluent Bit ingestion and archive lifecycle in end-to-end or smoke-production")
     parser.add_argument("--ingest-run-dir", help=argparse.SUPPRESS)
     parser.add_argument("--ingest-keep-run", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--rcf", action="store_true", help="Run the mandatory Linux/JVM RCF gate in backend-db")
@@ -1944,6 +1993,10 @@ def main() -> None:
         parser.error("--wal requires backend-db without --rcf")
     if args.ingest_baseline and args.profile != "end-to-end":
         parser.error("--ingest-baseline requires end-to-end")
+    if args.archive_only and (args.profile not in {"end-to-end", "smoke-production"} or args.ingest_baseline or args.aggregate_only
+                              or args.aggregate_performance or args.detector_only or args.browser_only
+                              or args.browser_spec or args.pytest):
+        parser.error("--archive-only requires end-to-end or smoke-production without another scenario selector")
     if args.ingest_detailed and not args.ingest_baseline:
         parser.error("--ingest-detailed requires --ingest-baseline")
     if args.ingest_detailed and args.ingest_baseline in INGEST_MATRIX_SELECTORS:
@@ -2106,7 +2159,7 @@ def main() -> None:
         elif args.profile in {"smoke-development", "smoke-production", "end-to-end", "external-end-to-end"}:
             production = args.profile in {"smoke-production", "external-end-to-end"}
             services = ["postgres", "kafka", "kafka-acls", "migrate", "api", "provisioner", "aggregate-worker", "detector-worker", "proxy"]
-            if args.ingest_baseline:
+            if args.ingest_baseline or args.archive_only:
                 services.remove("aggregate-worker")
                 services.remove("detector-worker")
             if args.aggregate_only or args.aggregate_performance:
@@ -2122,7 +2175,7 @@ def main() -> None:
                 services.append("oidc-idp")
             if not production:
                 services.append("frontend")
-            command([*compose, "up", "--build", "-d", *(services if args.browser_only or args.aggregate_only or args.aggregate_performance else [] if args.profile.startswith("smoke-") else services)], env=env)
+            command([*compose, "up", "--build", "-d", *(services if args.browser_only or args.aggregate_only or args.aggregate_performance or args.archive_only else [] if args.profile.startswith("smoke-") else services)], env=env)
             command([*compose, "up", "-d", "--wait",
                      *(["--no-build"] if args.ingest_baseline in INGEST_MATRIX_SELECTORS else []), *services], env=env)
             if args.aggregate_performance:
@@ -2176,6 +2229,13 @@ def main() -> None:
                 else:
                     run_ingest_baseline(compose, project, env, run, command,
                                         args.ingest_baseline, args.ingest_detailed)
+                successful = True
+                return
+            if args.archive_only:
+                if production:
+                    production_archive_smoke(compose, project, env, run, services)
+                else:
+                    end_to_end(compose, project, env, run, archive_only=True, services=services)
                 successful = True
                 return
             if args.profile in {"smoke-development", "smoke-production", "end-to-end"}:
@@ -2265,9 +2325,10 @@ def main() -> None:
                         )]
                         print("\n".join(selected[-25:]).replace(env["POSTGRES_PASSWORD"], "[REDACTED]"), file=sys.stderr)
                     record_compose_volumes(project, env, run)
-                    command([*compose, "down", "--volumes", "--remove-orphans"], env=env)
+                    cleanup_compose = [*compose, "--profile", "archive"] if args.archive_only else compose
+                    command([*cleanup_compose, "down", "--volumes", "--remove-orphans"], env=env)
                     remove_recorded_volumes(project, env, run, before)
-                    for service in ("kafka", "kafka-acls", "migrate", "api", "provisioner", "wal-bootstrap", "wal-decoder", "aggregate-worker", "detector-worker", "frontend", "proxy", "browser", "oidc-browser", "oidc-idp", "ml-verification"):
+                    for service in ("kafka", "kafka-acls", "migrate", "api", "archive-worker", "provisioner", "wal-bootstrap", "wal-decoder", "aggregate-worker", "detector-worker", "frontend", "proxy", "browser", "oidc-browser", "oidc-idp", "ml-verification"):
                         image = f"{project}-{service}"
                         matches = command(["docker", "image", "ls", "--filter", f"reference={image}", "--format", "{{.Repository}}"], env=env, capture=True).splitlines()
                         if image in matches:

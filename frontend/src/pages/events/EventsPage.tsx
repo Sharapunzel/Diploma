@@ -112,6 +112,21 @@ function localDiagnostics(card: {
         : [],
   };
 }
+function localProcessedTime(card: { details?: unknown }): string {
+  const details = card.details;
+  if (!details || typeof details !== "object" || !("metadata" in details))
+    return "—";
+  const metadata = details.metadata;
+  if (
+    !metadata ||
+    typeof metadata !== "object" ||
+    !("backend_processed_at" in metadata)
+  )
+    return "—";
+  return typeof metadata.backend_processed_at === "string"
+    ? displayTime(metadata.backend_processed_at)
+    : "—";
+}
 function diagnosticText(value: unknown): string {
   if (!value || typeof value !== "object") return "Причина не уточнена";
   const item = value as Record<string, unknown>;
@@ -1022,11 +1037,24 @@ export const EventsPage = observer((props: EventsPageProps) => {
         {!!store.cardError && <AppRequestError error={store.cardError} />}
         {store.card && (
           <div className={styles.card}>
-            <div>Время: {displayTime(store.card.event_timestamp)}</div>
-            <div>
-              Исходное время / UTC: {store.card.event_timestamp} /{" "}
-              {utcTime(store.card.event_timestamp)}
-            </div>
+            {store.card.event_timestamp ? (
+              <>
+                <div>
+                  Время события: {displayTime(store.card.event_timestamp)}
+                </div>
+                <div>
+                  Исходное время / UTC: {store.card.event_timestamp} /{" "}
+                  {utcTime(store.card.event_timestamp)}
+                </div>
+              </>
+            ) : (
+              <div>Время события неизвестно</div>
+            )}
+            {store.card.source_type === "kafka" &&
+              store.card.details &&
+              "raw" in store.card.details && (
+                <div>Время обработки: {localProcessedTime(store.card)}</div>
+              )}
             {store.card.source_type === "kafka" &&
               store.card.details &&
               "raw" in store.card.details && (

@@ -1,4 +1,9 @@
 services:
+  archive-worker:
+    environment:
+      DATABASE_URL: ""
+      DATABASE_URL_FILE: /run/secrets/database_url
+    secrets: [database_url]
   detector-worker:
     environment:
       DATABASE_URL: ""

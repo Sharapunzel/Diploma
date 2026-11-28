@@ -25,6 +25,7 @@ from ...schemas.events import (
     LocalEventDetails,
     LocalEventMetadata,
 )
+from ...services.protocols.event_archive import EventArchiveService
 from ...services.protocols.events import EventQueryProvider
 
 
@@ -78,9 +79,11 @@ class LocalEventIdCodec:
 class PostgreSqlEventQueryProvider:
     source_type = "kafka"
 
-    def __init__(self, repository: EventQueryRepository, catalog: EcsCatalog, secret: str):
+    def __init__(self, repository: EventQueryRepository, catalog: EcsCatalog, secret: str,
+                 archive: EventArchiveService | None = None):
         self.repository = repository
         self.catalog = catalog
+        self.archive = archive
         secret_bytes = secret.encode("utf-8")
         self.ids = LocalEventIdCodec(secret)
         self.cursors = Fernet(
@@ -162,6 +165,10 @@ class PostgreSqlEventQueryProvider:
     def _decode_id(self, value: str) -> UUID:
         return self.ids.decode(value)
 
+    def has_deleted_history(self, source_id: UUID, start: datetime | None,
+                            end: datetime | None) -> bool:
+        return bool(self.archive and self.archive.has_deleted_history(source_id, start, end))
+
     def search(self, source_id: UUID, request: EventSearchRequest) -> EventSearchResponse:
         filters = []
         for index, item in enumerate(request.filters):
@@ -193,18 +200,21 @@ class PostgreSqlEventQueryProvider:
         fingerprint = self._fingerprint(source_id, request)
         after = None
         boundary = self.repository.snapshot_boundary()
+        generation = self.archive.generation(source_id) if self.archive else 0
         if request.cursor is not None:
             try:
                 payload = json.loads(self.cursors.decrypt(request.cursor.encode("ascii"), ttl=None))
                 if (
                     not isinstance(payload, dict)
-                    or set(payload) != {"source", "filters", "timestamp", "id", "snapshot"}
+                    or set(payload) != {"source", "filters", "timestamp", "id", "snapshot", "generation"}
                     or payload["source"] != str(source_id)
                     or payload["filters"] != fingerprint
                 ):
                     raise ValueError
                 timestamp = datetime.fromisoformat(payload["timestamp"])
                 boundary = datetime.fromisoformat(payload["snapshot"])
+                if payload["generation"] != generation:
+                    raise DomainError("archive_cursor_stale", "Archive changed; start a new search", 409)
                 if timestamp.tzinfo is None or boundary.tzinfo is None:
                     raise ValueError
                 after = (timestamp, UUID(payload["id"]))
@@ -220,6 +230,21 @@ class PostgreSqlEventQueryProvider:
             boundary,
             request.limit + 1,
         )
+        if self.archive:
+            archived = self.archive.search(
+                source_id, filters, request.timestamp_from, request.timestamp_to,
+                snapshot_boundary=boundary,
+            )
+            if self.archive.generation(source_id) != generation:
+                raise DomainError("archive_cursor_stale", "Archive changed; start a new search", 409)
+            combined = {row[0]: row for row in archived}
+            combined.update({row[0]: row for row in rows})
+            if after is not None:
+                combined = {identity: row for identity, row in combined.items()
+                            if ((row[1], identity) < after if request.sort == "desc"
+                                else (row[1], identity) > after)}
+            rows = sorted(combined.values(), key=lambda row: (row[1], row[0]),
+                          reverse=request.sort == "desc")[:request.limit + 1]
         more = len(rows) > request.limit
         rows = rows[: request.limit]
         items = [
@@ -243,6 +268,7 @@ class PostgreSqlEventQueryProvider:
                     "timestamp": timestamp.isoformat(),
                     "id": str(identity),
                     "snapshot": boundary.isoformat(),
+                    "generation": generation,
                 },
                 separators=(",", ":"),
             )
@@ -250,7 +276,12 @@ class PostgreSqlEventQueryProvider:
         return EventSearchResponse(items=items, has_more=more, next_cursor=next_cursor)
 
     def get(self, source_id: UUID, event_id: str) -> EventCard:
-        log = self.repository.get(source_id, self._decode_id(event_id))
+        identity = self._decode_id(event_id)
+        if self.archive and self.archive.is_deleted(source_id, identity):
+            raise DomainError("event_deleted", "Event was deleted", 410)
+        log = self.repository.get(source_id, identity)
+        if log is None and self.archive:
+            log = self.archive.get(source_id, identity)
         if log is None:
             raise DomainError("event_not_found", "Event not found", 404)
         timestamp = log.ecs_data.get("@timestamp")
@@ -259,7 +290,7 @@ class PostgreSqlEventQueryProvider:
             if event_time.tzinfo is None:
                 raise ValueError
         except (AttributeError, TypeError, ValueError):
-            raise DomainError("event_not_found", "Event not found", 404) from None
+            event_time = None
         return KafkaEventCard(
             source_id=source_id,
             source_type="kafka",
@@ -319,6 +350,11 @@ class EventQueryServiceImpl:
 
     def search(self, source_id: UUID, request: EventSearchRequest) -> EventSearchResponse:
         return self._provider(source_id).search(source_id, request)
+
+    def has_deleted_history(self, source_id: UUID, request: EventSearchRequest) -> bool:
+        provider = self._provider(source_id)
+        method = getattr(provider, "has_deleted_history", None)
+        return bool(method and method(source_id, request.timestamp_from, request.timestamp_to))
 
     def get(self, source_id: UUID, event_id: str) -> EventCard:
         return self._provider(source_id).get(source_id, event_id)

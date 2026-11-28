@@ -39,13 +39,13 @@ def test_dev_compose_passes_external_key_and_oidc_settings():
         "COMPOSE_SUBNET": "172.31.83.0/24",
         "PROXY_IP": "172.31.83.10",
     })
-    command = [
+    compose = [
         "docker", "compose", "-p", project,
         "-f", "docker-compose.yml", "-f", "docker-compose.dev.yml",
-        "config", "--format", "json",
     ]
     result = subprocess.run(
-        command, cwd=ROOT, env=environment, capture_output=True, text=True,
+        [*compose, "config", "--format", "json"],
+        cwd=ROOT, env=environment, capture_output=True, text=True,
         check=True, timeout=30,
     )
     config = json.loads(result.stdout)
@@ -53,8 +53,28 @@ def test_dev_compose_passes_external_key_and_oidc_settings():
     assert config["name"] == project
     assert {item["name"] for item in config["volumes"].values()} == {
         f"{project}_postgres_data", f"{project}_kafka_data",
-        f"{project}_frontend_node_modules",
+        f"{project}_frontend_node_modules", f"{project}_archive_data",
     }
+    archive_path = "/var/lib/diploma/archive"
+    api_mounts = [mount for mount in config["services"]["api"]["volumes"]
+                  if mount["target"] == archive_path]
+    assert len(api_mounts) == 1
+    assert api_mounts[0]["source"] == "archive_data" and api_mounts[0]["read_only"] is True
+    assert "archive-worker" not in config["services"]
+    archive_result = subprocess.run(
+        [*compose, "--profile", "archive", "config", "--format", "json"],
+        cwd=ROOT, env=environment, capture_output=True, text=True,
+        check=True, timeout=30,
+    )
+    archive_worker = json.loads(archive_result.stdout)["services"]["archive-worker"]
+    assert archive_worker["profiles"] == ["archive"]
+    assert archive_worker["command"] == ["python", "-m", "app.archive_entrypoint"]
+    worker_mounts = [mount for mount in archive_worker["volumes"]
+                     if mount["target"] == archive_path]
+    assert len(worker_mounts) == 1
+    assert worker_mounts[0]["source"] == "archive_data"
+    assert worker_mounts[0]["type"] == "volume" and not worker_mounts[0].get("read_only", False)
+    assert archive_worker["environment"]["ARCHIVE_COPY_ENABLED"] == "true"
     for key, value in expected.items():
         assert api[key] == value
     assert api["ENVIRONMENT"] == "development"

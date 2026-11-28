@@ -32,7 +32,7 @@ else:
     )
 
 ROOT = Path(__file__).resolve().parents[1]
-PRODUCTION = ("detectors.live.spec.ts", "aggregates.live.spec.ts", "findings.live.spec.ts", "proxy.session.spec.ts")
+PRODUCTION = ("detectors.live.spec.ts", "aggregates.live.spec.ts", "findings.live.spec.ts", "proxy.session.spec.ts", "events.spec.ts")
 
 WORKER_DIAGNOSTIC_SCRIPT = AUTO_WORKER_JOB_CAPTURE + '''
 import json, math, os, sys, time

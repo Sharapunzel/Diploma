@@ -254,6 +254,8 @@ describe("ApiClient", () => {
       "topic_identity_history_unknown",
       "source_configuration_changed",
       "external_configuration_changed",
+      "archive_delete_requires_worker",
+      "parsed_log_bulk_archive_conflict",
     ];
     for (const code of codes) {
       const text = errorText(new ApiError(409, code));

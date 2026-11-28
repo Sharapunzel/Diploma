@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     process_role: Literal["api", "provisioner"] = "api"
     log_level: str = "INFO"
     database_url: str = "postgresql+psycopg://localhost/diploma_db"
+    archive_root: Path | None = None
+    archive_copy_enabled: bool = False
     cors_origins: list[str] = []
     local_auth_enabled: bool = True
     oidc_enabled: bool = False
@@ -91,6 +93,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_security(self):
+        if self.archive_copy_enabled and self.archive_root is None:
+            raise ValueError("ARCHIVE_COPY_ENABLED requires ARCHIVE_ROOT")
+        if self.archive_root is not None and not self.archive_root.is_absolute():
+            raise ValueError("ARCHIVE_ROOT must be absolute")
         if self.oidc_dev_http_issuer:
             try:
                 dev_issuer = urlparse(self.oidc_dev_http_issuer)

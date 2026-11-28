@@ -30,7 +30,8 @@ export type EventRow = {
   fields: Record<string, unknown>;
   normalization_status?: "complete" | "partial" | null;
 };
-export type EventCard = EventRow & {
+export type EventCard = Omit<EventRow, "event_timestamp"> & {
+  event_timestamp: string | null;
   details?:
     | { raw: string; metadata: Record<string, unknown> }
     | Record<string, unknown>

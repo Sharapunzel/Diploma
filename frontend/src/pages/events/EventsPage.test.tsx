@@ -520,9 +520,12 @@ it("lets a reader inspect a disabled local source without delete actions", async
         id: "opaque",
         source_id: "local",
         source_type: "kafka",
-        event_timestamp: "2026-10-12T10:00:00Z",
+        event_timestamp: null,
         fields: { message: longMessage },
-        details: { raw: longMessage, metadata: { source: "test" } },
+        details: {
+          raw: longMessage,
+          metadata: { backend_processed_at: "2026-10-12T10:05:00Z" },
+        },
       });
     if (path.endsWith("/search"))
       return Promise.resolve({
@@ -583,6 +586,9 @@ it("lets a reader inspect a disabled local source without delete actions", async
   await user.click(within(table).getByRole("button", { name: "Открыть" }));
   const card = await screen.findByRole("dialog", { name: "Событие" });
   expect(within(card).getByText("Исходная запись")).not.toBeNull();
+  expect(within(card).getByText("Время события неизвестно")).not.toBeNull();
+  expect(within(card).getByText(/Время обработки:/)).not.toBeNull();
+  expect(within(card).queryByText(/Исходное время \/ UTC:/)).toBeNull();
   expect(
     within(card).getAllByRole("button", { name: "Развернуть" }).length,
   ).toBeGreaterThan(0);

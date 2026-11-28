@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import path from "node:path";
 
 const localId = "00000000-0000-4000-8000-000000000018";
 const externalId = "00000000-0000-4000-8000-000000000019";
@@ -104,9 +105,12 @@ for (const viewport of [
       } else if (path.includes("/events/") && method === "GET")
         body = {
           ...row("kafka"),
+          event_timestamp: null,
+          fields: { "@timestamp": "broken", message: "synthetic event" },
           details: {
             raw: "synthetic raw",
             metadata: {
+              backend_processed_at: "2026-10-12T10:05:00Z",
               normalization_status: "partial",
               normalization_diagnostics: [{ code: "event_time_fallback" }],
             },
@@ -137,8 +141,11 @@ for (const viewport of [
     await expect(
       page.getByRole("dialog", { name: "Фильтры и поля" }),
     ).toBeVisible();
-    await page.waitForTimeout(350);
-    await page.keyboard.press("Tab");
+    await page
+      .getByRole("dialog", { name: "Фильтры и поля" })
+      .getByRole("button", { name: "Close" })
+      .focus();
+    await page.keyboard.press("Shift+Tab");
     expect(
       await page.evaluate(
         () => !!document.activeElement?.closest('[role="dialog"]'),
@@ -180,6 +187,19 @@ for (const viewport of [
       .getByRole("button", { name: "Открыть" })
       .click();
     await expect(page.getByText("synthetic raw")).toBeVisible();
+    await expect(page.getByText("Время события неизвестно")).toBeVisible();
+    await expect(page.getByText(/Время обработки:/)).toBeVisible();
+    await expect(page.getByText(/Исходное время \/ UTC:/)).toHaveCount(0);
+    const screenshotDir = process.env.TASK48_SCREENSHOT_DIR;
+    if (screenshotDir && [320, 1440].includes(viewport.width)) {
+      await page.waitForTimeout(500);
+      await page.screenshot({
+        path: path.join(
+          screenshotDir,
+          `events-unknown-time-${viewport.width}.png`,
+        ),
+      });
+    }
     await expect(
       page.getByText(/Время события взято из времени сбора/),
     ).toBeVisible();

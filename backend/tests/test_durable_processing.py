@@ -47,6 +47,7 @@ COLLECTED_AT = datetime(2026, 3, 1, 11, 59, tzinfo=UTC)
 
 def _run_alembic(url: str, *args: str) -> None:
     environment = {**os.environ, "DATABASE_URL": url}
+    environment.pop("DATABASE_URL_FILE", None)
     subprocess.run(
         [sys.executable, "-m", "alembic", *args],
         cwd=BACKEND_DIR,
@@ -731,8 +732,9 @@ def test_bulk_delete_preserves_processing_identity(processing_database, clean_pr
 
 
 def test_migration_roundtrip_backfills_status_and_preserves_legacy_rows(
-    processing_database, processing_database_url, clean_processing_data
+    isolated_migration_database,
 ):
+    processing_database_url, processing_database = isolated_migration_database
     _run_alembic(processing_database_url, "downgrade", "0004_normalizer_json_rules")
     event_id = uuid4()
     collected = COLLECTED_AT.isoformat()

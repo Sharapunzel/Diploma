@@ -160,6 +160,7 @@ class LocalEventDetails(StrictRequest):
 
 class KafkaEventCard(EventCardBase):
     source_type: Literal["kafka"]
+    event_timestamp: datetime | None
     details: LocalEventDetails
 
 

@@ -1,0 +1,19 @@
+"""Storage-neutral archive file contract and immutable catalog values."""
+
+from datetime import date
+from typing import Protocol
+from uuid import UUID
+
+from ...event_archive_types import FrameInfo, PreparedPart
+
+
+class ArchiveFileStorage(Protocol):
+    def line_bytes(self, record: dict) -> bytes: ...
+    def prepare(self, part_id: UUID, source_identity: UUID, event_day: date | None,
+                records: list[dict]) -> PreparedPart: ...
+    def read_frame(self, relative_path: str, part_id: UUID, frame: FrameInfo,
+                   file_bytes: int, index_bytes: int) -> list[dict]: ...
+    def remove_part(self, relative_path: str, *, missing_ok: bool = False) -> None: ...
+    def verify_part(self, relative_path: str, part_id: UUID, frames: tuple[FrameInfo, ...],
+                    expected_sha256: str, expected_bytes: int) -> None: ...
+    def cleanup_orphans(self, source_identity: UUID, known_paths: set[str]) -> None: ...

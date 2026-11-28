@@ -1,6 +1,27 @@
 name: diploma
 
 services:
+  archive-worker:
+    profiles: [archive]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.archive_entrypoint"]
+    user: "0:0"
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-diploma_user}:${POSTGRES_PASSWORD:-diploma_password}@postgres:5432/${POSTGRES_DB:-diploma_db}
+      ARCHIVE_ROOT: /var/lib/diploma/archive
+      ARCHIVE_COPY_ENABLED: "true"
+    volumes:
+      - archive_data:/var/lib/diploma/archive
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [internal]
+
   detector-worker:
     platform: linux/amd64
     build:
@@ -123,6 +144,7 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     environment:
+      ARCHIVE_ROOT: /var/lib/diploma/archive
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-diploma_user}:diploma_password@postgres:5432/${POSTGRES_DB:-diploma_db}
       KAFKA_CONSUMERS_ENABLED: "true"
       KAFKA_METADATA_TIMEOUT_SECONDS: "5"
@@ -145,6 +167,8 @@ services:
       wal-decoder:
         condition: service_healthy
     secrets: [kafka_reader_password, agent_credentials_key]
+    volumes:
+      - archive_data:/var/lib/diploma/archive:ro
     networks: [internal]
 
   wal-bootstrap:
@@ -233,6 +257,7 @@ services:
         ipv4_address: ${PROXY_IP:-172.30.0.10}
 
 volumes:
+  archive_data:
   postgres_data:
   kafka_data:
 

@@ -61,8 +61,7 @@ def catalog():
     return PackagedEcsCatalog.load()
 
 
-@pytest.fixture
-def aggregate(database):
+def _create_aggregate(database):
     identity, schedule_id, source_id = uuid4(), uuid4(), uuid4()
     now = datetime.now(UTC)
     with database.session_factory.begin() as session:
@@ -75,6 +74,12 @@ def aggregate(database):
             rule_hash="f" * 64, original_boundary=now.isoformat(), timezone="UTC", created_at=now,
             created_by=uuid4(), state="active", request_key=uuid4().hex, request_hash="e" * 64,
             semantic_basis="event_time", execution_mode="current"))
+    return identity
+
+
+@pytest.fixture
+def aggregate(database):
+    identity = _create_aggregate(database)
     try:
         yield identity
     finally:
@@ -429,8 +434,9 @@ def test_read_projection_excludes_vectors_and_preserves_revision(database, catal
     assert card.revision == 1
 
 
-def test_command_migration_preserves_old_data_and_roles(database, aggregate):
-    url = os.environ["TEST_DATABASE_URL"]
+def test_command_migration_preserves_old_data_and_roles(isolated_migration_database):
+    url, database = isolated_migration_database
+    _create_aggregate(database)
     env = {**os.environ, "DATABASE_URL": url}
     env.pop("DATABASE_URL_FILE", None)
     with database.session_factory() as session:

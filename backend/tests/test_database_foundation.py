@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import psycopg
 import pytest
 from psycopg.types.json import Jsonb
+from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -45,7 +46,7 @@ GUEST_PERMISSIONS = [
 ]
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def database_urls():
     raw_url = os.getenv("TEST_DATABASE_URL")
     if not raw_url:
@@ -59,11 +60,25 @@ def database_urls():
     if parsed.get_backend_name() != "postgresql":
         pytest.fail("TEST_DATABASE_URL must use PostgreSQL")
 
-    sqlalchemy_url = parsed.render_as_string(hide_password=False)
-    psycopg_url = parsed.set(drivername="postgresql").render_as_string(
-        hide_password=False
-    )
-    return sqlalchemy_url, psycopg_url
+    name = f"diploma_test_foundation_{uuid4().hex[:12]}"
+    admin = create_engine(parsed.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    created = False
+    try:
+        with admin.connect() as connection:
+            connection.execute(text(f'CREATE DATABASE "{name}"'))
+        created = True
+        isolated = parsed.set(database=name)
+        yield (
+            isolated.render_as_string(hide_password=False),
+            isolated.set(drivername="postgresql").render_as_string(hide_password=False),
+        )
+    finally:
+        try:
+            if created:
+                with admin.connect() as connection:
+                    connection.execute(text(f'DROP DATABASE "{name}" WITH (FORCE)'))
+        finally:
+            admin.dispose()
 
 
 def run_alembic(sqlalchemy_url, *arguments):
@@ -81,14 +96,12 @@ def run_alembic(sqlalchemy_url, *arguments):
 @pytest.fixture
 def db(database_urls):
     sqlalchemy_url, psycopg_url = database_urls
-    run_alembic(sqlalchemy_url, "downgrade", "base")
     run_alembic(sqlalchemy_url, "upgrade", "head")
     connection = psycopg.connect(psycopg_url)
     try:
         yield connection
     finally:
         connection.close()
-        run_alembic(sqlalchemy_url, "downgrade", "base")
 
 
 def expect_constraint(db, statement, parameters=()):

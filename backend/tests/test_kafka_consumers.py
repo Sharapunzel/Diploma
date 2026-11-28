@@ -65,10 +65,12 @@ def stage1_consumer_capture_dependency(monkeypatch):
 
 
 def _run_alembic(url: str, *args: str) -> None:
+    environment = {**os.environ, "DATABASE_URL": url}
+    environment.pop("DATABASE_URL_FILE", None)
     subprocess.run(
         [sys.executable, "-m", "alembic", *args],
         cwd=BACKEND_DIR,
-        env={**os.environ, "DATABASE_URL": url},
+        env=environment,
         check=True,
         capture_output=True,
         text=True,
@@ -958,8 +960,9 @@ def test_postgres_failure_does_not_commit_or_advance_same_partition(
 
 
 def test_topic_identity_migration_roundtrip(
-    consumer_database, consumer_database_url, clean_consumer_data
+    isolated_migration_database,
 ):
+    consumer_database_url, consumer_database = isolated_migration_database
     connection_id, source_id = _source(consumer_database)
     with consumer_database.session_factory() as session:
         session.add(
@@ -1016,8 +1019,9 @@ def test_topic_identity_migration_roundtrip(
 
 
 def test_generation_migration_roundtrip_preserves_existing_ledger(
-    consumer_database, consumer_database_url, clean_consumer_data
+    isolated_migration_database,
 ):
+    consumer_database_url, consumer_database = isolated_migration_database
     connection_id, source_id = _source(consumer_database, enabled=False)
     with consumer_database.session_factory.begin() as session:
         session.add(ProcessedKafkaRecord(

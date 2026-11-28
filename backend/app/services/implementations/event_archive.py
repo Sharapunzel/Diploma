@@ -1,0 +1,304 @@
+"""Archive copy, selective read and recovery orchestration."""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+from ...core.errors import DomainError
+from ...event_archive_types import MAX_FRAME_BYTES, ArchiveFileError, FrameInfo
+from ...repositories.protocols.event_archive import EventArchiveRepository
+from ..protocols.archive_files import ArchiveFileStorage
+
+PAGE_LIMIT = 16
+SEARCH_FRAME_LIMIT = 4096
+SEARCH_SECONDS = 5.0
+LOGGER = logging.getLogger(__name__)
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _record(log, event_time: datetime | None) -> dict:
+    stamp = _utc(event_time)
+    return {
+        "id": str(log.id),
+        "source_identity": str(log.source_identity),
+        "source_id": str(log.source_id) if log.source_id else None,
+        "connection_id": str(log.connection_id) if log.connection_id else None,
+        "normalizer_id": str(log.normalizer_id) if log.normalizer_id else None,
+        "processed_record_id": str(log.processed_record_id) if log.processed_record_id else None,
+        "normalizer_version": log.normalizer_version,
+        "normalizer_name": log.normalizer_name,
+        "source_name": log.source_name,
+        "connection_name": log.connection_name,
+        "kafka_topic": log.kafka_topic,
+        "kafka_partition": log.kafka_partition,
+        "kafka_offset": log.kafka_offset,
+        "deduplication_key": log.deduplication_key,
+        "normalization_status": log.normalization_status,
+        "normalization_diagnostics": log.normalization_diagnostics,
+        "fluent_bit_collected_at": log.fluent_bit_collected_at.isoformat(),
+        "backend_received_at": log.backend_received_at.isoformat(),
+        "backend_processed_at": log.backend_processed_at.isoformat(),
+        "created_at": log.created_at.isoformat(),
+        "event_time": stamp.isoformat() if stamp else None,
+        "event_time_reason": log.event_time_reason,
+        "raw": log.raw,
+        "ecs_data": log.ecs_data,
+    }
+
+
+def _archived_log(record: dict):
+    values = record.copy()
+    for key in ("id", "source_identity", "source_id", "connection_id", "normalizer_id",
+                "processed_record_id"):
+        values[key] = UUID(values[key]) if values.get(key) else None
+    for key in ("fluent_bit_collected_at", "backend_received_at", "backend_processed_at",
+                "created_at", "event_time"):
+        values[key] = datetime.fromisoformat(values[key]) if values.get(key) else None
+    values["event_time_utc"] = values.pop("event_time")
+    return SimpleNamespace(**values)
+
+
+class EventArchiveServiceImpl:
+    def __init__(self, repository: EventArchiveRepository, files: ArchiveFileStorage | None,
+                 *, allow_release: bool = False, fault: Callable[[str], None] | None = None):
+        self.repository = repository
+        self.files = files
+        self.allow_release = allow_release
+        self.fault = fault or (lambda _: None)
+        self.cleanup_cursor: UUID | None = None
+        self.copy_cursor: UUID | None = None
+
+    def _files(self) -> ArchiveFileStorage:
+        if self.files is None:
+            raise DomainError("archive_root_unavailable", "Archive storage is unavailable", 503)
+        return self.files
+
+    def generation(self, source_identity: UUID) -> int:
+        return self.repository.generation(source_identity)
+
+    def is_deleted(self, source_identity: UUID, event_id: UUID) -> bool:
+        return self.repository.is_tombstoned(source_identity, event_id)
+
+    def has_deleted_history(self, source_identity: UUID, start: datetime | None,
+                            end: datetime | None) -> bool:
+        return self.repository.has_deleted_history(source_identity, start, end)
+
+    def archive_next_page(self, target_source_identity: UUID | None = None) -> int:
+        files = self._files()
+        cleanup_sources = ([target_source_identity] if target_source_identity else
+                           self.repository.cleanup_sources(32, self.cleanup_cursor))
+        for source_identity in cleanup_sources:
+            self.cleanup_cursor = source_identity
+            if self.repository.try_lock(source_identity):
+                try:
+                    try:
+                        self._cleanup_orphans(files, source_identity)
+                    except ArchiveFileError as error:
+                        LOGGER.error("archive_cleanup_failed source=%s reason=%s", source_identity, error)
+                        continue
+                    for retired in self.repository.retired_parts(source_identity):
+                        try:
+                            files.remove_part(retired.relative_path, missing_ok=True)
+                            self.repository.record_freed_file(retired.id)
+                        except (ArchiveFileError, OSError):
+                            continue
+                finally:
+                    self.repository.unlock(source_identity)
+        copy_sources = ([target_source_identity] if target_source_identity else
+                        self.repository.candidate_sources(32, self.copy_cursor))
+        for source_identity in copy_sources:
+            self.copy_cursor = source_identity
+            if not self.repository.try_lock(source_identity):
+                continue
+            page = []
+            try:
+                try:
+                    self._cleanup_orphans(files, source_identity)
+                except ArchiveFileError as error:
+                    LOGGER.error("archive_cleanup_failed source=%s reason=%s", source_identity, error)
+                    continue
+                page = self.repository.uncopied_page(source_identity, PAGE_LIMIT)
+                if not page:
+                    continue
+                _, first_time = page[0]
+                event_time = _utc(first_time)
+                day = event_time.date() if event_time else None
+                records = []
+                for log, projected_time in page:
+                    stamp = _utc(projected_time)
+                    if (stamp.date() if stamp else None) == day:
+                        record = _record(log, projected_time)
+                        if len(files.line_bytes(record)) > MAX_FRAME_BYTES:
+                            self.repository.report_failure(log.id, "event_too_large")
+                            return 0
+                        records.append(record)
+                records.sort(key=lambda row: (row["event_time"] or "", row["id"]))
+                part = files.prepare(uuid4(), source_identity, day, records)
+                self.fault("before_catalog_commit")
+                try:
+                    if self.repository.publish(part):
+                        self.fault("after_catalog_commit")
+                        return part.event_count
+                except Exception:
+                    # A lost commit response is resolved by the catalog on the next pass.
+                    self.repository.session.rollback()
+                    raise
+                # A confirmed rejected selection cannot become visible; remove only our file.
+                if part.relative_path not in self.repository.known_paths(source_identity):
+                    files.remove_part(part.relative_path)
+                return 0
+            finally:
+                self.repository.unlock(source_identity)
+        return 0
+
+    def _cleanup_orphans(self, files: ArchiveFileStorage, source_identity: UUID) -> None:
+        files.cleanup_orphans(source_identity, self.repository.known_paths(source_identity))
+
+    def search(self, source_identity: UUID, filters: list, start: datetime | None,
+               end: datetime | None, *, snapshot_boundary: datetime,
+               byte_budget: int = 16 * 1024 * 1024) -> list[tuple]:
+        try:
+            with self.repository.read_lock(source_identity):
+                return self._search_locked(source_identity, filters, start, end,
+                                           snapshot_boundary=snapshot_boundary,
+                                           byte_budget=byte_budget)
+        except RuntimeError as error:
+            if str(error) == "archive_busy":
+                raise DomainError("archive_busy", "Archive is busy", 503) from error
+            raise
+
+    def _search_locked(self, source_identity: UUID, filters: list, start: datetime | None,
+                       end: datetime | None, *, snapshot_boundary: datetime,
+                       byte_budget: int) -> list[tuple]:
+        frame_rows = self.repository.frames(source_identity, start, end)
+        if len(frame_rows) > SEARCH_FRAME_LIMIT:
+            raise DomainError("archive_query_budget_exceeded", "Archive query is too broad", 503)
+        if not frame_rows:
+            return []
+        files = self._files()
+        started = time.monotonic()
+        raw_bytes = 0
+        result = []
+        seen: set[UUID] = set()
+        for part, frame in frame_rows:
+            raw_bytes += frame.uncompressed_bytes
+            if raw_bytes > byte_budget or time.monotonic() - started > SEARCH_SECONDS:
+                raise DomainError("archive_query_budget_exceeded", "Archive query is too broad", 503)
+            info = FrameInfo(frame.ordinal, frame.file_offset, frame.compressed_bytes,
+                             frame.uncompressed_bytes, frame.event_count, frame.raw_sha256,
+                             frame.min_event_time, frame.max_event_time)
+            try:
+                records = files.read_frame(part.relative_path, part.id, info, part.file_bytes,
+                                           part.index_bytes)
+            except ArchiveFileError as error:
+                raise DomainError("archive_unavailable", "Archive data is unavailable", 503,
+                                  {"reason": str(error)}) from error
+            active_ids = self.repository.active_ids(part.id, frame.ordinal)
+            if not active_ids.issubset({UUID(row["id"]) for row in records}):
+                raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+            candidates = []
+            for record in records:
+                identity = UUID(record["id"])
+                if identity not in active_ids or identity in seen:
+                    continue
+                if UUID(record["source_identity"]) != source_identity:
+                    raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+                seen.add(identity)
+                timestamp = datetime.fromisoformat(record["event_time"]) if record["event_time"] else None
+                if (timestamp is None or start is not None and timestamp < start
+                        or end is not None and timestamp >= end
+                        or datetime.fromisoformat(record["created_at"]) > snapshot_boundary):
+                    continue
+                candidates.append(record)
+            matched = self.repository.matching_ids(candidates, filters) if candidates else set()
+            result.extend((UUID(row["id"]), datetime.fromisoformat(row["event_time"]),
+                           row["ecs_data"], row["normalization_status"])
+                          for row in candidates if UUID(row["id"]) in matched)
+        return result
+
+    def get(self, source_identity: UUID, event_id: UUID):
+        try:
+            with self.repository.read_lock(source_identity):
+                return self._get_locked(source_identity, event_id)
+        except RuntimeError as error:
+            if str(error) == "archive_busy":
+                raise DomainError("archive_busy", "Archive is busy", 503) from error
+            raise
+
+    def _get_locked(self, source_identity: UUID, event_id: UUID):
+        if self.repository.is_tombstoned(source_identity, event_id):
+            raise DomainError("event_deleted", "Event was deleted", 410)
+        locator = self.repository.locator(source_identity, event_id)
+        if locator is None:
+            return None
+        _, part, frame = locator
+        files = self._files()
+        info = FrameInfo(frame.ordinal, frame.file_offset, frame.compressed_bytes,
+                         frame.uncompressed_bytes, frame.event_count, frame.raw_sha256,
+                         frame.min_event_time, frame.max_event_time)
+        try:
+            records = files.read_frame(part.relative_path, part.id, info, part.file_bytes,
+                                       part.index_bytes)
+        except ArchiveFileError as error:
+            raise DomainError("archive_unavailable", "Archive data is unavailable", 503,
+                              {"reason": str(error)}) from error
+        matches = [row for row in records if row.get("id") == str(event_id)]
+        if len(matches) != 1 or matches[0].get("source_identity") != str(source_identity):
+            raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+        return _archived_log(matches[0])
+
+    def release_hot(self, source_identity: UUID, limit: int = PAGE_LIMIT) -> int:
+        """Isolated verification only until every direct reader is adapted in TASK-50."""
+        if not self.allow_release:
+            raise DomainError("archive_release_disabled", "Archive release is disabled", 403)
+        if not 1 <= limit <= PAGE_LIMIT:
+            raise DomainError("archive_release_limit_invalid", "Invalid release limit", 422)
+        if not self.repository.try_lock(source_identity):
+            raise DomainError("archive_busy", "Archive is busy", 503)
+        try:
+            ids = self.repository.release_candidates(source_identity, limit)
+            if not ids:
+                return 0
+            blocker = self.repository.blocking_aggregate_for_events(source_identity, ids)
+            if blocker is not None:
+                raise DomainError("archive_release_blocked", "Aggregate calculation is active", 409,
+                                  {"aggregate_id": str(blocker)})
+            files = self._files()
+            part_ids = self.repository.affected_parts(ids)
+            verified: set[UUID] = set()
+            for part in part_ids:
+                frames = self.repository.frames_for_part(part.id)
+                info = tuple(FrameInfo(frame.ordinal, frame.file_offset,
+                                       frame.compressed_bytes, frame.uncompressed_bytes,
+                                       frame.event_count, frame.raw_sha256,
+                                       frame.min_event_time, frame.max_event_time)
+                             for frame in frames)
+                try:
+                    files.verify_part(part.relative_path, part.id, info,
+                                      part.file_sha256, part.file_bytes)
+                    for frame in info:
+                        verified.update(UUID(row["id"]) for row in files.read_frame(
+                            part.relative_path, part.id, frame, part.file_bytes,
+                            part.index_bytes))
+                except (OSError, ArchiveFileError) as error:
+                    raise DomainError("archive_unavailable", "Archive data is unavailable", 503) from error
+            if not set(ids) <= verified:
+                raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+            try:
+                return self.repository.delete_hot_confirmed(source_identity, ids)
+            except ValueError as error:
+                self.repository.session.rollback()
+                raise DomainError("archive_release_blocked", "Archive release was blocked", 409,
+                                  {"reason": str(error)}) from error
+        finally:
+            self.repository.unlock(source_identity)

@@ -186,6 +186,10 @@ function abortError() {
 export function errorText(error: unknown): string {
   if (!(error instanceof ApiError)) return "Не удалось выполнить запрос.";
   const known: Record<string, string> = {
+    archive_delete_requires_worker:
+      "Архивное событие пока нельзя удалить через эту команду. Обратитесь к администратору.",
+    parsed_log_bulk_archive_conflict:
+      "Выбранная область содержит архивные события. Удаление не выполнено.",
     kafka_timeout: "Время ожидания Kafka истекло.",
     kafka_unavailable: "Kafka недоступна.",
     kafka_tls_failed:

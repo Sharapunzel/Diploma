@@ -36,6 +36,16 @@ from .detectors import (
     DetectorWarmup,
     Finding,
 )
+from .event_archive import (
+    EventArchiveDeletion,
+    EventArchiveDeletionMember,
+    EventArchiveEpoch,
+    EventArchiveEvent,
+    EventArchiveFailure,
+    EventArchiveFrame,
+    EventArchivePart,
+    EventArchiveTombstone,
+)
 from .logs import (
     AvailabilityMarker,
     InputAttestation,
@@ -72,6 +82,14 @@ __all__ = [
     "DetectorOutcome",
     "DetectorRecovery",
     "DetectorWarmup",
+    "EventArchiveDeletion",
+    "EventArchiveDeletionMember",
+    "EventArchiveEpoch",
+    "EventArchiveEvent",
+    "EventArchiveFailure",
+    "EventArchiveFrame",
+    "EventArchivePart",
+    "EventArchiveTombstone",
     "ExternalConnection",
     "Finding",
     "FluentBitAgent",

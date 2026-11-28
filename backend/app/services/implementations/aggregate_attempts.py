@@ -56,6 +56,8 @@ class AggregateAttemptService:
             raise CommitResolutionError(error) from error
 
     def reserve(self, aggregate, schedule, index, origin, cohort_key, start, end, budget):
+        if not self.repository.try_archive_read_lock(aggregate.source_identity):
+            raise DomainError("archive_busy", "Archive is busy", 503)
         self.repository.read_budget(budget.milliseconds())
         reference = self.repository.execution_now()
         elapsed = monotonic() - budget.started

@@ -68,11 +68,13 @@ class ParsedLogServiceImpl:
         unit_of_work: UnitOfWork,
         catalog: EcsCatalog,
         cursor_codec: CursorCodec,
+        archive=None,
     ):
         self.repository = repository
         self.unit_of_work = unit_of_work
         self.catalog = catalog
         self.cursor_codec = cursor_codec
+        self.archive = archive
 
     def search(self, request: ParsedLogSearchRequest) -> ParsedLogSearchResponse:
         filters: list[ValidatedEcsFilter] = []
@@ -193,11 +195,25 @@ class ParsedLogServiceImpl:
         return ParsedLogDetail.from_model(log)
 
     def delete(self, log_id: UUID) -> None:
+        locked_source = None
         try:
             log = self.repository.find_by_id(log_id)
             if log is None:
+                if self.archive is not None and self.archive.has_active_locator(log_id):
+                    raise DomainError("archive_delete_requires_worker",
+                                      "Archived event deletion requires archive cleanup", 409)
                 raise DomainError("parsed_log_not_found", "Parsed log not found", 404)
-            self.repository.delete(log)
+            if self.archive is not None and log.source_identity is not None:
+                if not self.archive.try_lock(log.source_identity):
+                    raise DomainError("archive_busy", "Archive is busy", 503)
+                locked_source = log.source_identity
+                if self.archive.locator(log.source_identity, log_id) is not None:
+                    raise DomainError("archive_delete_requires_worker",
+                                      "Archived event deletion requires archive cleanup", 409)
+                if not self.archive.tombstone_single(log.source_identity, log_id):
+                    raise DomainError("parsed_log_not_found", "Parsed log not found", 404)
+            else:
+                self.repository.delete(log)
             self.unit_of_work.commit()
         except DomainError:
             self.unit_of_work.rollback()
@@ -209,6 +225,9 @@ class ParsedLogServiceImpl:
                 extra={"error_type": type(error).__name__},
             )
             raise DomainError("internal_error", "Internal server error", 500) from None
+        finally:
+            if locked_source is not None:
+                self.archive.unlock(locked_source)
 
     def delete_many(
         self, request: ParsedLogBulkDeleteRequest
@@ -217,12 +236,25 @@ class ParsedLogServiceImpl:
             raise DomainError(
                 "deletion_scope_required", "A source or time range is required", 422
             )
+        locked = False
         try:
+            if self.archive is not None:
+                locked = self.archive.try_bulk_lock()
+                if not locked:
+                    raise DomainError("archive_busy", "Archive is busy", 503)
+                if self.archive.bulk_delete_conflicts(
+                    request.source_id, request.timestamp_from, request.timestamp_to
+                ):
+                    raise DomainError("parsed_log_bulk_archive_conflict",
+                                      "Archived events require the archive deletion operation", 409)
             deleted = self.repository.delete_many(
                 request.source_id, request.processed_from, request.processed_to,
                 request.timestamp_from, request.timestamp_to,
             )
             self.unit_of_work.commit()
+        except DomainError:
+            self.unit_of_work.rollback()
+            raise
         except Exception as error:  # noqa: BLE001 -- rollback and sanitize all adapter failures.
             self.unit_of_work.rollback()
             LOGGER.error(
@@ -230,4 +262,7 @@ class ParsedLogServiceImpl:
                 extra={"error_type": type(error).__name__},
             )
             raise DomainError("internal_error", "Internal server error", 500) from None
+        finally:
+            if locked:
+                self.archive.unlock_bulk()
         return ParsedLogBulkDeleteResponse(deleted_count=deleted)

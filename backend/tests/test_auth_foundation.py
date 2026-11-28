@@ -613,6 +613,7 @@ def test_0004_legacy_roundtrip_and_enabled_source(auth_database_url, auth_databa
 
 def run_alembic(database_url: str, *arguments: str):
     environment = {**os.environ, "DATABASE_URL": database_url}
+    environment.pop("DATABASE_URL_FILE", None)
     return subprocess.run(
         [sys.executable, "-m", "alembic", *arguments],
         cwd=BACKEND_DIR,
@@ -4872,7 +4873,8 @@ def test_parsed_log_database_failures_rollback_without_logging_values(caplog):
     assert "sensitive search value" not in caplog.text
 
 
-def test_parsed_log_migration_backfills_normalizer_snapshots(auth_database_url, auth_database):
+def test_parsed_log_migration_backfills_normalizer_snapshots(isolated_migration_database):
+    auth_database_url, auth_database = isolated_migration_database
     run_alembic(auth_database_url, "downgrade", "0002_auth_sessions")
     try:
         now = datetime.now(UTC)

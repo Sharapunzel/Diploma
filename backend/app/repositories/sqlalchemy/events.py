@@ -19,11 +19,11 @@ from sqlalchemy.dialects.postgresql import ARRAY, INET, JSONB
 from sqlalchemy.orm import Session
 
 from ...ecs import EcsField
-from ...models import ExternalConnection, ParsedLog, Source
+from ...models import EventArchivePart, EventArchiveTombstone, ExternalConnection, ParsedLog, Source
 
 
-def _path(field: EcsField):
-    return ParsedLog.ecs_data[tuple(field.name.split("."))]
+def _path(field: EcsField, document=None):
+    return (ParsedLog.ecs_data if document is None else document)[tuple(field.name.split("."))]
 
 
 def _text(path):
@@ -84,8 +84,9 @@ def _typed_date_or_ip(value, field_type: str):
     return case((valid, cast(text_value, INET())), else_=None)
 
 
-def _filter_clause(field: EcsField, operator: str, value):
-    path = _path(field)
+def _filter_clause(field: EcsField, operator: str, value, document=None):
+    document = ParsedLog.ecs_data if document is None else document
+    path = _path(field, document)
     if operator == "exists":
         return path.is_not(None)
     if operator == "not_exists":
@@ -140,12 +141,12 @@ def _filter_clause(field: EcsField, operator: str, value):
             invalid_values = exists(select(1).select_from(members).where(~candidate_valid))
             valid_parent = and_(func.jsonb_typeof(path) == "array", ~invalid_values)
             matched = or_(
-                *(ParsedLog.ecs_data.contains(_nested(field.name, [item])) for item in values)
+                *(document.contains(_nested(field.name, [item])) for item in values)
             )
             return (
                 and_(valid_parent, matched) if operator != "neq" else and_(valid_parent, ~matched)
             )
-        matches = or_(*(ParsedLog.ecs_data.contains(_nested(field.name, item)) for item in values))
+        matches = or_(*(document.contains(_nested(field.name, item)) for item in values))
         well_formed = _is_valid_value(path, field.type)
         return and_(well_formed, ~matches) if operator == "neq" else and_(well_formed, matches)
     if operator in {"contains", "starts_with", "ends_with"}:
@@ -156,7 +157,7 @@ def _filter_clause(field: EcsField, operator: str, value):
             "text",
             "match_only_text",
         }:
-            return _filter_clause(field, "eq", value)
+            return _filter_clause(field, "eq", value, document)
         text_value = _text(path)
         value = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = {"contains": f"%{value}%", "starts_with": f"{value}%", "ends_with": f"%{value}"}[
@@ -215,6 +216,19 @@ class SqlAlchemyEventQueryRepository:
         row = self.session.execute(
             select(Source.source_type, Source.is_enabled).where(Source.id == source_id)
         ).one_or_none()
+        if row is None and (
+            self.session.scalar(select(ParsedLog.id).where(
+                ParsedLog.source_identity == source_id).limit(1)
+            ) is not None
+            or self.session.scalar(select(EventArchivePart.id).where(
+                EventArchivePart.source_identity == source_id,
+                EventArchivePart.retired_at.is_(None)).limit(1)
+            ) is not None
+            or self.session.scalar(select(EventArchiveTombstone.event_id).where(
+                EventArchiveTombstone.source_identity == source_id).limit(1)
+            ) is not None
+        ):
+            return ("kafka", False)
         return row
 
     def external_source(self, source_id: UUID):
@@ -240,7 +254,7 @@ class SqlAlchemyEventQueryRepository:
     ):
         event_time = _timestamp_expression()
         statement = select(ParsedLog.id, event_time, ParsedLog.ecs_data, ParsedLog.normalization_status).where(
-            ParsedLog.source_id == source_id,
+            ParsedLog.source_identity == source_id,
             ParsedLog.created_at <= snapshot_boundary,
             event_time.is_not(None),
         )
@@ -265,5 +279,5 @@ class SqlAlchemyEventQueryRepository:
 
     def get(self, source_id: UUID, event_id: UUID):
         return self.session.scalar(
-            select(ParsedLog).where(ParsedLog.source_id == source_id, ParsedLog.id == event_id)
+            select(ParsedLog).where(ParsedLog.source_identity == source_id, ParsedLog.id == event_id)
         )
