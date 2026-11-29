@@ -27,7 +27,7 @@ import urllib.request
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 from threading import Event, Thread
@@ -280,7 +280,7 @@ class _Api:
         except urllib.error.HTTPError as error:
             try:
                 decoded = json.loads(error.read())
-                code = decoded.get("error", {}).get("code", "unknown")
+                code = decoded.get("code") or decoded.get("error", {}).get("code", "unknown")
             except (ValueError, AttributeError):
                 code = "unknown"
             raise RuntimeError(
@@ -997,10 +997,14 @@ _RELATIONS = (
     "logs.processed_kafka_records",
     "logs.processing_errors",
     "logs.availability_markers",
+    "logs.event_archive_parts",
+    "logs.event_archive_frames",
+    "logs.event_archive_events",
+    "logs.event_archive_failures",
 )
 
 
-def _database_snapshot(engine, inputs: list[_Input]) -> dict[str, Any]:
+def _database_snapshot(engine, inputs: list[_Input], *, archive_metrics: bool = False) -> dict[str, Any]:
     from sqlalchemy import text
 
     result: dict[str, Any] = {"sources": {}, "relations": {}}
@@ -1086,6 +1090,62 @@ def _database_snapshot(engine, inputs: list[_Input]) -> dict[str, Any]:
                 "errors": dict(errors),
                 "partitions": partitions,
             }
+            if archive_metrics:
+                archived = connection.execute(text(
+                    "SELECT count(*) FILTER (WHERE p.normalization_status = 'complete') AS complete, "
+                    "count(*) AS total, coalesce(sum(a.serialized_bytes), 0) AS serialized_bytes "
+                    "FROM logs.event_archive_events a "
+                    "JOIN logs.parsed_logs p ON p.id = a.event_id "
+                    "WHERE a.source_identity = :source_id"
+                ), {"source_id": item.source_id}).one()
+                failures = connection.execute(text(
+                    "SELECT reason, count(*) FROM logs.event_archive_failures f "
+                    "JOIN logs.parsed_logs p ON p.id = f.event_id "
+                    "WHERE p.source_identity = :source_id GROUP BY reason"
+                ), {"source_id": item.source_id}).all()
+                result["sources"][item.name]["archive"] = {
+                    "complete": archived.complete,
+                    "total": archived.total,
+                    "serialized_bytes": archived.serialized_bytes,
+                    "failures": dict(failures),
+                    "complete_pending": max(0, dict(event_counts).get("complete", 0) - archived.complete),
+                }
+        if archive_metrics:
+            catalog = connection.execute(text(
+                "SELECT count(*), coalesce(sum(file_bytes), 0), "
+                "coalesce(sum(uncompressed_bytes), 0) FROM logs.event_archive_parts "
+                "WHERE retired_at IS NULL"
+            )).one()
+            result["archive_catalog"] = {
+                "parts": catalog[0], "file_bytes": catalog[1],
+                "uncompressed_bytes": catalog[2],
+            }
+    return result
+
+
+def _archive_pending_detail(engine, inputs: list[_Input]) -> dict[str, Any]:
+    """Measure uncopied durable history outside the timed input interval."""
+    from sqlalchemy import text
+
+    result = {}
+    with engine.connect() as connection:
+        for item in inputs:
+            row = connection.execute(text(
+                "SELECT count(*) AS events, "
+                "count(*) FILTER (WHERE p.normalization_status = 'complete') AS complete, "
+                "coalesce(sum(octet_length(p.raw) + pg_column_size(p.ecs_data)), 0) AS hot_bytes, "
+                "extract(epoch FROM clock_timestamp() - min(p.created_at)) AS oldest_age_seconds "
+                "FROM logs.parsed_logs p WHERE p.source_identity = :source_id "
+                "AND NOT EXISTS (SELECT 1 FROM logs.event_archive_events a WHERE a.event_id = p.id) "
+                "AND NOT EXISTS (SELECT 1 FROM logs.event_archive_failures f WHERE f.event_id = p.id) "
+                "AND NOT EXISTS (SELECT 1 FROM logs.event_archive_tombstones t WHERE t.event_id = p.id)"
+            ), {"source_id": item.source_id}).one()
+            result[item.name] = {
+                "events": row.events, "complete": row.complete,
+                "hot_column_bytes": row.hot_bytes,
+                "oldest_age_seconds": (round(float(row.oldest_age_seconds), 3)
+                                       if row.oldest_age_seconds is not None else None),
+            }
     return result
 
 
@@ -1163,6 +1223,7 @@ def _volume_sizes(
     for service, path in (
         ("postgres", "/var/lib/postgresql"),
         ("kafka", "/var/lib/kafka/data"),
+        ("api", "/var/lib/diploma/archive"),
     ):
         try:
             output = command(
@@ -1181,7 +1242,7 @@ def _docker_stats(
     compose: list[str], inputs: list[_Input], env: dict[str, str], command: Callable
 ) -> dict[str, Any]:
     names: dict[str, str] = {}
-    for service in ("api", "postgres", "kafka"):
+    for service in ("api", "postgres", "kafka", "archive-worker"):
         container = command(
             [*compose, "ps", "-q", service], env=env, capture=True
         ).strip()
@@ -1227,6 +1288,10 @@ def _version_metadata(
         "backend/app/repositories/sqlalchemy/processing.py",
         "backend/app/normalization/engine.py",
         "backend/app/kafka.py",
+        "backend/app/event_archive_worker.py",
+        "backend/app/services/implementations/event_archive.py",
+        "backend/app/repositories/sqlalchemy/event_archive.py",
+        "backend/app/adapters/event_archive_files.py",
         "scripts/ingest_baseline.py",
         "scripts/ingest_baseline_browser.py",
         "scripts/agent_test_profiles.py",
@@ -1275,6 +1340,7 @@ def _version_metadata(
         "proxy",
         "frontend",
         "migrate",
+        "archive-worker",
     ):
         container = command(
             [*compose, "ps", "-a", "-q", service], env=env, capture=True
@@ -1319,6 +1385,11 @@ def _version_metadata(
         "memory_bytes": 256 * 1024 * 1024,
         "nano_cpus": 1_000_000_000,
     }
+    if env.get("INGEST_ARCHIVE_COMPARE") == "1":
+        tag = f"{env['COMPOSE_PROJECT_NAME']}-archive-worker"
+        result["archive_worker_image_id"] = command(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+            env=env, capture=True).strip()
     return result
 
 
@@ -1337,7 +1408,8 @@ def _snapshot(
         "elapsed_seconds": round(time.monotonic() - started, 3),
         "observed_at": datetime.now(UTC).isoformat(),
         "kafka": _kafka_positions(inputs, env),
-        "database": _database_snapshot(engine, inputs),
+        "database": _database_snapshot(engine, inputs,
+            archive_metrics=env.get("INGEST_ARCHIVE_COMPARE") == "1"),
         "docker": _docker_stats(compose, inputs, env, command) if include_stats else {},
     }
     result["duration_seconds"] = round(time.monotonic() - observed_from, 3)
@@ -1430,12 +1502,27 @@ def _feed(
             stream.close()
 
 
+def _sample_search_payload(sample: _ApiSample, *, narrow_time: bool) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "filters": [{"field": "message", "operator": "eq", "value": sample.line}],
+        "sort": "asc",
+        "limit": 2,
+    }
+    if narrow_time:
+        event_time = datetime.fromisoformat(sample.line[:19]).replace(tzinfo=UTC)
+        payload["timestamp_from"] = event_time.isoformat()
+        payload["timestamp_to"] = (event_time + timedelta(seconds=1)).isoformat()
+    return payload
+
+
 def _poll_samples(
     api: _Api,
     samples: list[_ApiSample],
     durations_ms: list[float],
     *,
     max_checks: int = 12,
+    narrow_time: bool = False,
+    busy_retries: Counter[str] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     now = time.monotonic()
@@ -1458,18 +1545,21 @@ def _poll_samples(
         sample.attempts += 1
         try:
             requested = time.monotonic()
-            response = api.request(
-                "POST",
-                f"/events/sources/{sample.source_id}/search",
-                {
-                    "filters": [
-                        {"field": "message", "operator": "eq", "value": sample.line}
-                    ],
-                    "sort": "asc",
-                    "limit": 2,
-                },
-                timeout=15,
-            )
+            for attempt in range(5):
+                try:
+                    response = api.request(
+                        "POST",
+                        f"/events/sources/{sample.source_id}/search",
+                        _sample_search_payload(sample, narrow_time=narrow_time),
+                        timeout=15,
+                    )
+                    break
+                except RuntimeError as error:
+                    if "code=archive_busy" not in str(error) or attempt == 4:
+                        raise
+                    if busy_retries is not None:
+                        busy_retries["archive_busy"] += 1
+                    time.sleep(0.1)
             durations_ms.append((time.monotonic() - requested) * 1000)
             matched = [
                 item
@@ -1487,8 +1577,9 @@ def _poll_samples(
                 sample.last_absent_at = datetime.now(UTC).isoformat()
         except (RuntimeError, KeyError, TypeError) as error:
             durations_ms.append((time.monotonic() - requested) * 1000)
+            code = re.search(r"code=([a-z0-9_]+)", str(error))
             errors.append(
-                f"api_sample_error:{sample.input_name}:{type(error).__name__}"
+                f"api_sample_error:{sample.input_name}:{code.group(1) if code else type(error).__name__}"
             )
     return errors
 
@@ -1673,6 +1764,9 @@ def _compact_observation(snapshot: dict[str, Any]) -> dict[str, Any]:
             }
             for name, item in snapshot["database"]["sources"].items()
         },
+        "archive": {name: item.get("archive") for name, item in
+                    snapshot["database"]["sources"].items() if "archive" in item},
+        "archive_catalog": snapshot["database"].get("archive_catalog"),
         "resources": {
             name: {
                 "cpu": item.get("CPUPerc"),
@@ -1723,6 +1817,17 @@ def _interval_rates(
             "queue_growth_positions": (last_high - last_commit)
             - (first_high - first_commit),
         }
+        first_archive = start["database"]["sources"][item.name].get("archive")
+        last_archive = end["database"]["sources"][item.name].get("archive")
+        if first_archive is not None and last_archive is not None:
+            result["sources"][item.name]["archive"] = {
+                "complete_delta": last_archive["complete"] - first_archive["complete"],
+                "complete_rate_per_second": round(
+                    (last_archive["complete"] - first_archive["complete"]) / seconds, 3),
+                "pending_start": first_archive["complete_pending"],
+                "pending_end": last_archive["complete_pending"],
+                "pending_growth": last_archive["complete_pending"] - first_archive["complete_pending"],
+            }
     return result
 
 
@@ -1936,6 +2041,64 @@ def _run_restart(
     report["api_control_rids"] = [_rid(first), _rid(last)]
 
 
+def _archive_diagnostic_probe(compose: list[str], env: dict[str, str], command: Callable) -> None:
+    """Time real archive pages after a separate load, outside the measured interval."""
+    command([*compose, "stop", "archive-worker"], env=env)
+    worker_logs = command([*compose, "logs", "--no-color", "--tail", "100",
+                           "archive-worker"], env=env, capture=True)
+    print("ARCHIVE_DIAGNOSTIC_WORKER_ERRORS " + json.dumps([
+        line for line in worker_logs.splitlines()
+        if "ERROR" in line or "Traceback" in line or "Exception" in line
+    ][-20:]), flush=True)
+    probe = '''
+import json
+import time
+from collections import defaultdict
+from app.adapters.event_archive_files import ArchiveFileStore
+from app.adapters.wal_bootstrap import read_setting
+from app.config import settings
+from app.db import Database
+from app.repositories.sqlalchemy.event_archive import SqlAlchemyEventArchiveRepository
+from app.services.implementations.event_archive import EventArchiveServiceImpl
+
+timings = defaultdict(list)
+def timed(obj, name):
+    original = getattr(obj, name)
+    def wrapper(*args, **kwargs):
+        started = time.monotonic()
+        try:
+            return original(*args, **kwargs)
+        finally:
+            timings[name].append(round(1000 * (time.monotonic() - started), 3))
+    setattr(obj, name, wrapper)
+
+database = Database(read_setting("DATABASE_URL"))
+try:
+    for page in range(8):
+        with database.session_factory() as session:
+            repository = SqlAlchemyEventArchiveRepository(session)
+            files = ArchiveFileStore(settings.archive_root)
+            for method in ("cleanup_sources", "candidate_sources", "known_paths",
+                           "uncopied_page", "publish", "try_lock", "unlock"):
+                timed(repository, method)
+            for method in ("cleanup_orphans", "prepare"):
+                timed(files, method)
+            archive = EventArchiveServiceImpl(repository, files)
+            started = time.monotonic()
+            count = archive.archive_next_page()
+            session.rollback()
+            print("ARCHIVE_DIAGNOSTIC_PAGE " + json.dumps({
+                "page": page, "events": count,
+                "elapsed_ms": round(1000 * (time.monotonic() - started), 3),
+                "timings_ms": {name: values[-2:] for name, values in timings.items()},
+            }, separators=(",", ":")), flush=True)
+finally:
+    database.dispose()
+'''
+    command([*compose, "run", "--rm", "--no-deps", "-T", "--user", "10001:10001", "archive-worker",
+             "python", "-c", probe], env=env, timeout=180)
+
+
 def _run_continuous(
     engine,
     api: _Api,
@@ -1949,6 +2112,9 @@ def _run_continuous(
     report: dict[str, Any],
     admin: tuple[str, str],
 ) -> None:
+    narrow_api_checks = env.get("INGEST_ARCHIVE_COMPARE") == "1"
+    report["api_control_query"] = ("message_eq_plus_one_second_ecs_range"
+                                    if narrow_api_checks else "message_eq_all_history")
     for item in inputs:
         if not item.existing_file:
             _start_agent(item, compose, project, env, command)
@@ -1973,6 +2139,7 @@ def _run_continuous(
     writer.start()
     observations: list[dict[str, Any]] = []
     sample_errors: Counter[str] = Counter()
+    sample_busy_retries: Counter[str] = Counter()
     measure_started = False
     next_observation = started + SAMPLE_INTERVAL_SECONDS
     next_api_poll = started + WARMUP_SECONDS
@@ -2053,7 +2220,9 @@ def _run_continuous(
                     )
                     next_observation += missed * SAMPLE_INTERVAL_SECONDS
             if measure_started and now >= next_api_poll:
-                sample_errors.update(_poll_samples(api, samples, api_durations_ms))
+                sample_errors.update(_poll_samples(
+                    api, samples, api_durations_ms, narrow_time=narrow_api_checks,
+                    busy_retries=sample_busy_retries))
                 next_api_poll = time.monotonic() + API_POLL_SECONDS
             time.sleep(0.05)
         writer.join(timeout=10)
@@ -2072,6 +2241,8 @@ def _run_continuous(
         report["measure_end"] = _snapshot(
             engine, inputs, compose, env, command, started
         )
+        if report["archive_enabled"]:
+            report["archive_pending_at_measure_end"] = _archive_pending_detail(engine, inputs)
         report["source_diagnostics_at_measure_end"] = {}
         for item in inputs:
             try:
@@ -2093,19 +2264,46 @@ def _run_continuous(
         report["volume_measure_end"] = _volume_sizes(compose, env, command)
         if not measure_started:
             raise RuntimeError("The 120-second measurement phase never started")
+        if env.get("INGEST_ARCHIVE_DIAGNOSTIC") == "1":
+            _archive_diagnostic_probe(compose, env, command)
+        if env.get("INGEST_ARCHIVE_RESTART") == "1":
+            command([*compose, "stop", "archive-worker"], env=env)
+            stopped = _snapshot(engine, inputs, compose, env, command, started)
+            time.sleep(10)
+            command([*compose, "start", "archive-worker"], env=env)
+            report["archive_restart"] = {
+                "stopped_at": stopped["elapsed_seconds"],
+                "pending_before_restart": {name: info["archive"]["complete_pending"]
+                    for name, info in stopped["database"]["sources"].items()},
+            }
         drain_started = writer_done_at[0][0]
-        drain_deadline = drain_started + (0 if case in THROUGHPUT_CASES else DRAIN_SECONDS)
+        drain_deadline = drain_started + (0 if env.get("INGEST_ARCHIVE_DIAGNOSTIC") == "1"
+                                          or case in THROUGHPUT_CASES and
+                                          not report["archive_enabled"] else DRAIN_SECONDS)
         latest = report["measure_end"]
         while time.monotonic() < drain_deadline:
             latest = _snapshot(engine, inputs, compose, env, command, started)
             observations.append(_compact_observation(latest))
-            sample_errors.update(_poll_samples(api, samples, api_durations_ms))
-            if _is_drained(_drain_state(latest, inputs, case)):
+            sample_errors.update(_poll_samples(
+                api, samples, api_durations_ms, narrow_time=narrow_api_checks,
+                busy_retries=sample_busy_retries))
+            archive_pending = sum(info.get("archive", {}).get("complete_pending", 0)
+                                  for info in latest["database"]["sources"].values())
+            if _is_drained(_drain_state(latest, inputs, case)) and archive_pending == 0:
                 break
             time.sleep(
                 min(SAMPLE_INTERVAL_SECONDS, max(0, drain_deadline - time.monotonic()))
             )
         report["after_drain"] = latest
+        if report["archive_enabled"]:
+            report["archive_pending_after_drain"] = _archive_pending_detail(engine, inputs)
+            worker_logs = command([*compose, "logs", "--no-color", "--tail", "1000",
+                                   "archive-worker"], env=env, capture=True)
+            report["archive_worker_log_errors"] = {
+                "copy_failures": worker_logs.count("event archive copy failed"),
+                "cleanup_failures": worker_logs.count("archive_cleanup_failed"),
+                "tracebacks": worker_logs.count("Traceback (most recent call last)"),
+            }
         report["drain_seconds"] = round(time.monotonic() - drain_started, 3)
         report["volume_after_drain"] = _volume_sizes(compose, env, command)
         report["observations"] = observations
@@ -2142,6 +2340,7 @@ def _run_continuous(
             }
         report["api_latency"] = _samples_report(samples, inputs)
         report["api_observation_errors"] = dict(sample_errors)
+        report["api_transient_busy_retries"] = dict(sample_busy_retries)
         report["api_observer_request_ms"] = _percentiles(api_durations_ms)
         report["api_observer_max_checks_per_cycle"] = 12
         report["input_files"] = _input_file_info(inputs)
@@ -2326,6 +2525,7 @@ def run_ingest_baseline(
     report: dict[str, Any] = {
         "case": case,
         "project": project,
+        "archive_enabled": env.get("INGEST_ARCHIVE_ENABLED") == "1",
         "instrumented": detailed,
         "profile": "end-to-end --ingest-baseline",
         "fixture": _fixture_info(),
@@ -2462,6 +2662,7 @@ def run_ingest_baseline(
         summary = {
             "case": case,
             "project": project,
+            "archive_enabled": report["archive_enabled"],
             "status": report["status"],
             "instrumented": detailed,
             "failure": report.get("failure"),
@@ -2471,6 +2672,20 @@ def run_ingest_baseline(
             "event_identities": report.get("event_identities"),
             "segment_rates": report.get("segment_rates"),
             "broker_input_rate_per_second": report.get("broker_input_rate_per_second"),
+            "api_control_query": report.get("api_control_query"),
+            "archive_catalog_at_measure_end": report.get("measure_end", {}).get("database", {}).get("archive_catalog"),
+            "archive_catalog_after_drain": after.get("archive_catalog"),
+            "archive_sources_at_measure_end": {
+                name: info.get("archive") for name, info in
+                report.get("measure_end", {}).get("database", {}).get("sources", {}).items()
+            },
+            "archive_sources_after_drain": {
+                name: info.get("archive") for name, info in after.get("sources", {}).items()
+            },
+            "archive_restart": report.get("archive_restart"),
+            "archive_pending_at_measure_end": report.get("archive_pending_at_measure_end"),
+            "archive_pending_after_drain": report.get("archive_pending_after_drain"),
+            "archive_worker_log_errors": report.get("archive_worker_log_errors"),
             "reconciliation": report.get("reconciliation"),
             "api": {
                 name: {
@@ -2489,6 +2704,8 @@ def run_ingest_baseline(
                 for name, info in report.get("api_latency", {}).items()
             },
             "api_observer_request_ms": report.get("api_observer_request_ms"),
+            "api_observation_errors": report.get("api_observation_errors"),
+            "api_transient_busy_retries": report.get("api_transient_busy_retries"),
             "database_bytes_delta": after.get("database_bytes", 0)
             - before.get("database_bytes", 0)
             if before and after

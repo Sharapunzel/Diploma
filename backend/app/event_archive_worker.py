@@ -42,6 +42,9 @@ def main() -> None:
                     copy_cursor = archive.copy_cursor
                     session.rollback()
                 if count:
+                    # Leave a short gap between exclusive source locks so API
+                    # readers can acquire their shared archive lock under load.
+                    stop.wait(0.25)
                     continue
             except Exception:
                 log.exception("event archive copy failed")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from collections import Counter
 from threading import Event
 from types import SimpleNamespace
 
@@ -27,6 +28,119 @@ def test_throughput_cases_offer_sufficient_input_and_independent_sources():
     assert len({name for name, _, _ in triple}) == 3
     assert mixed[0][1] >= 350 and mixed[1][2] is True
     assert profiles.INGEST_THROUGHPUT_CASES.count("single350") == 2
+    assert profiles.INGEST_ARCHIVE_COMPARE_CASES.count(("single350", False)) == 2
+    assert profiles.INGEST_ARCHIVE_COMPARE_CASES.count(("single350", True)) == 2
+
+
+def test_archive_control_query_limits_ecs_time_without_changing_message_filter():
+    from scripts.generate_iis_test_log import DEFAULT_START, line_for
+
+    line = line_for(1, DEFAULT_START, 7200).rstrip("\n")
+    sample = ingest_baseline._ApiSample("source", "current1", "00000001", line)
+    narrow = ingest_baseline._sample_search_payload(sample, narrow_time=True)
+    broad = ingest_baseline._sample_search_payload(sample, narrow_time=False)
+    assert narrow["filters"] == broad["filters"]
+    assert "timestamp_from" not in broad and "timestamp_to" not in broad
+    assert narrow["timestamp_from"] == "2026-10-18T00:00:07+00:00"
+    assert narrow["timestamp_to"] == "2026-10-18T00:00:08+00:00"
+
+
+def test_api_observer_keeps_explicit_archive_busy_reason():
+    class BusyApi:
+        def request(self, *_args, **_kwargs):
+            raise RuntimeError("API POST /search failed with HTTP 503, code=archive_busy")
+
+    sample = ingest_baseline._ApiSample("source", "current1", "00000001", "line")
+    errors = ingest_baseline._poll_samples(BusyApi(), [sample], [], narrow_time=False)
+    assert errors == ["api_sample_error:current1:archive_busy"]
+
+
+def test_api_client_reads_top_level_error_code():
+    import io
+    import urllib.error
+
+    class BusyOpener:
+        def open(self, request, *, timeout):
+            raise urllib.error.HTTPError(request.full_url, 503, "busy", {},
+                                         io.BytesIO(b'{"code":"archive_busy"}'))
+
+    api = ingest_baseline._Api({"PROXY_BIND": "127.0.0.1:8080:8080"})
+    api.opener = BusyOpener()
+    with pytest.raises(RuntimeError, match="code=archive_busy"):
+        api.request("POST", "/events/sources/source/search", {})
+
+
+def test_api_observer_retries_busy_without_hiding_attempts(monkeypatch):
+    class BusyThenReadyApi:
+        attempts = 0
+
+        def request(self, *_args, **_kwargs):
+            self.attempts += 1
+            if self.attempts < 3:
+                raise RuntimeError("API POST /search failed with HTTP 503, code=archive_busy")
+            return {"items": [{"fields": {"url": {"query": "rid=00000001"}}}]}
+
+    monkeypatch.setattr(ingest_baseline.time, "sleep", lambda _seconds: None)
+    api = BusyThenReadyApi()
+    sample = ingest_baseline._ApiSample("source", "current1", "00000001", "line")
+    retries = Counter()
+    errors = ingest_baseline._poll_samples(api, [sample], [], busy_retries=retries)
+    assert not errors and sample.first_seen_at is not None
+    assert api.attempts == 3 and retries == {"archive_busy": 2}
+
+
+def test_archive_pair_enables_worker_on_fresh_data(tmp_path, monkeypatch, capsys):
+    import ingest_baseline as runner_baseline
+
+    calls = []
+    monkeypatch.setattr(profiles, "ingest_matrix_volume_names", lambda *_: VOLUMES)
+    monkeypatch.setattr(profiles, "verify_ingest_matrix_volumes", lambda *_: None)
+    monkeypatch.setattr(profiles, "reset_ingest_matrix_stand", lambda *_: calls.append("reset"))
+    monkeypatch.setattr(profiles, "check_config", lambda *_: None)
+    monkeypatch.setattr(profiles, "command", lambda args, **_kwargs: calls.append(args))
+    for name in ("verify_kafka_metadata", "verify_api_metadata", "verify_agent_metadata", "smoke_http"):
+        monkeypatch.setattr(profiles, name, lambda *_: None)
+    monkeypatch.setattr(runner_baseline, "_version_metadata", lambda *_: metadata())
+    modes = []
+
+    def run_case(_compose, _project, env, _run, _command, case, _detailed):
+        modes.append((case, env["INGEST_ARCHIVE_ENABLED"]))
+        info = metadata()
+        if env["INGEST_ARCHIVE_ENABLED"] == "1":
+            info["container_limits"]["archive-worker"] = {
+                "memory_bytes": 512 * 1024 * 1024, "nano_cpus": 1_000_000_000}
+        return {"status": "measured", "input_profile_valid": True,
+                "api_observation_errors": {}, "reconciliation": {}, "versions_and_limits": info}
+
+    monkeypatch.setattr(runner_baseline, "run_ingest_baseline", run_case)
+    profiles.run_ingest_matrix([], PROJECT, {}, tmp_path, {"volumes": []}, ["api"],
+                               profiles.INGEST_ARCHIVE_COMPARE_CASES[:2])
+    assert modes == [("single350", "0"), ("single350", "1")]
+    assert calls.count("reset") == 1
+    starts = [call for call in calls if isinstance(call, list) and "up" in call]
+    assert len(starts) == 1 and starts[0][-2:] == ["api", "archive-worker"]
+    matrix = next(line.split(" ", 1)[1] for line in capsys.readouterr().out.splitlines()
+                  if line.startswith("INGEST_BASELINE_MATRIX "))
+    assert json.loads(matrix)["cases"][1]["archive_enabled"]
+
+
+def test_archive_diagnostic_starts_worker_in_first_case(tmp_path, monkeypatch):
+    import ingest_baseline as runner_baseline
+
+    calls = []
+    monkeypatch.setattr(profiles, "ingest_matrix_volume_names", lambda *_: VOLUMES)
+    monkeypatch.setattr(profiles, "verify_ingest_matrix_volumes", lambda *_: None)
+    monkeypatch.setattr(profiles, "command", lambda args, **_kwargs: calls.append(args))
+    monkeypatch.setattr(runner_baseline, "run_ingest_baseline", lambda *_args: {
+        "status": "measured", "input_profile_valid": True,
+        "api_observation_errors": {}, "reconciliation": {},
+        "versions_and_limits": {**metadata(), "container_limits": {
+            **metadata()["container_limits"], "archive-worker": {
+                "memory_bytes": 512 * 1024 * 1024, "nano_cpus": 1_000_000_000}}}})
+    profiles.run_ingest_matrix([], PROJECT, {}, tmp_path, {"volumes": []}, ["api"],
+                               (("single350", True),))
+    assert [call for call in calls if isinstance(call, list) and "up" in call] == [
+        ["up", "-d", "--no-build", "--wait", "archive-worker"]]
 
 
 def test_rate_report_counts_only_complete_ecs_toward_throughput():

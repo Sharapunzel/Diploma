@@ -141,6 +141,25 @@ def copy_all(archive, source_id):
         EventArchiveEvent).where(EventArchiveEvent.source_identity == source_id))
 
 
+def test_copy_page_batches_more_than_sixteen_without_changing_release_limit(context):
+    _, source_id, _, _ = context
+    day = datetime(2026, 1, 2, tzinfo=UTC)
+    expected = {write_event(context, day + timedelta(seconds=index)) for index in range(40)}
+    session, archive, events, _ = services(context, allow_release=True)
+    try:
+        assert archive.archive_next_page(source_id) == 40
+        assert archive.archive_next_page(source_id) == 0
+        actual = set(session.scalars(select(EventArchiveEvent.event_id).where(
+            EventArchiveEvent.source_identity == source_id)))
+        assert actual == expected
+        rows = events.search(source_id, EventSearchRequest(
+            timestamp_from=day, timestamp_to=day + timedelta(minutes=1), limit=100))
+        assert {events.ids.decode(item.id) for item in rows.items} == expected
+        assert archive.release_hot(source_id) == 16
+    finally:
+        session.close()
+
+
 def test_hot_archive_mixed_roundtrip_release_and_exact_delete(context):
     _, source_id, _, _ = context
     day = datetime(2026, 1, 2, tzinfo=UTC)

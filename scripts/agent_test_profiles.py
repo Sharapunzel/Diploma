@@ -42,7 +42,14 @@ COMPOSE = ["docker", "compose", "-f", str(ROOT / "docker-compose.yml")]
 NPM = "npm.cmd" if os.name == "nt" else "npm"
 INGEST_MATRIX_CASES = ("single10", "single30", "triple10", "mixed") * 2
 INGEST_THROUGHPUT_CASES = ("single350", "triple350", "mixed350", "single350")
-INGEST_MATRIX_SELECTORS = {"all", "throughput-all"}
+INGEST_ARCHIVE_COMPARE_CASES = (
+    ("single350", False), ("single350", True),
+    ("triple350", False), ("triple350", True),
+    ("mixed350", False), ("mixed350", True),
+    ("single350", False), ("single350", True),
+)
+INGEST_MATRIX_SELECTORS = {"all", "throughput-all", "archive-pair", "archive-compare",
+                           "archive-diagnostic"}
 BUILDKIT_IMAGE = "moby/buildkit:buildx-stable-1"
 BUILDKIT_PULL_ATTEMPTS = 3
 BUILDKIT_PULL_TIMEOUT_SECONDS = 240
@@ -434,6 +441,7 @@ def ingest_matrix_identity(metadata: dict) -> dict:
         raise RuntimeError("Ingest matrix image IDs or code fingerprint are missing")
     return {"revision": metadata.get("revision"),
             "code_fingerprint_sha256": metadata["code_fingerprint_sha256"],
+            "archive_worker_image_id": metadata.get("archive_worker_image_id"),
             "image_ids": ids,
             "container_limits": {name: limits[name] for name in sorted(required)}}
 
@@ -454,7 +462,7 @@ def verify_ingest_matrix_volumes(volumes: set[str], project: str,
 
 def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run: Path,
                       before: dict, services: list[str],
-                      cases: tuple[str, ...] = INGEST_MATRIX_CASES) -> None:
+                      cases: tuple = INGEST_MATRIX_CASES) -> None:
     """Run fresh-data measurements with one build and identical images."""
     from ingest_baseline import _is_drained, _version_metadata, run_ingest_baseline
 
@@ -462,11 +470,15 @@ def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run
     verify_ingest_matrix_volumes(volumes, project, env, before)
     baseline_identity = None
     results = []
-    for index, case in enumerate(cases, start=1):
+    for index, selected in enumerate(cases, start=1):
+        case, archive_enabled = selected if isinstance(selected, tuple) else (selected, False)
+        case_services = [*services, *(["archive-worker"] if archive_enabled else [])]
+        if index == 1 and archive_enabled:
+            command([*compose, "up", "-d", "--no-build", "--wait", "archive-worker"], env=env)
         if index > 1:
             reset_ingest_matrix_stand(compose, project, env, run, before, volumes)
             check_config(compose, project, env, run)
-            command([*compose, "up", "-d", "--no-build", "--wait", *services], env=env)
+            command([*compose, "up", "-d", "--no-build", "--wait", *case_services], env=env)
             verify_ingest_matrix_volumes(volumes, project, env, before)
             verify_kafka_metadata(compose, env)
             verify_api_metadata(compose, env)
@@ -475,12 +487,18 @@ def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run
             current_identity = ingest_matrix_identity(_version_metadata(compose, [], env, command))
             if current_identity != baseline_identity:
                 raise RuntimeError(f"Ingest matrix images, code or limits changed before case {index}")
-        case_run = run / f"ingest-case-{index:02d}-{case}"
+        case_run = run / f"ingest-case-{index:02d}-{case}-{'archive' if archive_enabled else 'control'}"
         case_run.mkdir(exist_ok=False)
-        case_env = {**env, "TEMP": str(case_run), "TMP": str(case_run), "TMPDIR": str(case_run)}
-        print(f"Ingest matrix case {index}/{len(cases)}: {case}", flush=True)
+        case_env = {**env, "TEMP": str(case_run), "TMP": str(case_run), "TMPDIR": str(case_run),
+                    "INGEST_ARCHIVE_ENABLED": "1" if archive_enabled else "0",
+                    "INGEST_ARCHIVE_RESTART": "1" if archive_enabled and index == 2 else "0"}
+        print(f"Ingest matrix case {index}/{len(cases)}: {case}; archive={archive_enabled}", flush=True)
         report = run_ingest_baseline(compose, project, case_env, case_run, command, case, False)
         identity = ingest_matrix_identity(report["versions_and_limits"])
+        if archive_enabled:
+            worker_limit = report["versions_and_limits"]["container_limits"].get("archive-worker")
+            if worker_limit != {"memory_bytes": 512 * 1024 * 1024, "nano_cpus": 1_000_000_000}:
+                raise RuntimeError(f"Archive worker resource limit changed: {worker_limit}")
         if baseline_identity is None:
             baseline_identity = identity
         elif identity != baseline_identity:
@@ -497,7 +515,8 @@ def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run
         comparable = (report["status"] == "measured" and report.get("input_profile_valid") is True
                       and api_errors == 0 and unexplained == 0
                       and (throughput or fully_drained))
-        results.append({"index": index, "case": case, "status": report["status"],
+        results.append({"index": index, "case": case, "archive_enabled": archive_enabled,
+                        "status": report["status"],
                         "input_profile_valid": report.get("input_profile_valid"),
                         "api_observation_error_count": api_errors,
                         "residual": residual, "fully_drained": fully_drained,
@@ -1962,12 +1981,16 @@ def main() -> None:
     parser.add_argument("--aggregate-performance-group", choices=("baseline-through-20", "shared-30", "distributed-30"),
         help="Select one approved aggregate load group; each isolated profile retains its 1200-second budget")
     parser.add_argument("--ingest-baseline", choices=("single10", "single30", "triple10", "mixed", "restart", "all",
-                                                      "single350", "triple350", "mixed350", "throughput-all"),
+                                                      "single350", "triple350", "mixed350", "throughput-all",
+                                                      "archive-pair", "archive-compare",
+                                                      "archive-diagnostic"),
         help="Measure one TASK-46 ingest case or all eight fresh-data baseline measurements")
     parser.add_argument("--ingest-detailed", action="store_true",
         help="Enable opt-in consumer phase timing for an ingest baseline case")
     parser.add_argument("--archive-only", action="store_true",
         help="Verify real Fluent Bit ingestion and archive lifecycle in end-to-end or smoke-production")
+    parser.add_argument("--archive-performance", action="store_true",
+        help="Measure fixed synthetic archive read and storage cohort in isolated end-to-end")
     parser.add_argument("--ingest-run-dir", help=argparse.SUPPRESS)
     parser.add_argument("--ingest-keep-run", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--rcf", action="store_true", help="Run the mandatory Linux/JVM RCF gate in backend-db")
@@ -1995,8 +2018,12 @@ def main() -> None:
         parser.error("--ingest-baseline requires end-to-end")
     if args.archive_only and (args.profile not in {"end-to-end", "smoke-production"} or args.ingest_baseline or args.aggregate_only
                               or args.aggregate_performance or args.detector_only or args.browser_only
-                              or args.browser_spec or args.pytest):
+                              or args.browser_spec or args.pytest or args.archive_performance):
         parser.error("--archive-only requires end-to-end or smoke-production without another scenario selector")
+    if args.archive_performance and (args.profile != "end-to-end" or args.ingest_baseline or args.aggregate_only
+                                     or args.aggregate_performance or args.detector_only or args.browser_only
+                                     or args.browser_spec or args.pytest or args.rcf or args.wal):
+        parser.error("--archive-performance requires end-to-end without another scenario selector")
     if args.ingest_detailed and not args.ingest_baseline:
         parser.error("--ingest-detailed requires --ingest-baseline")
     if args.ingest_detailed and args.ingest_baseline in INGEST_MATRIX_SELECTORS:
@@ -2006,7 +2033,7 @@ def main() -> None:
             parser.error("--ingest-run-dir and --ingest-keep-run require end-to-end --ingest-baseline all")
         if not args.ingest_run_dir or not args.ingest_keep_run:
             parser.error("--ingest-run-dir and --ingest-keep-run must be used together")
-    if args.ingest_baseline and (args.aggregate_only or args.aggregate_performance or args.detector_only
+    if args.ingest_baseline and (args.archive_performance or args.aggregate_only or args.aggregate_performance or args.detector_only
                                  or args.browser_only or args.browser_spec or args.rcf or args.wal or args.pytest):
         parser.error("--ingest-baseline cannot be combined with other scenario selectors")
     if args.ingest_run_dir:
@@ -2074,7 +2101,7 @@ def main() -> None:
         (run / "docker-before.json").write_text(json.dumps(before, indent=2), encoding="utf-8")
         if args.browser_only:
             env, compose, project = prepare(run, args.profile, include_oidc="auth.spec.ts" in selected_browsers)
-        elif args.aggregate_only or args.aggregate_performance or args.ingest_baseline:
+        elif args.aggregate_only or args.aggregate_performance or args.ingest_baseline or args.archive_performance:
             env, compose, project = prepare(run, args.profile, include_oidc=False)
         else:
             env, compose, project = prepare(run, args.profile)
@@ -2094,6 +2121,11 @@ def main() -> None:
             overlay.write_text("services:\n  api:\n    environment:\n      DIPLOMA_INGEST_TIMING: '1'\n",
                                encoding="utf-8")
             compose += ["-f", str(overlay)]
+        if args.ingest_baseline in {"archive-pair", "archive-compare", "archive-diagnostic"} or args.archive_performance:
+            env["INGEST_ARCHIVE_COMPARE"] = "1"
+            compose += ["--profile", "archive"]
+        if args.ingest_baseline == "archive-diagnostic":
+            env["INGEST_ARCHIVE_DIAGNOSTIC"] = "1"
         if args.rcf:
             compose += ["--profile", "verification"]
         if args.profile == "external-end-to-end":
@@ -2159,7 +2191,7 @@ def main() -> None:
         elif args.profile in {"smoke-development", "smoke-production", "end-to-end", "external-end-to-end"}:
             production = args.profile in {"smoke-production", "external-end-to-end"}
             services = ["postgres", "kafka", "kafka-acls", "migrate", "api", "provisioner", "aggregate-worker", "detector-worker", "proxy"]
-            if args.ingest_baseline or args.archive_only:
+            if args.ingest_baseline or args.archive_only or args.archive_performance:
                 services.remove("aggregate-worker")
                 services.remove("detector-worker")
             if args.aggregate_only or args.aggregate_performance:
@@ -2175,7 +2207,9 @@ def main() -> None:
                 services.append("oidc-idp")
             if not production:
                 services.append("frontend")
-            command([*compose, "up", "--build", "-d", *(services if args.browser_only or args.aggregate_only or args.aggregate_performance or args.archive_only else [] if args.profile.startswith("smoke-") else services)], env=env)
+            if args.ingest_baseline in {"archive-pair", "archive-compare", "archive-diagnostic"} or args.archive_performance:
+                command([*compose, "build", "archive-worker"], env=env)
+            command([*compose, "up", "--build", "-d", *(services if args.browser_only or args.aggregate_only or args.aggregate_performance or args.archive_only or args.archive_performance else [] if args.profile.startswith("smoke-") else services)], env=env)
             command([*compose, "up", "-d", "--wait",
                      *(["--no-build"] if args.ingest_baseline in INGEST_MATRIX_SELECTORS else []), *services], env=env)
             if args.aggregate_performance:
@@ -2220,10 +2254,18 @@ def main() -> None:
             if args.profile in {"end-to-end", "smoke-production"}:
                 verify_agent_metadata(compose, project, env)
             smoke_http(env, production)
+            if args.archive_performance:
+                from archive_performance import run_archive_performance
+                run_archive_performance(compose, project, env, run, command)
+                successful = True
+                return
             if args.ingest_baseline:
                 from ingest_baseline import run_ingest_baseline
                 if args.ingest_baseline in INGEST_MATRIX_SELECTORS:
-                    cases = (INGEST_THROUGHPUT_CASES if args.ingest_baseline == "throughput-all"
+                    cases = (("single350", True),) if args.ingest_baseline == "archive-diagnostic" else (
+                             INGEST_ARCHIVE_COMPARE_CASES if args.ingest_baseline == "archive-compare"
+                             else INGEST_ARCHIVE_COMPARE_CASES[:2] if args.ingest_baseline == "archive-pair"
+                             else INGEST_THROUGHPUT_CASES if args.ingest_baseline == "throughput-all"
                              else INGEST_MATRIX_CASES)
                     run_ingest_matrix(compose, project, env, run, before, services, cases)
                 else:

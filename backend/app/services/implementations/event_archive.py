@@ -10,11 +10,12 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from ...core.errors import DomainError
-from ...event_archive_types import MAX_FRAME_BYTES, ArchiveFileError, FrameInfo
+from ...event_archive_types import MAX_FRAME_BYTES, MAX_PART_BYTES, ArchiveFileError, FrameInfo
 from ...repositories.protocols.event_archive import EventArchiveRepository
 from ..protocols.archive_files import ArchiveFileStorage
 
-PAGE_LIMIT = 16
+COPY_PAGE_LIMIT = 256
+RELEASE_PAGE_LIMIT = 16
 SEARCH_FRAME_LIMIT = 4096
 SEARCH_SECONDS = 5.0
 LOGGER = logging.getLogger(__name__)
@@ -127,21 +128,27 @@ class EventArchiveServiceImpl:
                 except ArchiveFileError as error:
                     LOGGER.error("archive_cleanup_failed source=%s reason=%s", source_identity, error)
                     continue
-                page = self.repository.uncopied_page(source_identity, PAGE_LIMIT)
+                page = self.repository.uncopied_page(source_identity, COPY_PAGE_LIMIT)
                 if not page:
                     continue
                 _, first_time = page[0]
                 event_time = _utc(first_time)
                 day = event_time.date() if event_time else None
                 records = []
+                part_bytes = 0
                 for log, projected_time in page:
                     stamp = _utc(projected_time)
                     if (stamp.date() if stamp else None) == day:
                         record = _record(log, projected_time)
-                        if len(files.line_bytes(record)) > MAX_FRAME_BYTES:
+                        line_bytes = len(files.line_bytes(record))
+                        if line_bytes > MAX_FRAME_BYTES:
                             self.repository.report_failure(log.id, "event_too_large")
                             return 0
+                        next_bytes = part_bytes + line_bytes + (1 if records else 0)
+                        if next_bytes > MAX_PART_BYTES:
+                            break
                         records.append(record)
+                        part_bytes = next_bytes
                 records.sort(key=lambda row: (row["event_time"] or "", row["id"]))
                 part = files.prepare(uuid4(), source_identity, day, records)
                 self.fault("before_catalog_commit")
@@ -257,11 +264,11 @@ class EventArchiveServiceImpl:
             raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
         return _archived_log(matches[0])
 
-    def release_hot(self, source_identity: UUID, limit: int = PAGE_LIMIT) -> int:
+    def release_hot(self, source_identity: UUID, limit: int = RELEASE_PAGE_LIMIT) -> int:
         """Isolated verification only until every direct reader is adapted in TASK-50."""
         if not self.allow_release:
             raise DomainError("archive_release_disabled", "Archive release is disabled", 403)
-        if not 1 <= limit <= PAGE_LIMIT:
+        if not 1 <= limit <= RELEASE_PAGE_LIMIT:
             raise DomainError("archive_release_limit_invalid", "Invalid release limit", 422)
         if not self.repository.try_lock(source_identity):
             raise DomainError("archive_busy", "Archive is busy", 503)
