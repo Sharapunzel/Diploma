@@ -1,13 +1,14 @@
-"""TASK-49 fixed synthetic cohort: Events API reads and physical archive storage.
+"""Fixed synthetic cohort: Events API reads and physical archive storage.
 
 Called by the existing isolated end-to-end profile. The caller owns Compose and
-run-directory cleanup. Hot release runs only in its disposable archive-worker.
+run-directory cleanup. The archive worker copies and releases automatically.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 from datetime import timedelta
 from pathlib import Path
@@ -28,33 +29,8 @@ from ingest_baseline import (
 from sqlalchemy import create_engine, text
 
 ROWS = (11200, 256, 256)
-RELEASE = """\
-import json,os
-from uuid import UUID
-from app.adapters.event_archive_files import ArchiveFileStore
-from app.adapters.wal_bootstrap import read_setting
-from app.config import settings
-from app.db import Database
-from app.repositories.sqlalchemy.event_archive import SqlAlchemyEventArchiveRepository
-from app.services.implementations.event_archive import EventArchiveServiceImpl
-
-sources=[UUID(value) for value in json.loads(os.environ['TASK49_SOURCES'])]
-database=Database(read_setting('DATABASE_URL'))
-totals={str(value):0 for value in sources}
-try:
-    for source in sources:
-        while True:
-            with database.session_factory() as session:
-                service=EventArchiveServiceImpl(SqlAlchemyEventArchiveRepository(session),
-                    ArchiveFileStore(settings.archive_root),allow_release=True)
-                count=service.release_hot(source)
-            totals[str(source)]+=count
-            if not count:
-                break
-    print('TASK49_RELEASE '+json.dumps(totals,sort_keys=True),flush=True)
-finally:
-    database.dispose()
-"""
+STREAM_ROWS = 256
+STREAM_INTERVAL_SECONDS = 0.05
 
 
 def _write_input(path: Path, rows: int) -> None:
@@ -87,20 +63,97 @@ def _counts(engine, inputs) -> dict[str, dict[str, int]]:
     return result
 
 
-def _wait_counts(engine, inputs, *, archived: bool, timeout: int = 300) -> dict:
+def _wait_counts(engine, inputs, *, archived: bool, released: bool = False,
+                 timeout: int = 300) -> dict:
     deadline = time.monotonic() + timeout
     while True:
         counts = _counts(engine, inputs)
         if all(counts[item.name]["durable"] == rows and
                counts[item.name]["durable_total"] == rows and
-               counts[item.name]["hot_total"] == rows and
+               counts[item.name]["hot_total"] == (0 if released else rows) and
                (not archived or counts[item.name]["archived"] == rows) and
                counts[item.name]["failures"] == 0
                for item, rows in zip(inputs, ROWS)):
             return counts
         if time.monotonic() >= deadline:
-            raise RuntimeError(f"TASK-49 cohort did not drain: {counts}")
+            raise RuntimeError(f"Archive cohort did not drain: {counts}")
         time.sleep(2)
+
+
+def _wait_automatic_release(engine, inputs, *, started, timeout=600):
+    total = sum(ROWS)
+    samples = []
+    deadline = started + timeout
+    while True:
+        counts = _counts(engine, inputs)
+        copied = sum(item["archived"] for item in counts.values())
+        hot = sum(item["hot_total"] for item in counts.values())
+        with engine.connect() as connection:
+            oldest = connection.execute(text("""
+                SELECT extract(epoch FROM clock_timestamp()-min(p.backend_processed_at))
+                FROM logs.parsed_logs p JOIN logs.event_archive_events e ON e.event_id=p.id
+                WHERE p.source_identity=ANY(:sources)
+            """), {"sources": [UUID(item.source_id) for item in inputs]}).scalar_one()
+        samples.append({"seconds": round(time.monotonic() - started, 3),
+                        "copied": copied, "released": total - hot,
+                        "oldest_confirmed_hot_age_seconds": float(oldest) if oldest else None})
+        if copied == total and hot == 0:
+            copy_seconds = max(next(sample["seconds"] for sample in samples
+                                    if sample["copied"] == total), 0.001)
+            release_seconds = max(next(sample["seconds"] for sample in samples
+                                       if sample["released"] == total), 0.001)
+            return counts, {"copy_per_second": round(total / copy_seconds, 2),
+                            "release_per_second": round(total / release_seconds, 2),
+                            "peak_oldest_confirmed_hot_age_seconds": max(
+                                (sample["oldest_confirmed_hot_age_seconds"] or 0)
+                                for sample in samples),
+                            "samples": samples}
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Automatic archive release did not drain: {counts}")
+        time.sleep(2)
+
+
+def _steady_stream(engine, item, compose, env, command):
+    """Append a paced cohort while the normal worker copies and releases."""
+    errors = []
+
+    def append():
+        try:
+            with item.path.open("a", encoding="utf-8", newline="\n") as stream:
+                for index in range(ROWS[2], ROWS[2] + STREAM_ROWS):
+                    stream.write(line_for(index, DEFAULT_START, 7200))
+                    stream.flush()
+                    time.sleep(STREAM_INTERVAL_SECONDS)
+        except OSError as error:
+            errors.append(str(error))
+
+    command([*compose, "--profile", "archive", "up", "-d", "--wait", "archive-worker"], env=env)
+    started = time.monotonic()
+    writer = threading.Thread(target=append, name="archive-steady-stream", daemon=True)
+    writer.start()
+    samples = []
+    deadline = started + 300
+    try:
+        while time.monotonic() < deadline:
+            count = _counts(engine, [item])[item.name]
+            samples.append({"seconds": round(time.monotonic() - started, 3),
+                            "durable": count["durable"], "hot": count["hot_total"],
+                            "archived": count["archived"]})
+            expected = ROWS[2] + STREAM_ROWS
+            if (not writer.is_alive() and count["durable"] == expected
+                    and count["durable_total"] == expected and count["archived"] == expected
+                    and count["hot_total"] == 0 and count["failures"] == 0):
+                return {"rows": STREAM_ROWS, "input_interval_seconds": STREAM_INTERVAL_SECONDS,
+                        "peak_hot_rows": max(sample["hot"] for sample in samples),
+                        "drain_seconds": round(time.monotonic() - started, 3),
+                        "samples": samples}
+            if errors:
+                raise RuntimeError(f"Synthetic stream writer failed: {errors}")
+            time.sleep(1)
+        raise RuntimeError(f"Normal worker did not drain the paced stream: {samples[-1]}")
+    finally:
+        writer.join(timeout=5)
+        command([*compose, "--profile", "archive", "stop", "archive-worker"], env=env)
 
 
 def _storage(engine, inputs, compose, env, command) -> dict:
@@ -124,7 +177,9 @@ def _storage(engine, inputs, compose, env, command) -> dict:
             WHERE schemaname='logs' AND relname IN ('parsed_logs','event_archive_events')
         """)).all()
         database_bytes = connection.execute(text("SELECT pg_database_size(current_database())")).scalar_one()
-    return {"database_bytes": database_bytes, "relations": sizes,
+        wal_bytes = connection.execute(text("SELECT wal_bytes FROM pg_stat_wal")).scalar_one()
+    return {"database_bytes": database_bytes, "wal_generated_bytes_cumulative": wal_bytes,
+            "relations": sizes,
             "hot_count": hot[0], "hot_column_bytes": hot[1],
             "catalog_locators": locators[0], "catalog_serialized_bytes": locators[1],
             "archive_parts": catalog[0], "archive_file_bytes": catalog[1],
@@ -151,7 +206,7 @@ def _search(api: _Api, source: str, payload: dict) -> tuple[list[dict], list[flo
             return records, elapsed
         if not cursor:
             raise RuntimeError("Search omitted its next cursor")
-    raise RuntimeError("TASK-49 query exceeded 20 cursor pages")
+    raise RuntimeError("Archive query exceeded 20 cursor pages")
 
 
 def _query_specs(inputs) -> dict[str, tuple[str, dict]]:
@@ -295,7 +350,7 @@ def run_archive_performance(compose, project, env, run, command) -> None:
         for item, rows in zip(inputs, ROWS):
             _write_input(item.path, rows)
         report["hot_counts"] = _wait_counts(engine, inputs, archived=False)
-        for item in inputs:
+        for item in inputs[:2]:
             _stop_agent(item, project, env, command)
         report["hot"] = _storage(engine, inputs, compose, env, command)
         identities = _cohort_identities(engine, inputs)
@@ -306,32 +361,23 @@ def run_archive_performance(compose, project, env, run, command) -> None:
         report["hot_reads"], signatures = _read_phase(api, inputs, identities, None)
         report["hot_read_resources"] = {"before": hot_before,
                                          "after": _docker_stats(compose, inputs, env, command)}
+        worker_started = time.monotonic()
         command([*compose, "--profile", "archive", "up", "-d", "--wait", "archive-worker"], env=env)
+        report["archive_only_counts"], report["automatic_release"] = (
+            _wait_automatic_release(engine, inputs, started=worker_started))
         from ingest_baseline import _version_metadata
         report["versions"] = _version_metadata(compose, inputs, env, command)
         if report["versions"]["container_limits"].get("archive-worker") != {
             "memory_bytes": 512 * 1024 * 1024, "nano_cpus": 1_000_000_000}:
             raise RuntimeError("Archive worker resource limits changed during cohort read")
-        report["mixed_counts"] = _wait_counts(engine, inputs, archived=True)
         command([*compose, "--profile", "archive", "stop", "archive-worker"], env=env)
-        report["mixed"] = _storage(engine, inputs, compose, env, command)
         report["frame_scope"] = _frame_scope(engine, inputs)
-        mixed_before = _docker_stats(compose, inputs, env, command)
-        report["mixed_reads"], _ = _read_phase(api, inputs, identities, signatures)
-        report["mixed_read_resources"] = {"before": mixed_before,
-                                           "after": _docker_stats(compose, inputs, env, command)}
-        released = command([*compose, "--profile", "archive", "run", "--rm", "--no-deps",
-            "-T", "--user", "10001:10001", "-e",
-            f"TASK49_SOURCES={json.dumps([item.source_id for item in inputs])}",
-            "archive-worker", "python", "-c", RELEASE], env=env, capture=True, timeout=1200)
-        report["release"] = released.strip()
         report["archive_only"] = _storage(engine, inputs, compose, env, command)
-        report["archive_only_counts"] = _counts(engine, inputs)
         if (report["archive_only"]["hot_count"] != 0 or
             any(report["archive_only_counts"][item.name]["archived"] != rows or
                 report["archive_only_counts"][item.name]["durable"] != rows
                 for item, rows in zip(inputs, ROWS))):
-            raise RuntimeError("Test-only hot release changed cohort durability or left hot rows")
+            raise RuntimeError("Automatic hot release changed cohort durability or left hot rows")
         with engine.connect() as connection:
             archived_ids = {str(row[0]) for row in connection.execute(text("""
                 SELECT event_id FROM logs.event_archive_events
@@ -346,7 +392,8 @@ def run_archive_performance(compose, project, env, run, command) -> None:
         source = inputs[0].source_id
         broad = {"timestamp_from": DEFAULT_START.isoformat(),
                  "timestamp_to": (DEFAULT_START + timedelta(hours=23)).isoformat(),
-                 "sort": "asc", "limit": 20}
+                 "sort": "asc", "limit": 20,
+                 "filters": [{"field": "network.bytes", "operator": "gt", "value": 10**15}]}
         with engine.connect() as connection:
             scope = connection.execute(text("""
                 SELECT count(DISTINCT f.part_id), count(*),
@@ -375,6 +422,7 @@ def run_archive_performance(compose, project, env, run, command) -> None:
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             connection.execute(text("VACUUM FULL logs.parsed_logs"))
         report["after_vacuum_full"] = _storage(engine, inputs, compose, env, command)
+        report["steady_stream"] = _steady_stream(engine, inputs[2], compose, env, command)
         print("ARCHIVE_PERFORMANCE_RESULT " + json.dumps(report, default=str, separators=(",", ":")), flush=True)
     finally:
         for item in inputs:

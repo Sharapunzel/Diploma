@@ -40,6 +40,8 @@ WARMUP_SECONDS = 30
 MEASURE_SECONDS = 120
 DRAIN_SECONDS = 300
 SAMPLE_INTERVAL_SECONDS = 5
+STORAGE_OBSERVE_SECONDS = 120
+STORAGE_SAMPLE_SECONDS = 15
 API_POLL_SECONDS = 2
 CASES = ("single10", "single30", "triple10", "mixed", "restart",
          "single350", "triple350", "mixed350")
@@ -1027,6 +1029,15 @@ def _database_snapshot(engine, inputs: list[_Input], *, archive_metrics: bool = 
                 "total_bytes": sizes[2],
                 "other_bytes": sizes[2] - sizes[0] - sizes[1],
             }
+            if archive_metrics:
+                statistics = connection.execute(text(
+                    "SELECT n_live_tup, n_dead_tup, n_tup_ins, n_tup_del, "
+                    "autovacuum_count, last_autovacuum "
+                    "FROM pg_stat_user_tables WHERE relid = CAST(:relation AS regclass)"
+                ), {"relation": relation}).one()
+                result["relations"][relation]["statistics"] = dict(zip(
+                    ("live_estimate", "dead_estimate", "inserted", "deleted",
+                     "autovacuum_count", "last_autovacuum"), statistics, strict=True))
         for item in inputs:
             records = (
                 connection.execute(
@@ -1092,25 +1103,53 @@ def _database_snapshot(engine, inputs: list[_Input], *, archive_metrics: bool = 
             }
             if archive_metrics:
                 archived = connection.execute(text(
-                    "SELECT count(*) FILTER (WHERE p.normalization_status = 'complete') AS complete, "
-                    "count(*) AS total, coalesce(sum(a.serialized_bytes), 0) AS serialized_bytes "
+                    "SELECT coalesce(r.result_status, 'unknown') AS status, "
+                    "count(*) AS total, "
+                    "count(*) FILTER (WHERE p.id IS NULL) AS released, "
+                    "count(*) FILTER (WHERE p.id IS NOT NULL) AS mixed, "
+                    "coalesce(sum(a.serialized_bytes), 0) AS serialized_bytes "
                     "FROM logs.event_archive_events a "
-                    "JOIN logs.parsed_logs p ON p.id = a.event_id "
-                    "WHERE a.source_identity = :source_id"
-                ), {"source_id": item.source_id}).one()
+                    "JOIN logs.event_archive_parts part ON part.id = a.part_id "
+                    "LEFT JOIN logs.parsed_logs p ON p.id = a.event_id "
+                    "LEFT JOIN logs.processed_kafka_records r ON r.id = a.processed_record_id "
+                    "WHERE a.source_identity = :source_id AND part.retired_at IS NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM logs.event_archive_tombstones t "
+                    "WHERE t.event_id = a.event_id) "
+                    "GROUP BY coalesce(r.result_status, 'unknown')"
+                ), {"source_id": item.source_id}).mappings().all()
+                hot_counts = dict(event_counts)
+                available_counts = hot_counts.copy()
+                archive_counts = {"total": 0, "complete": 0, "released": 0,
+                                  "released_complete": 0, "mixed": 0,
+                                  "serialized_bytes": 0}
+                for row in archived:
+                    status = row["status"]
+                    available_counts[status] = available_counts.get(status, 0) + row["released"]
+                    archive_counts["total"] += row["total"]
+                    archive_counts["released"] += row["released"]
+                    archive_counts["mixed"] += row["mixed"]
+                    archive_counts["serialized_bytes"] += row["serialized_bytes"]
+                    if status == "complete":
+                        archive_counts["complete"] += row["total"]
+                        archive_counts["released_complete"] += row["released"]
+                archive_counts["complete_pending"] = max(
+                    0, available_counts.get("complete", 0) - archive_counts["complete"])
                 failures = connection.execute(text(
                     "SELECT reason, count(*) FROM logs.event_archive_failures f "
                     "JOIN logs.parsed_logs p ON p.id = f.event_id "
                     "WHERE p.source_identity = :source_id GROUP BY reason"
                 ), {"source_id": item.source_id}).all()
+                result["sources"][item.name]["hot_events"] = hot_counts
+                result["sources"][item.name]["events"] = available_counts
                 result["sources"][item.name]["archive"] = {
-                    "complete": archived.complete,
-                    "total": archived.total,
-                    "serialized_bytes": archived.serialized_bytes,
-                    "failures": dict(failures),
-                    "complete_pending": max(0, dict(event_counts).get("complete", 0) - archived.complete),
+                    **archive_counts, "failures": dict(failures),
                 }
         if archive_metrics:
+            wal = connection.execute(text(
+                "SELECT wal_records, wal_fpi, wal_bytes FROM pg_stat_wal"
+            )).one()
+            result["wal"] = {"records": wal[0], "full_page_images": wal[1],
+                             "bytes": int(wal[2])}
             catalog = connection.execute(text(
                 "SELECT count(*), coalesce(sum(file_bytes), 0), "
                 "coalesce(sum(uncompressed_bytes), 0) FROM logs.event_archive_parts "
@@ -1179,23 +1218,66 @@ def _identity_query_diagnostic(engine, inputs: list[_Input]) -> dict[str, Any]:
     return result
 
 
-def _verify_event_identities(engine, inputs: list[_Input]) -> dict[str, Any]:
-    """Check every durable ECS rid against the generated input without logging rows."""
+def _api_identity_events(api: _Api, item: _Input):
+    cursor = None
+    pages = 0
+    while True:
+        request = {"sort": "asc", "limit": 100}
+        if cursor is not None:
+            request["cursor"] = cursor
+        for attempt in range(4):
+            try:
+                response = api.request("POST", f"/events/sources/{item.source_id}/search",
+                                       request, timeout=30)
+                break
+            except RuntimeError as error:
+                if "code=archive_busy" not in str(error) or attempt == 3:
+                    raise
+                time.sleep(0.2 * (attempt + 1))
+        pages += 1
+        if pages > max(2, (item.submitted + item.expected_file_rows) // 100 + 3):
+            raise RuntimeError(f"Events API cursor did not finish: {item.name}")
+        yield from response["items"]
+        if not response["has_more"]:
+            break
+        next_cursor = response.get("next_cursor")
+        if not next_cursor or next_cursor == cursor:
+            raise RuntimeError(f"Events API cursor stalled: {item.name}")
+        cursor = next_cursor
+
+
+def _verify_event_identities(engine, inputs: list[_Input], api: _Api | None = None) -> dict[str, Any]:
+    """Check unique synthetic ECS identities, including released events through the API."""
     from sqlalchemy import text
 
     result = {}
     with engine.connect() as connection:
         for item in inputs:
             seen: set[int] = set()
-            query = text(
-                "SELECT l.ecs_data #>> '{url,query}' "
-                "FROM logs.parsed_logs AS l "
-                "JOIN logs.processed_kafka_records AS r ON r.id=l.processed_record_id "
-                "WHERE l.source_id=:source_id AND r.result_status='complete'"
-            )
-            for (rid_value,) in connection.execution_options(stream_results=True).execute(
-                query, {"source_id": item.source_id}
-            ):
+            event_ids: set[str] = set()
+            noncomplete = 0
+            if api is None:
+                query = text(
+                    "SELECT l.ecs_data #>> '{url,query}' "
+                    "FROM logs.parsed_logs AS l "
+                    "JOIN logs.processed_kafka_records AS r ON r.id=l.processed_record_id "
+                    "WHERE l.source_id=:source_id AND r.result_status='complete' "
+                    "AND l.normalization_status='complete'"
+                )
+                values = ((None, "complete", row[0]) for row in connection.execution_options(
+                    stream_results=True).execute(query, {"source_id": item.source_id}))
+            else:
+                values = ((event["id"], event["normalization_status"],
+                           event["fields"].get("url", {}).get("query"))
+                          for event in _api_identity_events(api, item))
+            for event_id, status, rid_value in values:
+                if event_id is not None:
+                    if event_id in event_ids:
+                        raise RuntimeError(f"Events API repeated an event: {item.name}")
+                    event_ids.add(event_id)
+                if status != "complete":
+                    noncomplete += 1
+                    continue
                 if not isinstance(rid_value, str) or not re.fullmatch(r"rid=[0-9]{8}", rid_value):
                     raise RuntimeError(f"Durable ECS event has no synthetic rid: {item.name}")
                 rid = int(rid_value[4:])
@@ -1212,12 +1294,16 @@ def _verify_event_identities(engine, inputs: list[_Input]) -> dict[str, Any]:
                 "rid_max": max(seen) if seen else None,
                 "rid_sha256": digest.hexdigest(),
                 "all_rids_unique_and_from_input": True,
+                "source": "events_api" if api is not None else "hot_database",
+                "unique_event_ids": len(event_ids) if api is not None else None,
+                "noncomplete_events": noncomplete if api is not None else None,
             }
     return result
 
 
 def _volume_sizes(
-    compose: list[str], env: dict[str, str], command: Callable
+    compose: list[str], env: dict[str, str], command: Callable,
+    *, allocated: bool = False,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for service, path in (
@@ -1227,15 +1313,46 @@ def _volume_sizes(
     ):
         try:
             output = command(
-                [*compose, "exec", "-T", service, "du", "-sb", path],
+                [*compose, "exec", "-T", service, "du",
+                 *(("-s", "-B1") if allocated else ("-sb",)), path],
                 env=env,
                 capture=True,
                 timeout=20,
             ).strip()
-            result[service] = {"bytes": int(output.split()[0]), "path": path}
+            result[service] = {"bytes": int(output.split()[0]), "path": path,
+                               "basis": "allocated_blocks" if allocated else "apparent_size"}
         except (RuntimeError, ValueError, IndexError):
-            result[service] = {"bytes": None, "path": path, "reason": "du_unavailable"}
+            result[service] = {"bytes": None, "path": path,
+                               "basis": "allocated_blocks" if allocated else "apparent_size",
+                               "reason": "du_unavailable"}
     return result
+
+
+def _storage_measurement(snapshot: dict[str, Any], volumes: dict[str, Any],
+                         phase: str) -> dict[str, Any]:
+    postgres = volumes.get("postgres", {}).get("bytes")
+    archive = volumes.get("api", {}).get("bytes")
+    if postgres is None or archive is None:
+        raise RuntimeError("Storage comparison cannot read PostgreSQL and archive volume sizes")
+    database = snapshot["database"]
+    return {
+        "phase": phase,
+        "observed_at": snapshot["observed_at"],
+        "elapsed_seconds": snapshot["elapsed_seconds"],
+        "postgres_volume_bytes": postgres,
+        "archive_volume_bytes": archive,
+        "combined_volume_bytes": postgres + archive,
+        "volume_basis": "allocated_blocks",
+        "database_bytes": database["database_bytes"],
+        "wal": database.get("wal"),
+        "archive_catalog": database.get("archive_catalog"),
+        "relations": database["relations"],
+        "sources": {name: {"events": info["events"],
+                           "hot_events": info.get("hot_events"),
+                           "archive": info.get("archive"),
+                           "result_status": info["result_status"]}
+                    for name, info in database["sources"].items()},
+    }
 
 
 def _docker_stats(
@@ -1760,6 +1877,7 @@ def _compact_observation(snapshot: dict[str, Any]) -> dict[str, Any]:
                 "records": item["processed_records"],
                 "status": item["result_status"],
                 "events": item["events"],
+                "hot_events": item.get("hot_events"),
                 "errors": item["errors"],
             }
             for name, item in snapshot["database"]["sources"].items()
@@ -1767,6 +1885,9 @@ def _compact_observation(snapshot: dict[str, Any]) -> dict[str, Any]:
         "archive": {name: item.get("archive") for name, item in
                     snapshot["database"]["sources"].items() if "archive" in item},
         "archive_catalog": snapshot["database"].get("archive_catalog"),
+        "database_bytes": snapshot["database"]["database_bytes"],
+        "event_relation": snapshot["database"]["relations"]["logs.parsed_logs"],
+        "wal": snapshot["database"].get("wal"),
         "resources": {
             name: {
                 "cpu": item.get("CPUPerc"),
@@ -2113,6 +2234,7 @@ def _run_continuous(
     admin: tuple[str, str],
 ) -> None:
     narrow_api_checks = env.get("INGEST_ARCHIVE_COMPARE") == "1"
+    storage_mode = env.get("INGEST_ARCHIVE_STORAGE") == "1"
     report["api_control_query"] = ("message_eq_plus_one_second_ecs_range"
                                     if narrow_api_checks else "message_eq_all_history")
     for item in inputs:
@@ -2127,7 +2249,11 @@ def _run_continuous(
     report["before"] = _snapshot(
         engine, inputs, compose, env, command, time.monotonic()
     )
-    report["volume_before"] = _volume_sizes(compose, env, command)
+    report["volume_before"] = _volume_sizes(compose, env, command,
+                                             allocated=storage_mode)
+    if storage_mode:
+        report["storage_series"] = [_storage_measurement(
+            report["before"], report["volume_before"], "before_feed")]
     started = time.monotonic()
     # The writer runs independently of Docker/SQL/API observation latency.
     writer = Thread(
@@ -2188,7 +2314,12 @@ def _run_continuous(
                     started,
                     include_stats=False,
                 )
-                report["volume_measure_boundary"] = _volume_sizes(compose, env, command)
+                report["volume_measure_boundary"] = _volume_sizes(
+                    compose, env, command, allocated=storage_mode)
+                if storage_mode:
+                    report["storage_series"].append(_storage_measurement(
+                        report["measure_boundary"], report["volume_measure_boundary"],
+                        "measure_boundary"))
                 measure_started = True
                 if case in THROUGHPUT_CASES:
                     report["segment_boundaries"] = [report["measure_boundary"]]
@@ -2201,11 +2332,11 @@ def _run_continuous(
                               include_stats=False)
                 )
             if now >= next_observation:
-                observations.append(
-                    _compact_observation(
-                        _snapshot(engine, inputs, compose, env, command, started)
-                    )
-                )
+                observed = _snapshot(engine, inputs, compose, env, command, started)
+                observations.append(_compact_observation(observed))
+                if storage_mode and len(observations) % (STORAGE_SAMPLE_SECONDS // SAMPLE_INTERVAL_SECONDS) == 0:
+                    report["storage_series"].append(_storage_measurement(
+                        observed, _volume_sizes(compose, env, command, allocated=True), "feed"))
                 next_observation += SAMPLE_INTERVAL_SECONDS
                 if time.monotonic() > next_observation:
                     missed = (
@@ -2251,7 +2382,7 @@ def _run_continuous(
                 )
             except RuntimeError as error:
                 report["source_diagnostics_at_measure_end"][item.name] = {"error": str(error)}
-        if case in THROUGHPUT_CASES:
+        if case in THROUGHPUT_CASES and not report["archive_enabled"] and not storage_mode:
             report["event_identities"] = _verify_event_identities(engine, inputs)
         if case in THROUGHPUT_CASES:
             report["segment_boundaries"].append(report["measure_end"])
@@ -2261,7 +2392,11 @@ def _run_continuous(
                 _interval_rates(first, last, inputs)
                 for first, last in pairwise(report["segment_boundaries"])
             ]
-        report["volume_measure_end"] = _volume_sizes(compose, env, command)
+        report["volume_measure_end"] = _volume_sizes(compose, env, command,
+                                                      allocated=storage_mode)
+        if storage_mode:
+            report["storage_series"].append(_storage_measurement(
+                report["measure_end"], report["volume_measure_end"], "feed_end"))
         if not measure_started:
             raise RuntimeError("The 120-second measurement phase never started")
         if env.get("INGEST_ARCHIVE_DIAGNOSTIC") == "1":
@@ -2279,7 +2414,8 @@ def _run_continuous(
         drain_started = writer_done_at[0][0]
         drain_deadline = drain_started + (0 if env.get("INGEST_ARCHIVE_DIAGNOSTIC") == "1"
                                           or case in THROUGHPUT_CASES and
-                                          not report["archive_enabled"] else DRAIN_SECONDS)
+                                          not report["archive_enabled"] and
+                                          not storage_mode else DRAIN_SECONDS)
         latest = report["measure_end"]
         while time.monotonic() < drain_deadline:
             latest = _snapshot(engine, inputs, compose, env, command, started)
@@ -2289,7 +2425,11 @@ def _run_continuous(
                 busy_retries=sample_busy_retries))
             archive_pending = sum(info.get("archive", {}).get("complete_pending", 0)
                                   for info in latest["database"]["sources"].values())
-            if _is_drained(_drain_state(latest, inputs, case)) and archive_pending == 0:
+            release_complete = (not storage_mode or not report["archive_enabled"] or all(
+                latest["database"]["sources"][item.name]["archive"]["released_complete"]
+                == item.submitted for item in inputs))
+            if (_is_drained(_drain_state(latest, inputs, case)) and archive_pending == 0
+                    and release_complete):
                 break
             time.sleep(
                 min(SAMPLE_INTERVAL_SECONDS, max(0, drain_deadline - time.monotonic()))
@@ -2305,7 +2445,37 @@ def _run_continuous(
                 "tracebacks": worker_logs.count("Traceback (most recent call last)"),
             }
         report["drain_seconds"] = round(time.monotonic() - drain_started, 3)
-        report["volume_after_drain"] = _volume_sizes(compose, env, command)
+        report["volume_after_drain"] = _volume_sizes(compose, env, command,
+                                                     allocated=storage_mode)
+        if storage_mode:
+            report["storage_series"].append(_storage_measurement(
+                report["after_drain"], report["volume_after_drain"], "drained"))
+            for item in inputs:
+                info = latest["database"]["sources"][item.name]
+                expected = item.expected_file_rows if item.existing_file else item.submitted
+                if (not _is_drained(_drain_state(latest, inputs, case))
+                        or info["result_status"].get("complete", 0) != expected
+                        or info["events"].get("complete", 0) != expected
+                        or (report["archive_enabled"] and
+                            info["archive"]["released_complete"] != expected)):
+                    raise RuntimeError(f"Storage case did not drain to {expected} available events: {item.name}")
+            observe_deadline = time.monotonic() + STORAGE_OBSERVE_SECONDS
+            while time.monotonic() < observe_deadline:
+                time.sleep(min(STORAGE_SAMPLE_SECONDS, observe_deadline - time.monotonic()))
+                observed = _snapshot(engine, inputs, compose, env, command, started,
+                                     include_stats=False)
+                volumes = _volume_sizes(compose, env, command, allocated=True)
+                report["storage_series"].append(_storage_measurement(
+                    observed, volumes, "autovacuum_observation"))
+            report["storage_after_observation"] = report["storage_series"][-1]
+            report["storage_observation_seconds"] = STORAGE_OBSERVE_SECONDS
+        if case in THROUGHPUT_CASES and (report["archive_enabled"] or storage_mode):
+            report["event_identities"] = _verify_event_identities(engine, inputs, api)
+        if storage_mode:
+            for item in inputs:
+                expected = item.expected_file_rows if item.existing_file else item.submitted
+                if report["event_identities"][item.name]["complete_ecs_count"] != expected:
+                    raise RuntimeError(f"Events API cannot read all {expected} unique events: {item.name}")
         report["observations"] = observations
         report["actual_observation_interval_seconds"] = _percentiles(
             [
@@ -2526,6 +2696,7 @@ def run_ingest_baseline(
         "case": case,
         "project": project,
         "archive_enabled": env.get("INGEST_ARCHIVE_ENABLED") == "1",
+        "storage_mode": env.get("INGEST_ARCHIVE_STORAGE") == "1",
         "instrumented": detailed,
         "profile": "end-to-end --ingest-baseline",
         "fixture": _fixture_info(),
@@ -2663,6 +2834,7 @@ def run_ingest_baseline(
             "case": case,
             "project": project,
             "archive_enabled": report["archive_enabled"],
+            "storage_mode": report["storage_mode"],
             "status": report["status"],
             "instrumented": detailed,
             "failure": report.get("failure"),
@@ -2686,6 +2858,8 @@ def run_ingest_baseline(
             "archive_pending_at_measure_end": report.get("archive_pending_at_measure_end"),
             "archive_pending_after_drain": report.get("archive_pending_after_drain"),
             "archive_worker_log_errors": report.get("archive_worker_log_errors"),
+            "storage_after_observation": report.get("storage_after_observation"),
+            "storage_observation_seconds": report.get("storage_observation_seconds"),
             "reconciliation": report.get("reconciliation"),
             "api": {
                 name: {

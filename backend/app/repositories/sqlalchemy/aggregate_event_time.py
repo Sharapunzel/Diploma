@@ -3,7 +3,23 @@
 from datetime import UTC
 from time import perf_counter
 
-from sqlalchemy import Text, and_, case, func, or_, select, true
+from sqlalchemy import (
+    BigInteger,
+    DateTime,
+    Integer,
+    Text,
+    and_,
+    case,
+    column,
+    func,
+    literal,
+    or_,
+    select,
+    true,
+    union_all,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 
 from ...aggregation.event_time import (
     MAX_EVENTS,
@@ -15,6 +31,7 @@ from ...models import (
     AggregateClosure,
     AggregateMembership,
     AggregateSnapshot,
+    EventArchiveEvent,
     KafkaCheckpoint,
     KafkaOperationalEvent,
     ParsedLog,
@@ -24,9 +41,61 @@ from ...models import (
 from .aggregate_compiler import aggregate_statement, read_statistics
 
 
-def classified_events(source_id, reference_at):
+def archive_backed_rows(source_id, records):
+    """Expose a bounded archive selection to existing SQL aggregate expressions."""
+    fields = (
+        "id", "source_id", "connection_id", "processed_record_id", "kafka_topic",
+        "kafka_partition", "kafka_offset", "event_time_utc", "event_time_reason",
+        "backend_processed_at", "normalization_diagnostics", "ecs_data",
+    )
+    hot = select(*(getattr(ParsedLog, name).label(name) for name in fields)).where(
+        ParsedLog.source_identity == source_id)
+    if not records:
+        return hot.subquery()
+    payload = [{**{field: record[field] for field in fields if field != "event_time_utc"},
+                "event_time_utc": record["event_time"]} for record in records]
+    archive = func.jsonb_to_recordset(literal(payload, type_=JSONB)).table_valued(
+        column("id", PG_UUID(as_uuid=True)), column("source_id", PG_UUID(as_uuid=True)),
+        column("connection_id", PG_UUID(as_uuid=True)),
+        column("processed_record_id", PG_UUID(as_uuid=True)),
+        column("kafka_topic", Text()), column("kafka_partition", Integer()),
+        column("kafka_offset", BigInteger()),
+        column("event_time_utc", DateTime(timezone=False)),
+        column("event_time_reason", Text()),
+        column("backend_processed_at", DateTime(timezone=True)),
+        column("normalization_diagnostics", JSONB()), column("ecs_data", JSONB()),
+    ).render_derived(name="archived_event_rows", with_types=True)
+    archived = select(*(archive.c[name] for name in fields)).where(
+        ~select(ParsedLog.id).where(ParsedLog.id == archive.c.id).exists())
+    return union_all(hot, archived).subquery()
+
+
+def archive_quality_rows(source_id, reference_at):
+    """Delivery evidence from the compact catalog, without archive file reads."""
+    fields = ("id", "source_id", "connection_id", "processed_record_id", "kafka_topic",
+              "kafka_partition", "kafka_offset", "event_time_utc", "event_time_reason",
+              "backend_processed_at", "normalization_diagnostics", "ecs_data")
+    hot = select(*(getattr(ParsedLog, name).label(name) for name in fields)).where(
+        ParsedLog.source_identity == source_id)
+    archive = select(
+        EventArchiveEvent.event_id.label("id"), EventArchiveEvent.source_id,
+        EventArchiveEvent.connection_id, EventArchiveEvent.processed_record_id,
+        EventArchiveEvent.kafka_topic, EventArchiveEvent.kafka_partition,
+        EventArchiveEvent.kafka_offset,
+        func.timezone("UTC", EventArchiveEvent.event_time).label("event_time_utc"),
+        EventArchiveEvent.event_time_reason, EventArchiveEvent.backend_processed_at,
+        literal([], type_=JSONB).label("normalization_diagnostics"),
+        literal({}, type_=JSONB).label("ecs_data"),
+    ).where(EventArchiveEvent.source_identity == source_id,
+            EventArchiveEvent.created_at <= reference_at,
+            ~select(ParsedLog.id).where(ParsedLog.id == EventArchiveEvent.event_id).exists())
+    return union_all(hot, archive).subquery()
+
+
+def classified_events(source_id, reference_at, event_rows=None):
     """Exact UTC carrier avoids session-TZ overflows at years 1 and 9999."""
-    value = ParsedLog.event_time_utc
+    rows = event_rows if event_rows is not None else ParsedLog
+    value = rows.c.event_time_utc if event_rows is not None else ParsedLog.event_time_utc
     # This FK identifies at most one durable record. Keep that bounded lookup
     # explicit: with freshly loaded sources PostgreSQL may estimate both sides
     # as one row and choose an unparameterized nested-loop full index scan.
@@ -34,35 +103,37 @@ def classified_events(source_id, reference_at):
         ProcessedKafkaRecord.connection_identity, ProcessedKafkaRecord.kafka_topic_identity,
         ProcessedKafkaRecord.kafka_topic, ProcessedKafkaRecord.kafka_partition,
         ProcessedKafkaRecord.kafka_offset, ProcessedKafkaRecord.result_status).where(
-        ProcessedKafkaRecord.id == ParsedLog.processed_record_id).correlate(ParsedLog).limit(1).lateral()
-    proven = and_(record.c.id == ParsedLog.processed_record_id,
-        record.c.source_id == ParsedLog.source_id,
-        record.c.connection_identity == ParsedLog.connection_id,
-        record.c.kafka_topic == ParsedLog.kafka_topic,
-        record.c.kafka_partition == ParsedLog.kafka_partition,
-        record.c.kafka_offset == ParsedLog.kafka_offset,
+        ProcessedKafkaRecord.id == rows.c.processed_record_id if event_rows is not None else
+        ProcessedKafkaRecord.id == ParsedLog.processed_record_id).correlate(rows).limit(1).lateral()
+    col = rows.c if event_rows is not None else ParsedLog
+    proven = and_(record.c.id == col.processed_record_id,
+        record.c.source_id == col.source_id,
+        record.c.connection_identity == col.connection_id,
+        record.c.kafka_topic == col.kafka_topic,
+        record.c.kafka_partition == col.kafka_partition,
+        record.c.kafka_offset == col.kafka_offset,
         record.c.result_status.in_(["complete", "partial"]))
-    eligible = and_(proven, ParsedLog.event_time_reason.is_(None),
+    eligible = and_(proven, col.event_time_reason.is_(None),
         value <= reference_at.astimezone(UTC).replace(tzinfo=None))
     reason = case((~func.coalesce(proven, False), "event_time_unknown_provenance"),
-        (ParsedLog.event_time_reason.is_not(None), ParsedLog.event_time_reason),
+        (col.event_time_reason.is_not(None), col.event_time_reason),
         (value > reference_at.astimezone(UTC).replace(tzinfo=None), "event_time_future"),
         else_=None)
-    pair = func.jsonb_build_array(ParsedLog.ecs_data, ParsedLog.normalization_diagnostics).cast(Text)
-    return select(ParsedLog.id.label("event_id"), ParsedLog.ecs_data,
+    pair = func.jsonb_build_array(col.ecs_data, col.normalization_diagnostics).cast(Text)
+    return select(col.id.label("event_id"), col.ecs_data,
         value.label("event_time"), reason.label("reason"),
         eligible.label("eligible"),
-        ParsedLog.event_time_reason.label("static_reason"),
+        col.event_time_reason.label("static_reason"),
         func.octet_length(pair).label("json_bytes"),
         func.encode(func.sha256(func.convert_to(pair, "UTF8")), "hex").label("fingerprint"),
-        ParsedLog.backend_processed_at.label("loaded_at"),
+        col.backend_processed_at.label("loaded_at"),
         record.c.connection_identity, record.c.kafka_topic_identity,
-        ParsedLog.kafka_partition, ParsedLog.kafka_offset,
-    ).select_from(ParsedLog).outerjoin(record, true()).where(ParsedLog.source_id == source_id).subquery()
+        col.kafka_partition, col.kafka_offset,
+    ).select_from(rows).outerjoin(record, true()).where(col.source_id == source_id).subquery()
 
 
-def eligible_events(source_id, start, end, reference_at):
-    events = classified_events(source_id, reference_at)
+def eligible_events(source_id, start, end, reference_at, event_rows=None):
+    events = classified_events(source_id, reference_at, event_rows)
     # Keep this explicit predicate aligned with the partial range index. Dynamic
     # provenance/future checks remain additional requirements in the same RR.
     return select(events).where(events.c.static_reason.is_(None), events.c.eligible,
@@ -73,7 +144,8 @@ def eligible_events(source_id, start, end, reference_at):
 class SqlAlchemyEventTimeQueries:
     def event_cohorts(self, source_id, start, end, reference_at, budget, memory_limit):
         """Offsets describe delivery, never the chronological order of events."""
-        events = classified_events(source_id, reference_at)
+        events = classified_events(source_id, reference_at,
+                                   self._quality_rows(source_id, reference_at))
         groups = select(events.c.connection_identity.label("connection"),
             events.c.kafka_topic_identity.label("topic"), events.c.kafka_partition.label("partition"),
             func.min(events.c.kafka_offset).label("first_offset"),
@@ -106,15 +178,24 @@ class SqlAlchemyEventTimeQueries:
 
     def event_source_rows(self, source_id, budget):
         self.read_budget(budget.milliseconds())
-        return self.session.scalar(select(func.count()).select_from(ParsedLog).where(ParsedLog.source_id == source_id))
+        hot = self.session.scalar(select(func.count()).select_from(ParsedLog).where(
+            ParsedLog.source_identity == source_id))
+        if self.archive is None:
+            return hot
+        archived_only = self.session.scalar(select(func.count()).select_from(EventArchiveEvent).where(
+            EventArchiveEvent.source_identity == source_id,
+            ~select(ParsedLog.id).where(ParsedLog.id == EventArchiveEvent.event_id).exists()))
+        return hot + archived_only
 
-    def event_base(self, source_id, start, end, reference_at):
-        events = eligible_events(source_id, start, end, reference_at)
+    def event_base(self, source_id, start, end, reference_at, budget=None):
+        events = eligible_events(source_id, start, end, reference_at,
+                                 self._event_rows(source_id, start, end, reference_at, budget))
         return select(events.c.ecs_data, events.c.event_time).subquery()
 
     def snapshot_events(self, source_id, start, end, reference_at, budget, *, preview=False, timings=None):
         began = perf_counter()
-        eligible = eligible_events(source_id, start, end, reference_at)
+        eligible = eligible_events(source_id, start, end, reference_at,
+                                   self._event_rows(source_id, start, end, reference_at, budget))
         self.read_budget(budget.milliseconds())
         rows, size, width = self.session.execute(select(func.count(),
             func.coalesce(func.sum(eligible.c.json_bytes + 160), 0),
@@ -179,7 +260,7 @@ class SqlAlchemyEventTimeQueries:
 
     def event_statistics(self, source_id, start, end, reference_at, compiled, budget):
         self.read_budget(budget.milliseconds())
-        base = self.event_base(source_id, start, end, reference_at)
+        base = self.event_base(source_id, start, end, reference_at, budget)
         result = read_statistics(self.session.execute(aggregate_statement(base, compiled)).mappings().one(), compiled)
         budget.check()
         return result
@@ -214,7 +295,8 @@ class SqlAlchemyEventTimeQueries:
             if len(gaps) > 500:
                 raise EventTimeBudgetError("evidence_records")
         self.read_budget(budget.milliseconds())
-        events = classified_events(source_id, reference_at)
+        events = classified_events(source_id, reference_at,
+                                   self._quality_rows(source_id, reference_at))
         exclusions = dict(self.session.execute(select(events.c.reason, func.count()).where(
             events.c.reason.is_not(None), events.c.loaded_at >= load_start,
             events.c.loaded_at <= load_end).group_by(events.c.reason)).all())

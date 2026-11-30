@@ -37,8 +37,9 @@ def _json_filter_value(field: ValidatedEcsFilter):
     return value
 
 
-def _array_membership(field: ValidatedEcsFilter):
-    path = ParsedLog.ecs_data[tuple(field.field.name.split("."))]
+def _array_membership(field: ValidatedEcsFilter, document=None):
+    document = ParsedLog.ecs_data if document is None else document
+    path = document[tuple(field.field.name.split("."))]
     well_formed = _array_is_well_formed(field, path)
     if field.field.type in {"date", "ip"}:
         safe_array = case(
@@ -65,7 +66,7 @@ def _array_membership(field: ValidatedEcsFilter):
         return and_(well_formed, matches)
     return and_(
         well_formed,
-        ParsedLog.ecs_data.contains(
+        document.contains(
             _nested_json_path(field.field.name, [_json_filter_value(field)])
         ),
     )
@@ -105,12 +106,13 @@ def _array_is_well_formed(field: ValidatedEcsFilter, path):
     return and_(func.jsonb_typeof(path) == "array", ~has_invalid_element)
 
 
-def _contains_filter(field: ValidatedEcsFilter):
-    path = ParsedLog.ecs_data[tuple(field.field.name.split("."))]
+def _contains_filter(field: ValidatedEcsFilter, document=None):
+    document = ParsedLog.ecs_data if document is None else document
+    path = document[tuple(field.field.name.split("."))]
     if field.field.is_array and field.field.type not in {
         "keyword", "constant_keyword", "wildcard", "text", "match_only_text"
     }:
-        return _array_membership(field)
+        return _array_membership(field, document)
     pattern = str(field.value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     if field.field.is_array:
         safe_array = case(
@@ -133,17 +135,18 @@ def _contains_filter(field: ValidatedEcsFilter):
     )
 
 
-def _filter_expression(field: ValidatedEcsFilter):
-    path = ParsedLog.ecs_data[tuple(field.field.name.split("."))]
+def _filter_expression(field: ValidatedEcsFilter, document=None):
+    document = ParsedLog.ecs_data if document is None else document
+    path = document[tuple(field.field.name.split("."))]
     operator = field.operator
     if operator == "exists":
         return path.is_not(None)
     if operator == "not_exists":
         return path.is_(None)
     if operator == "contains":
-        return _contains_filter(field)
+        return _contains_filter(field, document)
     if field.field.is_array:
-        equal = _array_membership(field)
+        equal = _array_membership(field, document)
         if operator == "eq":
             return equal
         if operator == "neq":
@@ -153,7 +156,7 @@ def _filter_expression(field: ValidatedEcsFilter):
         "integer", "long", "float", "double", "scaled_float", "short", "byte"
     }:
         expected_value = [field.value] if field.field.is_array else field.value
-        equal = ParsedLog.ecs_data.contains(_nested_json_path(field.field.name, expected_value))
+        equal = document.contains(_nested_json_path(field.field.name, expected_value))
         if operator == "eq":
             return equal
         return and_(path.is_not(None), ~equal)

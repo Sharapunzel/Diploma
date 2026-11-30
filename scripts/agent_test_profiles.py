@@ -49,7 +49,7 @@ INGEST_ARCHIVE_COMPARE_CASES = (
     ("single350", False), ("single350", True),
 )
 INGEST_MATRIX_SELECTORS = {"all", "throughput-all", "archive-pair", "archive-compare",
-                           "archive-diagnostic"}
+                           "archive-diagnostic", "archive-storage-pair"}
 BUILDKIT_IMAGE = "moby/buildkit:buildx-stable-1"
 BUILDKIT_PULL_ATTEMPTS = 3
 BUILDKIT_PULL_TIMEOUT_SECONDS = 240
@@ -470,6 +470,7 @@ def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run
     verify_ingest_matrix_volumes(volumes, project, env, before)
     baseline_identity = None
     results = []
+    storage_reports = []
     for index, selected in enumerate(cases, start=1):
         case, archive_enabled = selected if isinstance(selected, tuple) else (selected, False)
         case_services = [*services, *(["archive-worker"] if archive_enabled else [])]
@@ -491,7 +492,8 @@ def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run
         case_run.mkdir(exist_ok=False)
         case_env = {**env, "TEMP": str(case_run), "TMP": str(case_run), "TMPDIR": str(case_run),
                     "INGEST_ARCHIVE_ENABLED": "1" if archive_enabled else "0",
-                    "INGEST_ARCHIVE_RESTART": "1" if archive_enabled and index == 2 else "0"}
+                    "INGEST_ARCHIVE_RESTART": "1" if archive_enabled and index == 2
+                    and env.get("INGEST_ARCHIVE_STORAGE") != "1" else "0"}
         print(f"Ingest matrix case {index}/{len(cases)}: {case}; archive={archive_enabled}", flush=True)
         report = run_ingest_baseline(compose, project, case_env, case_run, command, case, False)
         identity = ingest_matrix_identity(report["versions_and_limits"])
@@ -514,7 +516,12 @@ def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run
         throughput = case in INGEST_THROUGHPUT_CASES
         comparable = (report["status"] == "measured" and report.get("input_profile_valid") is True
                       and api_errors == 0 and unexplained == 0
-                      and (throughput or fully_drained))
+                      and (fully_drained if env.get("INGEST_ARCHIVE_STORAGE") == "1"
+                           else throughput or fully_drained))
+        if env.get("INGEST_ARCHIVE_STORAGE") == "1":
+            if not comparable or not report.get("storage_after_observation"):
+                raise RuntimeError(f"Storage comparison case {index} did not finish comparably")
+            storage_reports.append(report)
         results.append({"index": index, "case": case, "archive_enabled": archive_enabled,
                         "status": report["status"],
                         "input_profile_valid": report.get("input_profile_valid"),
@@ -525,6 +532,30 @@ def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run
         "comparable_cases": sum(item["comparable"] for item in results),
         "code_fingerprint_sha256": baseline_identity["code_fingerprint_sha256"],
         "image_ids": baseline_identity["image_ids"]}, separators=(",", ":")), flush=True)
+    if env.get("INGEST_ARCHIVE_STORAGE") == "1":
+        control, archived = storage_reports
+        control_ids = control["event_identities"]
+        archive_ids = archived["event_identities"]
+        if ({name: (info["complete_ecs_count"], info["rid_sha256"])
+             for name, info in control_ids.items()} !=
+                {name: (info["complete_ecs_count"], info["rid_sha256"])
+                 for name, info in archive_ids.items()}):
+            raise RuntimeError("Control and archive have different accessible ECS identities")
+        first = control["storage_after_observation"]
+        second = archived["storage_after_observation"]
+        print("INGEST_STORAGE_COMPARISON " + json.dumps({
+            "project": project,
+            "case": control["case"],
+            "event_identities": control_ids,
+            "control": first,
+            "archive": second,
+            "combined_delta_bytes": second["combined_volume_bytes"] - first["combined_volume_bytes"],
+            "database_delta_bytes": second["database_bytes"] - first["database_bytes"],
+            "archive_file_compression_ratio": (
+                round(second["archive_catalog"]["uncompressed_bytes"] /
+                      second["archive_catalog"]["file_bytes"], 3)
+                if second["archive_catalog"]["file_bytes"] else None),
+        }, separators=(",", ":"), default=str), flush=True)
 
 
 def compare_inventory(before: dict, after: dict, project: str) -> None:
@@ -1983,6 +2014,7 @@ def main() -> None:
     parser.add_argument("--ingest-baseline", choices=("single10", "single30", "triple10", "mixed", "restart", "all",
                                                       "single350", "triple350", "mixed350", "throughput-all",
                                                       "archive-pair", "archive-compare",
+                                                      "archive-storage-pair",
                                                       "archive-diagnostic"),
         help="Measure one TASK-46 ingest case or all eight fresh-data baseline measurements")
     parser.add_argument("--ingest-detailed", action="store_true",
@@ -2121,9 +2153,12 @@ def main() -> None:
             overlay.write_text("services:\n  api:\n    environment:\n      DIPLOMA_INGEST_TIMING: '1'\n",
                                encoding="utf-8")
             compose += ["-f", str(overlay)]
-        if args.ingest_baseline in {"archive-pair", "archive-compare", "archive-diagnostic"} or args.archive_performance:
+        if args.ingest_baseline in {"archive-pair", "archive-compare", "archive-diagnostic",
+                                    "archive-storage-pair"} or args.archive_performance:
             env["INGEST_ARCHIVE_COMPARE"] = "1"
             compose += ["--profile", "archive"]
+        if args.ingest_baseline == "archive-storage-pair":
+            env["INGEST_ARCHIVE_STORAGE"] = "1"
         if args.ingest_baseline == "archive-diagnostic":
             env["INGEST_ARCHIVE_DIAGNOSTIC"] = "1"
         if args.rcf:
@@ -2207,7 +2242,8 @@ def main() -> None:
                 services.append("oidc-idp")
             if not production:
                 services.append("frontend")
-            if args.ingest_baseline in {"archive-pair", "archive-compare", "archive-diagnostic"} or args.archive_performance:
+            if args.ingest_baseline in {"archive-pair", "archive-compare", "archive-diagnostic",
+                                            "archive-storage-pair"} or args.archive_performance:
                 command([*compose, "build", "archive-worker"], env=env)
             command([*compose, "up", "--build", "-d", *(services if args.browser_only or args.aggregate_only or args.aggregate_performance or args.archive_only or args.archive_performance else [] if args.profile.startswith("smoke-") else services)], env=env)
             command([*compose, "up", "-d", "--wait",
@@ -2256,6 +2292,9 @@ def main() -> None:
             smoke_http(env, production)
             if args.archive_performance:
                 from archive_performance import run_archive_performance
+                command([*compose, "run", "--rm", "--no-deps", "wal-bootstrap", "python", "-c",
+                         (ROOT / "scripts/wal_bootstrap_scenarios.py").read_text(encoding="utf-8")],
+                        env=env, timeout=120)
                 run_archive_performance(compose, project, env, run, command)
                 successful = True
                 return
@@ -2264,7 +2303,8 @@ def main() -> None:
                 if args.ingest_baseline in INGEST_MATRIX_SELECTORS:
                     cases = (("single350", True),) if args.ingest_baseline == "archive-diagnostic" else (
                              INGEST_ARCHIVE_COMPARE_CASES if args.ingest_baseline == "archive-compare"
-                             else INGEST_ARCHIVE_COMPARE_CASES[:2] if args.ingest_baseline == "archive-pair"
+                             else INGEST_ARCHIVE_COMPARE_CASES[:2] if args.ingest_baseline in {
+                                 "archive-pair", "archive-storage-pair"}
                              else INGEST_THROUGHPUT_CASES if args.ingest_baseline == "throughput-all"
                              else INGEST_MATRIX_CASES)
                     run_ingest_matrix(compose, project, env, run, before, services, cases)

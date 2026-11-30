@@ -342,6 +342,103 @@ it("confirms exact deletion of one event and never sends on cancellation", async
   stores.dispose();
 }, 60_000);
 
+it.each(["network", "invalid"] as const)(
+  "checks a known archive operation by GET after a %s status response",
+  async (failure) => {
+    const { stores, table } = await mountDeletionPage();
+    const original = stores.api.request.bind(stores.api);
+    const requests: { path: string; method?: string }[] = [];
+    let statusReads = 0;
+    stores.api.request = vi.fn(async (path: string, options?: RequestInit) => {
+      if (path === "/events/sources/local/events/opaque-id") {
+        requests.push({ path, method: options?.method });
+        return {
+          operation_id: "operation",
+          source_identity: "local",
+          status: "pending",
+          failure_code: null,
+        };
+      }
+      if (path === "/events/sources/local/deletions/operation") {
+        requests.push({ path, method: options?.method });
+        statusReads += 1;
+        if (statusReads === 1) {
+          if (failure === "network") throw new ApiError(0, "network_error");
+          return {};
+        }
+        return {
+          operation_id: "operation",
+          source_identity: "local",
+          status: "completed",
+          failure_code: null,
+        };
+      }
+      return original(path, options);
+    }) as typeof stores.api.request;
+    fireEvent.click(
+      await within(table).findByRole("button", { name: "Удалить" }),
+    );
+    await confirmDeletion("Удалить событие");
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Удалить событие" }),
+    );
+    fireEvent.click(
+      await dialog.findByRole("button", { name: "Проверить результат" }),
+    );
+    expect(await screen.findByText("Событие удалено.")).not.toBeNull();
+    expect(requests.filter((item) => item.method === "DELETE")).toHaveLength(1);
+    expect(
+      requests.filter((item) => item.path.endsWith("/deletions/operation")),
+    ).toHaveLength(2);
+    stores.dispose();
+  },
+  60_000,
+);
+
+it("requires an explicit retry after a failed archive operation", async () => {
+  const { stores, table } = await mountDeletionPage();
+  const original = stores.api.request.bind(stores.api);
+  const methods: string[] = [];
+  let statusReads = 0;
+  stores.api.request = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === "/events/sources/local/events/opaque-id") {
+      methods.push("DELETE");
+      return {
+        operation_id: "operation",
+        source_identity: "local",
+        status: "pending",
+        failure_code: null,
+      };
+    }
+    if (path === "/events/sources/local/deletions/operation") {
+      methods.push("GET");
+      statusReads += 1;
+      return {
+        operation_id: "operation",
+        source_identity: "local",
+        status: statusReads === 1 ? "failed" : "completed",
+        failure_code: statusReads === 1 ? "archive_file_missing" : null,
+      };
+    }
+    return original(path, options);
+  }) as typeof stores.api.request;
+  fireEvent.click(
+    await within(table).findByRole("button", { name: "Удалить" }),
+  );
+  await confirmDeletion("Удалить событие");
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Удалить событие" }),
+  );
+  const retry = await dialog.findByRole("button", {
+    name: "Повторить удаление",
+  });
+  expect(methods).toEqual(["DELETE", "GET"]);
+  fireEvent.click(retry);
+  expect(await screen.findByText("Событие удалено.")).not.toBeNull();
+  expect(methods).toEqual(["DELETE", "GET", "DELETE", "GET"]);
+  stores.dispose();
+}, 60_000);
+
 it.each([
   {
     scope: "whole source",

@@ -202,7 +202,22 @@ type PendingDelete = {
   sourceId: string;
   scope?: DeleteScope;
   row?: EventRow;
+  operationId?: string;
+  retryAllowed?: boolean;
 };
+
+function deletionOperationId(error: unknown): string | null {
+  if (
+    !(error instanceof ApiError) ||
+    !error.details ||
+    typeof error.details !== "object" ||
+    !("operation_id" in error.details)
+  )
+    return null;
+  return typeof error.details.operation_id === "string"
+    ? error.details.operation_id
+    : null;
+}
 
 function ExpandableText({
   value,
@@ -408,7 +423,16 @@ export const EventsPage = observer((props: EventsPageProps) => {
     setUnknownResult(false);
     try {
       if (pendingDelete.row) {
-        await eventsApi.deleteOne(pendingDelete.sourceId, pendingDelete.row.id);
+        if (pendingDelete.operationId && !pendingDelete.retryAllowed)
+          await eventsApi.checkDeletion(
+            pendingDelete.sourceId,
+            pendingDelete.operationId,
+          );
+        else
+          await eventsApi.deleteOne(
+            pendingDelete.sourceId,
+            pendingDelete.row.id,
+          );
         setNotice("Событие удалено.");
       } else if (pendingDelete.scope) {
         const result = await eventsApi.deleteMany(pendingDelete.scope);
@@ -419,7 +443,20 @@ export const EventsPage = observer((props: EventsPageProps) => {
       await store.refresh();
     } catch (error) {
       setDeleteError(error);
-      if (
+      const operationId = deletionOperationId(error);
+      if (operationId) {
+        setPendingDelete((current) =>
+          current
+            ? {
+                ...current,
+                operationId,
+                retryAllowed:
+                  error instanceof ApiError &&
+                  error.code === "archive_deletion_failed",
+              }
+            : null,
+        );
+      } else if (
         error instanceof ApiError &&
         (error.status === 0 || error.code === "invalid_response")
       ) {
@@ -1104,7 +1141,13 @@ export const EventsPage = observer((props: EventsPageProps) => {
         confirmDisabled={unknownResult}
         title={pendingDelete?.title ?? ""}
         message={pendingDelete?.message ?? ""}
-        confirmText="Удалить"
+        confirmText={
+          pendingDelete?.operationId
+            ? pendingDelete.retryAllowed
+              ? "Повторить удаление"
+              : "Проверить результат"
+            : "Удалить"
+        }
         danger
         onCancel={() => {
           if (!deleting) {
@@ -1114,7 +1157,16 @@ export const EventsPage = observer((props: EventsPageProps) => {
         }}
         onConfirm={() => void confirmDelete()}
       >
-        {!!deleteError && <AppRequestError error={deleteError} />}
+        {!!deleteError && (
+          <AppRequestError
+            error={deleteError}
+            message={
+              pendingDelete?.operationId && !pendingDelete.retryAllowed
+                ? "Проверьте результат этой же команды позже."
+                : undefined
+            }
+          />
+        )}
       </ConfirmationDialog>
       {unknownResult && (
         <Alert

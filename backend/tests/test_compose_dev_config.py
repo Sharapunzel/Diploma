@@ -56,10 +56,17 @@ def test_dev_compose_passes_external_key_and_oidc_settings():
         f"{project}_frontend_node_modules", f"{project}_archive_data",
     }
     archive_path = "/var/lib/diploma/archive"
-    api_mounts = [mount for mount in config["services"]["api"]["volumes"]
-                  if mount["target"] == archive_path]
-    assert len(api_mounts) == 1
-    assert api_mounts[0]["source"] == "archive_data" and api_mounts[0]["read_only"] is True
+
+    def assert_archive_mount(service, *, read_only):
+        mounts = [mount for mount in service["volumes"]
+                  if mount["source"] == "archive_data" or mount["target"] == archive_path]
+        assert len(mounts) == 1
+        assert mounts[0]["source"] == "archive_data"
+        assert mounts[0]["target"] == archive_path
+        assert mounts[0]["type"] == "volume"
+        assert mounts[0].get("read_only", False) is read_only
+
+    assert_archive_mount(config["services"]["api"], read_only=True)
     assert "archive-worker" not in config["services"]
     archive_result = subprocess.run(
         [*compose, "--profile", "archive", "config", "--format", "json"],
@@ -69,11 +76,7 @@ def test_dev_compose_passes_external_key_and_oidc_settings():
     archive_worker = json.loads(archive_result.stdout)["services"]["archive-worker"]
     assert archive_worker["profiles"] == ["archive"]
     assert archive_worker["command"] == ["python", "-m", "app.archive_entrypoint"]
-    worker_mounts = [mount for mount in archive_worker["volumes"]
-                     if mount["target"] == archive_path]
-    assert len(worker_mounts) == 1
-    assert worker_mounts[0]["source"] == "archive_data"
-    assert worker_mounts[0]["type"] == "volume" and not worker_mounts[0].get("read_only", False)
+    assert_archive_mount(archive_worker, read_only=False)
     assert archive_worker["environment"]["ARCHIVE_COPY_ENABLED"] == "true"
     for key, value in expected.items():
         assert api[key] == value
@@ -93,5 +96,11 @@ def test_dev_compose_passes_external_key_and_oidc_settings():
     assert worker["command"] == ["python", "-m", "app.detector_worker"]
     assert int(worker["mem_limit"]) == 1024**3 and float(worker["cpus"]) == 2
     assert not worker.get("ports") and not worker.get("secrets")
-    assert set(worker["environment"]) == {"DATABASE_URL"}
+    for name in ("detector-worker", "aggregate-worker"):
+        reader = config["services"][name]
+        assert set(reader["environment"]) == {"DATABASE_URL", "ARCHIVE_ROOT"}
+        assert reader["environment"]["DATABASE_URL"] == archive_worker["environment"]["DATABASE_URL"]
+        assert reader["environment"]["DATABASE_URL"].endswith("/diploma_compose_config_check")
+        assert reader["environment"]["ARCHIVE_ROOT"] == archive_path
+        assert_archive_mount(reader, read_only=True)
     assert worker["healthcheck"]["test"] == ["CMD", "python", "-m", "app.detector_health"]

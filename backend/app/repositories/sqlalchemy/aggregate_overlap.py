@@ -4,7 +4,13 @@ from sqlalchemy import Text, func, select
 
 from ...aggregation.event_time import MAX_EVENTS, MAX_SNAPSHOT_BYTES, EventTimeBudgetError
 from ...detection.contracts import DetectionError
-from ...models import AggregateClosure, AggregateMembership, ParsedLog, WorkingWindowPoint
+from ...models import (
+    AggregateClosure,
+    AggregateMembership,
+    AggregateSchedule,
+    ParsedLog,
+    WorkingWindowPoint,
+)
 from .aggregate_compiler import aggregate_statement, read_statistics
 
 
@@ -30,11 +36,16 @@ class SqlAlchemyAggregateOverlapQueries:
         reasons = list(dict.fromkeys(reason for quality, reason in qualities if quality != "complete"))
         membership = select(AggregateMembership).where(AggregateMembership.closure_id.in_(ids),
             AggregateMembership.event_time >= start, AggregateMembership.event_time < end).subquery()
-        pair = func.jsonb_build_array(ParsedLog.ecs_data, ParsedLog.normalization_diagnostics).cast(Text)
-        joined = membership.outerjoin(ParsedLog, ParsedLog.id == membership.c.event_id)
+        source_id = self.session.scalar(select(AggregateSchedule.source_identity).where(
+            AggregateSchedule.id == schedule_id))
+        rows = self._event_rows(source_id, start, end, self.now(), budget)
+        events = rows if rows is not None else ParsedLog
+        columns = rows.c if rows is not None else ParsedLog
+        pair = func.jsonb_build_array(columns.ecs_data, columns.normalization_diagnostics).cast(Text)
+        joined = membership.outerjoin(events, columns.id == membership.c.event_id)
         self.read_budget(budget.milliseconds())
         count, missing, changed, size = self.session.execute(select(func.count(),
-            func.count().filter(ParsedLog.id.is_(None)),
+            func.count().filter(columns.id.is_(None)),
             func.count().filter(membership.c.fingerprint.is_distinct_from(
                 func.encode(func.sha256(func.convert_to(pair, "UTF8")), "hex"))),
             func.coalesce(func.sum(func.octet_length(pair)), 0)).select_from(joined)).one()
@@ -42,8 +53,8 @@ class SqlAlchemyAggregateOverlapQueries:
             raise DetectionError("warmup_membership_source_unavailable")
         if count > MAX_EVENTS or size > MAX_SNAPSHOT_BYTES:
             raise EventTimeBudgetError("overlap_input_bytes")
-        base = select(ParsedLog.ecs_data, func.timezone("UTC", membership.c.event_time).label("event_time")
-            ).select_from(joined).where(ParsedLog.id.is_not(None)).subquery()
+        base = select(columns.ecs_data, func.timezone("UTC", membership.c.event_time).label("event_time")
+            ).select_from(joined).where(columns.id.is_not(None)).subquery()
         self.read_budget(budget.milliseconds())
         statistics = read_statistics(self.session.execute(aggregate_statement(base, compiled)).mappings().one(), compiled)
         budget.check()

@@ -47,6 +47,27 @@ export type DeleteScope = {
   timestamp_from?: string;
   timestamp_to?: string;
 };
+type ArchiveDeleteReceipt = {
+  operation_id: string;
+  source_identity: string;
+  status: "pending" | "cleanup_pending" | "failed" | "completed";
+  failure_code: string | null;
+};
+
+function isArchiveDeleteReceipt(value: unknown): value is ArchiveDeleteReceipt {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    "operation_id" in value &&
+    typeof value.operation_id === "string" &&
+    "source_identity" in value &&
+    typeof value.source_identity === "string" &&
+    "status" in value &&
+    ["pending", "cleanup_pending", "failed", "completed"].includes(
+      String(value.status),
+    )
+  );
+}
 
 export class EventsApi {
   constructor(private api: ApiClient) {}
@@ -91,7 +112,62 @@ export class EventsApi {
       `/events/sources/${id}/events/${encodeURIComponent(eventId)}`,
       { method: "DELETE" },
     );
-    if (result !== undefined) throw new ApiError(200, "invalid_response");
+    if (result === undefined) return;
+    if (!isArchiveDeleteReceipt(result) || result.source_identity !== id)
+      throw new ApiError(200, "invalid_response");
+    return this.waitForDeletion(id, result);
+  }
+
+  async checkDeletion(id: string, operationId: string) {
+    return this.waitForDeletion(id, {
+      operation_id: operationId,
+      source_identity: id,
+      status: "pending",
+      failure_code: null,
+    });
+  }
+
+  private async waitForDeletion(id: string, initial: ArchiveDeleteReceipt) {
+    let receipt = initial;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if (receipt.status === "completed") return;
+      if (receipt.status === "failed")
+        throw new ApiError(503, "archive_deletion_failed", null, null, {
+          operation_id: receipt.operation_id,
+          failure_code: receipt.failure_code,
+        });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      let next: unknown;
+      try {
+        next = await this.api.request<unknown>(
+          `/events/sources/${id}/deletions/${encodeURIComponent(receipt.operation_id)}`,
+        );
+      } catch (error) {
+        if (error instanceof ApiError)
+          throw new ApiError(
+            error.status,
+            error.code,
+            error.requestId,
+            error.serverMessage,
+            { operation_id: receipt.operation_id, cause: error.details },
+          );
+        throw new ApiError(0, "network_error", null, null, {
+          operation_id: receipt.operation_id,
+        });
+      }
+      if (
+        !isArchiveDeleteReceipt(next) ||
+        next.operation_id !== receipt.operation_id ||
+        next.source_identity !== id
+      )
+        throw new ApiError(200, "invalid_response", null, null, {
+          operation_id: receipt.operation_id,
+        });
+      receipt = next;
+    }
+    throw new ApiError(202, "archive_deletion_pending", null, null, {
+      operation_id: receipt.operation_id,
+    });
   }
 
   async deleteMany(scope: DeleteScope) {

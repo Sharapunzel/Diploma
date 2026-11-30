@@ -6,7 +6,6 @@ from .adapters.model_runtime import ModelRuntime
 from .aggregate_composition import build_aggregate_service
 from .detection.model_process import BoundedModelFactory
 from .repositories.sqlalchemy import SqlAlchemyUnitOfWork
-from .repositories.sqlalchemy.aggregates import SqlAlchemyAggregateRepository
 from .repositories.sqlalchemy.detectors import SqlAlchemyDetectorRepository
 from .repositories.sqlalchemy.evidence import SqlAlchemyCoverageEvidenceRepository
 from .services.implementations.detector_history import DetectorHistoryService
@@ -26,7 +25,7 @@ def build_detector_service(session, catalog, owner=None, models=None):
     repository = SqlAlchemyDetectorRepository(session)
     uow = SqlAlchemyUnitOfWork(session)
     aggregate = build_aggregate_service(session, catalog)
-    history = DetectorHistoryService(repository, SqlAlchemyAggregateRepository(session),
+    history = DetectorHistoryService(repository, aggregate.repository,
         SqlAlchemyCoverageEvidenceRepository(session), uow, catalog, aggregate.budget_limits)
     return DetectorService(repository, history, aggregate.windows, aggregate.capture, uow, models or BoundedModelFactory(), owner)
 

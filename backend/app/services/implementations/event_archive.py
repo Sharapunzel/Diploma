@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections.abc import Callable
@@ -9,13 +10,15 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+from ...aggregation.event_time import MAX_MEMORY_BYTES
 from ...core.errors import DomainError
 from ...event_archive_types import MAX_FRAME_BYTES, MAX_PART_BYTES, ArchiveFileError, FrameInfo
 from ...repositories.protocols.event_archive import EventArchiveRepository
 from ..protocols.archive_files import ArchiveFileStorage
 
 COPY_PAGE_LIMIT = 256
-RELEASE_PAGE_LIMIT = 16
+RELEASE_PAGE_LIMIT = 256
+RELEASE_DEFAULT_LIMIT = 16
 SEARCH_FRAME_LIMIT = 4096
 SEARCH_SECONDS = 5.0
 LOGGER = logging.getLogger(__name__)
@@ -78,6 +81,8 @@ class EventArchiveServiceImpl:
         self.fault = fault or (lambda _: None)
         self.cleanup_cursor: UUID | None = None
         self.copy_cursor: UUID | None = None
+        self.release_cursor: UUID | None = None
+        self.index_cursor: UUID | None = None
 
     def _files(self) -> ArchiveFileStorage:
         if self.files is None:
@@ -86,6 +91,60 @@ class EventArchiveServiceImpl:
 
     def generation(self, source_identity: UUID) -> int:
         return self.repository.generation(source_identity)
+
+    def coordinates_ready(self, source_identity: UUID) -> bool:
+        return not self.repository.incomplete_coordinates(source_identity)
+
+    def index_next_page(self) -> int:
+        """Backfill coordinates of archive-only locators from verified frames."""
+        source_identity = self.repository.missing_coordinate_source(self.index_cursor)
+        if source_identity is None:
+            return 0
+        self.index_cursor = source_identity
+        if not self.repository.try_lock(source_identity):
+            return 0
+        try:
+            page = self.repository.missing_coordinate_page(source_identity, 256)
+            if not page:
+                return 0
+            failed_id = page[0][0].event_id
+            try:
+                files = self._files()
+                cache = {}
+                updates = []
+                for locator, part, frame in page:
+                    failed_id = locator.event_id
+                    key = part.id, frame.ordinal
+                    if key not in cache:
+                        info = FrameInfo(frame.ordinal, frame.file_offset, frame.compressed_bytes,
+                                         frame.uncompressed_bytes, frame.event_count, frame.raw_sha256,
+                                         frame.min_event_time, frame.max_event_time)
+                        try:
+                            records = files.read_frame(part.relative_path, part.id, info,
+                                                       part.file_bytes, part.index_bytes)
+                        except ArchiveFileError as error:
+                            raise DomainError("archive_unavailable", "Archive data is unavailable", 503,
+                                              {"reason": str(error)}) from error
+                        by_id = {UUID(record["id"]): record for record in records}
+                        if not self.repository.active_ids(part.id, frame.ordinal).issubset(by_id):
+                            raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+                        cache[key] = by_id
+                    record = cache[key].get(locator.event_id)
+                    record_time = (_utc(datetime.fromisoformat(record["event_time"]))
+                                   if record is not None and record.get("event_time") else None)
+                    if (record is None or UUID(record["source_identity"]) != source_identity
+                            or record_time != _utc(locator.event_time)):
+                        raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+                    updates.append((locator, record))
+                self.repository.update_coordinates(updates)
+                return len(updates)
+            except DomainError as error:
+                reason = error.details.get("reason") if isinstance(error.details, dict) else None
+                self.repository.record_coordinate_failure(
+                    failed_id, f"coordinate_index:{error.code}:{reason or ''}")
+                raise
+        finally:
+            self.repository.unlock(source_identity)
 
     def is_deleted(self, source_identity: UUID, event_id: UUID) -> bool:
         return self.repository.is_tombstoned(source_identity, event_id)
@@ -173,21 +232,98 @@ class EventArchiveServiceImpl:
 
     def search(self, source_identity: UUID, filters: list, start: datetime | None,
                end: datetime | None, *, snapshot_boundary: datetime,
-               byte_budget: int = 16 * 1024 * 1024) -> list[tuple]:
+               byte_budget: int = 16 * 1024 * 1024,
+               after: tuple[datetime, UUID] | None = None,
+               sort: str = "desc", limit: int = 101) -> list[tuple]:
         try:
             with self.repository.read_lock(source_identity):
-                return self._search_locked(source_identity, filters, start, end,
-                                           snapshot_boundary=snapshot_boundary,
-                                           byte_budget=byte_budget)
+                return self._search_page_locked(source_identity, filters, start, end,
+                                                snapshot_boundary=snapshot_boundary,
+                                                byte_budget=byte_budget, after=after,
+                                                sort=sort, limit=limit)
         except RuntimeError as error:
             if str(error) == "archive_busy":
                 raise DomainError("archive_busy", "Archive is busy", 503) from error
             raise
 
-    def _search_locked(self, source_identity: UUID, filters: list, start: datetime | None,
-                       end: datetime | None, *, snapshot_boundary: datetime,
-                       byte_budget: int) -> list[tuple]:
-        frame_rows = self.repository.frames(source_identity, start, end)
+    def _search_page_locked(self, source_identity, filters, start, end, *, snapshot_boundary,
+                            byte_budget, after, sort, limit):
+        files = self.files
+        scanned_after = after
+        started = time.monotonic()
+        raw_bytes = 0
+        cache = {}
+        result = []
+        page_size = 16
+        while len(result) < limit:
+            candidates = self.repository.search_candidates(
+                source_identity, start, end, scanned_after, sort, snapshot_boundary, page_size)
+            if not candidates:
+                break
+            batch = []
+            for locator, part, frame in candidates:
+                if time.monotonic() - started > SEARCH_SECONDS:
+                    raise DomainError("archive_query_budget_exceeded", "Archive query is too broad", 503)
+                key = (part.id, frame.ordinal)
+                if key not in cache:
+                    if files is None:
+                        files = self._files()
+                    raw_bytes += frame.uncompressed_bytes
+                    if raw_bytes > byte_budget or len(cache) >= SEARCH_FRAME_LIMIT:
+                        raise DomainError("archive_query_budget_exceeded", "Archive query is too broad", 503)
+                    info = FrameInfo(frame.ordinal, frame.file_offset, frame.compressed_bytes,
+                                     frame.uncompressed_bytes, frame.event_count, frame.raw_sha256,
+                                     frame.min_event_time, frame.max_event_time)
+                    try:
+                        records = files.read_frame(part.relative_path, part.id, info,
+                                                   part.file_bytes, part.index_bytes)
+                    except ArchiveFileError as error:
+                        raise DomainError("archive_unavailable", "Archive data is unavailable", 503,
+                                          {"reason": str(error)}) from error
+                    active = self.repository.active_ids(part.id, frame.ordinal)
+                    by_id = {UUID(row["id"]): row for row in records}
+                    if not active.issubset(by_id):
+                        raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+                    cache[key] = by_id
+                record = cache[key].get(locator.event_id)
+                if (record is None or record.get("event_time") is None
+                        or UUID(record["source_identity"]) != source_identity
+                        or _utc(datetime.fromisoformat(record["event_time"])) != _utc(locator.event_time)):
+                    raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+                batch.append((locator, record))
+            matches = self.repository.matching_ids([record for _, record in batch], filters)
+            for locator, record in batch:
+                scanned_after = (locator.event_time, locator.event_id)
+                if locator.event_id in matches:
+                    result.append((locator.event_id, locator.event_time, record["ecs_data"],
+                                   record["normalization_status"]))
+                    if len(result) >= limit:
+                        break
+            if len(candidates) < page_size:
+                break
+        return result
+
+    def records(self, source_identity: UUID, start: datetime | None,
+                end: datetime | None, *, snapshot_boundary: datetime,
+                byte_budget: int = 16 * 1024 * 1024,
+                include_invalid: bool = False) -> list[dict]:
+        """Return verified archive records for a bounded ECS-time selection."""
+        try:
+            with self.repository.read_lock(source_identity):
+                return self._records_locked(source_identity, start, end,
+                                            snapshot_boundary=snapshot_boundary,
+                                            byte_budget=byte_budget,
+                                            include_invalid=include_invalid)
+        except RuntimeError as error:
+            if str(error) == "archive_busy":
+                raise DomainError("archive_busy", "Archive is busy", 503) from error
+            raise
+
+    def _records_locked(self, source_identity: UUID, start: datetime | None,
+                        end: datetime | None, *, snapshot_boundary: datetime,
+                        byte_budget: int, include_invalid: bool) -> list[dict]:
+        frame_rows = self.repository.frames(source_identity, start, end,
+                                            include_invalid=include_invalid)
         if len(frame_rows) > SEARCH_FRAME_LIMIT:
             raise DomainError("archive_query_budget_exceeded", "Archive query is too broad", 503)
         if not frame_rows:
@@ -213,7 +349,6 @@ class EventArchiveServiceImpl:
             active_ids = self.repository.active_ids(part.id, frame.ordinal)
             if not active_ids.issubset({UUID(row["id"]) for row in records}):
                 raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
-            candidates = []
             for record in records:
                 identity = UUID(record["id"])
                 if identity not in active_ids or identity in seen:
@@ -222,15 +357,101 @@ class EventArchiveServiceImpl:
                     raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
                 seen.add(identity)
                 timestamp = datetime.fromisoformat(record["event_time"]) if record["event_time"] else None
-                if (timestamp is None or start is not None and timestamp < start
-                        or end is not None and timestamp >= end
+                if ((timestamp is None and not include_invalid)
+                        or (timestamp is not None and start is not None and timestamp < start)
+                        or (timestamp is not None and end is not None and timestamp >= end)
                         or datetime.fromisoformat(record["created_at"]) > snapshot_boundary):
                     continue
-                candidates.append(record)
-            matched = self.repository.matching_ids(candidates, filters) if candidates else set()
-            result.extend((UUID(row["id"]), datetime.fromisoformat(row["event_time"]),
-                           row["ecs_data"], row["normalization_status"])
-                          for row in candidates if UUID(row["id"]) in matched)
+                result.append(record)
+        return result
+
+    def aggregate_records(self, source_identity: UUID, start: datetime | None,
+                          end: datetime | None, *, snapshot_boundary: datetime,
+                          include_invalid: bool = False, budget=None) -> list[dict]:
+        """Verify archive frames in bounded reads and retain only aggregate columns."""
+        try:
+            with self.repository.read_lock(source_identity):
+                return self._aggregate_records_locked(source_identity, start, end,
+                    snapshot_boundary=snapshot_boundary, include_invalid=include_invalid,
+                    budget=budget)
+        except RuntimeError as error:
+            if str(error) == "archive_busy":
+                raise DomainError("archive_busy", "Archive is busy", 503) from error
+            raise
+
+    def _aggregate_records_locked(self, source_identity, start, end, *,
+                                  snapshot_boundary, include_invalid, budget):
+        files = None
+        after = None
+        result = []
+        seen: set[UUID] = set()
+        projected_bytes = 0
+        chunk_bytes = 0
+        chunk_frames = 0
+        chunk_started = time.monotonic()
+        fields = ("id", "source_id", "connection_id", "processed_record_id",
+                  "kafka_topic", "kafka_partition", "kafka_offset", "event_time_reason",
+                  "backend_processed_at", "normalization_diagnostics", "ecs_data")
+        while True:
+            if budget is not None:
+                budget.check()
+            page = self.repository.frame_page(source_identity, start, end, after, 256,
+                                              include_invalid=include_invalid)
+            if not page:
+                break
+            if files is None:
+                files = self._files()
+            for part, frame in page:
+                if budget is not None:
+                    budget.check()
+                elapsed = time.monotonic() - chunk_started
+                if (chunk_bytes + frame.uncompressed_bytes > 16 * 1024 * 1024
+                        or chunk_frames >= SEARCH_FRAME_LIMIT or elapsed > SEARCH_SECONDS):
+                    chunk_bytes = 0
+                    chunk_frames = 0
+                    chunk_started = time.monotonic()
+                if frame.uncompressed_bytes > 16 * 1024 * 1024:
+                    raise DomainError("archive_query_budget_exceeded", "Archive frame is too broad", 503)
+                info = FrameInfo(frame.ordinal, frame.file_offset, frame.compressed_bytes,
+                                 frame.uncompressed_bytes, frame.event_count, frame.raw_sha256,
+                                 frame.min_event_time, frame.max_event_time)
+                try:
+                    records = files.read_frame(part.relative_path, part.id, info,
+                                               part.file_bytes, part.index_bytes)
+                except ArchiveFileError as error:
+                    raise DomainError("archive_unavailable", "Archive data is unavailable", 503,
+                                      {"reason": str(error)}) from error
+                chunk_bytes += frame.uncompressed_bytes
+                chunk_frames += 1
+                if time.monotonic() - chunk_started > SEARCH_SECONDS:
+                    raise DomainError("archive_query_budget_exceeded", "Archive query is too broad", 503)
+                active_ids = self.repository.active_ids(part.id, frame.ordinal)
+                if not active_ids.issubset({UUID(row["id"]) for row in records}):
+                    raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+                for record in records:
+                    identity = UUID(record["id"])
+                    if identity not in active_ids or identity in seen:
+                        continue
+                    if UUID(record["source_identity"]) != source_identity:
+                        raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+                    seen.add(identity)
+                    timestamp = datetime.fromisoformat(record["event_time"]) if record["event_time"] else None
+                    if ((timestamp is None and not include_invalid)
+                            or (timestamp is not None and start is not None and timestamp < start)
+                            or (timestamp is not None and end is not None and timestamp >= end)
+                            or datetime.fromisoformat(record["created_at"]) > snapshot_boundary):
+                        continue
+                    projected = {field: record[field] for field in fields}
+                    projected["event_time"] = record["event_time"]
+                    projected_bytes += len(json.dumps(projected, separators=(",", ":"),
+                                                      ensure_ascii=False).encode("utf-8"))
+                    if projected_bytes > MAX_MEMORY_BYTES // 2:
+                        raise DomainError("archive_query_budget_exceeded",
+                                          "Aggregate archive selection is too broad", 503)
+                    result.append(projected)
+                after = part.id, frame.ordinal
+            if len(page) < 256:
+                break
         return result
 
     def get(self, source_identity: UUID, event_id: UUID):
@@ -264,8 +485,100 @@ class EventArchiveServiceImpl:
             raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
         return _archived_log(matches[0])
 
-    def release_hot(self, source_identity: UUID, limit: int = RELEASE_PAGE_LIMIT) -> int:
-        """Isolated verification only until every direct reader is adapted in TASK-50."""
+    def search_processing(self, request, filters: list, after, snapshot_boundary,
+                          limit: int) -> list[tuple]:
+        """Legacy processing-time search over archived records, bounded explicitly."""
+        started = time.monotonic()
+        result = []
+        raw_bytes = 0
+        cache = {}
+        sources = self.repository.archive_sources()
+        if request.source_ids is not None:
+            sources = [source for source in sources if source in request.source_ids]
+        for source_identity in sources:
+            if self.repository.incomplete_coordinates(source_identity):
+                raise DomainError("archive_index_incomplete", "Archive coordinates are unavailable", 503)
+            try:
+                with self.repository.read_lock(source_identity):
+                    scanned_after = after
+                    source_results = 0
+                    while source_results < limit:
+                        if time.monotonic() - started > SEARCH_SECONDS:
+                            raise DomainError("archive_query_budget_exceeded", "Archive query is too broad", 503)
+                        page = self.repository.processing_candidates(
+                            source_identity, request, scanned_after, snapshot_boundary, 16)
+                        if not page:
+                            break
+                        candidates = []
+                        for locator, part, frame in page:
+                            if time.monotonic() - started > SEARCH_SECONDS:
+                                raise DomainError("archive_query_budget_exceeded", "Archive query is too broad", 503)
+                            key = part.id, frame.ordinal
+                            if key not in cache:
+                                raw_bytes += frame.uncompressed_bytes
+                                if raw_bytes > 16 * 1024 * 1024 or len(cache) >= SEARCH_FRAME_LIMIT:
+                                    raise DomainError("archive_query_budget_exceeded", "Archive query is too broad", 503)
+                                info = FrameInfo(frame.ordinal, frame.file_offset,
+                                                 frame.compressed_bytes, frame.uncompressed_bytes,
+                                                 frame.event_count, frame.raw_sha256,
+                                                 frame.min_event_time, frame.max_event_time)
+                                try:
+                                    rows = self._files().read_frame(part.relative_path, part.id, info,
+                                                                    part.file_bytes, part.index_bytes)
+                                except ArchiveFileError as error:
+                                    raise DomainError("archive_unavailable", "Archive data is unavailable", 503,
+                                                      {"reason": str(error)}) from error
+                                active = self.repository.active_ids(part.id, frame.ordinal)
+                                by_id = {UUID(row["id"]): row for row in rows}
+                                if not active.issubset(by_id):
+                                    raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+                                cache[key] = by_id
+                            record = cache[key].get(locator.event_id)
+                            if (record is None or UUID(record["source_identity"]) != source_identity
+                                    or datetime.fromisoformat(record["backend_processed_at"])
+                                       != locator.backend_processed_at):
+                                raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+                            scanned_after = locator.backend_processed_at, locator.event_id
+                            if (request.raw_query is None or
+                                    request.raw_query.casefold() in record["raw"].casefold()):
+                                candidates.append(record)
+                        matched = self.repository.matching_legacy_ids(candidates, filters) if candidates else set()
+                        for record in candidates:
+                            if UUID(record["id"]) not in matched:
+                                continue
+                            log = _archived_log(record)
+                            ecs = record["ecs_data"].get("ecs")
+                            version = str(ecs["version"]) if isinstance(ecs, dict) and isinstance(
+                                ecs.get("version"), (str, int, float)) else None
+                            result.append((log, log.raw[:500], version))
+                            source_results += 1
+                            if source_results >= limit:
+                                break
+                        if len(page) < 16:
+                            break
+            except RuntimeError as error:
+                if str(error) == "archive_busy":
+                    raise DomainError("archive_busy", "Archive is busy", 503) from error
+                raise
+        result.sort(key=lambda row: (row[0].backend_processed_at, row[0].id), reverse=True)
+        return result[:limit]
+
+    def release_next_page(self) -> int:
+        if not self.allow_release:
+            return 0
+        for source_identity in self.repository.release_sources(32, self.release_cursor):
+            self.release_cursor = source_identity
+            try:
+                released = self.release_hot(source_identity, RELEASE_PAGE_LIMIT)
+                if released:
+                    return released
+            except DomainError as error:
+                LOGGER.warning("archive_release_waiting source=%s reason=%s details=%s",
+                               source_identity, error.code, error.details)
+        return 0
+
+    def release_hot(self, source_identity: UUID, limit: int = RELEASE_DEFAULT_LIMIT) -> int:
+        """Release only catalogued, verified rows outside active calculations."""
         if not self.allow_release:
             raise DomainError("archive_release_disabled", "Archive release is disabled", 403)
         if not 1 <= limit <= RELEASE_PAGE_LIMIT:
@@ -275,6 +588,15 @@ class EventArchiveServiceImpl:
         try:
             ids = self.repository.release_candidates(source_identity, limit)
             if not ids:
+                blocked_ids = self.repository.release_candidates(
+                    source_identity, 1, exclude_blocked=False)
+                if blocked_ids:
+                    blocker = self.repository.blocking_aggregate_for_events(
+                        source_identity, blocked_ids)
+                    if blocker is not None:
+                        raise DomainError("archive_release_blocked",
+                                          "Aggregate calculation is active", 409,
+                                          {"aggregate_id": str(blocker)})
                 return 0
             blocker = self.repository.blocking_aggregate_for_events(source_identity, ids)
             if blocker is not None:
@@ -298,7 +620,8 @@ class EventArchiveServiceImpl:
                             part.relative_path, part.id, frame, part.file_bytes,
                             part.index_bytes))
                 except (OSError, ArchiveFileError) as error:
-                    raise DomainError("archive_unavailable", "Archive data is unavailable", 503) from error
+                    raise DomainError("archive_unavailable", "Archive data is unavailable", 503,
+                                      {"reason": str(error)}) from error
             if not set(ids) <= verified:
                 raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
             try:

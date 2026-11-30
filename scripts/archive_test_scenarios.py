@@ -98,30 +98,16 @@ try:
                 assert session.get(ParsedLog, event_id) is not None
             if phase == "archived":
                 assert session.get(ParsedLog, event_id) is None
-        elif phase == "release":
-            assert repository.locator(source, event_id) is not None
-            for _ in range(20):
-                if session.get(ParsedLog, event_id) is None:
-                    break
-                archive.release_hot(source)
-                session.expire_all()
-            assert session.get(ParsedLog, event_id) is None
-            assert provider.get(source, opaque).details.raw == os.environ["TASK48_RAW"]
-        elif phase == "delete":
+        elif phase == "queue_delete":
             locator = repository.locator(source, event_id)
             assert locator is not None
             stamp = locator[0].event_time
-            old_part = locator[1]
-            old_path = settings.archive_root / old_part.relative_path
             deletion = EventArchiveDeletionServiceImpl(repository, ArchiveFileStore(settings.archive_root))
             preview = deletion.preview(source, stamp, stamp + timedelta(microseconds=1))
             assert preview.event_count == 1
-            result = deletion.confirm(uuid4(), "task48-e2e", preview)
-            assert result.status == "completed" and result.selected_count == 1
-            assert result.freed_file_bytes == old_part.file_bytes and not old_path.exists()
-            assert repository.has_deleted_history(source, stamp, stamp + timedelta(microseconds=1))
-            print("archive bytes:", old_part.uncompressed_bytes, old_part.file_bytes,
-                  "freed:", result.freed_file_bytes, flush=True)
+            result = deletion.confirm(uuid4(), "task50-e2e", preview, defer=True)
+            assert result.status == "pending" and result.selected_count == 1
+            assert provider.get(source, opaque).details.raw == os.environ["TASK48_RAW"]
         elif phase == "deleted":
             try:
                 provider.get(source, opaque)
@@ -144,6 +130,28 @@ def verify_archive_lifecycle(compose, project, env, run, source, event_id, comma
     """Use the same source created by the real agent, then exercise both mounts."""
     source, event_id = UUID(str(source)), UUID(str(event_id))
     archive_compose = [*compose, "--profile", "archive"]
+
+    def database_rows(sql, parameters=None):
+        parameters = parameters or {}
+        if production:
+            code = (
+                "import json; from sqlalchemy import create_engine,text; "
+                "from app.adapters.wal_bootstrap import read_setting; "
+                "engine=create_engine(read_setting('DATABASE_URL')); "
+                "connection=engine.connect(); "
+                f"rows=connection.execute(text({sql!r}),json.loads({json.dumps(parameters, default=str)!r})).all(); "
+                "connection.close(); engine.dispose(); "
+                "print(json.dumps([list(row) for row in rows],default=str))"
+            )
+            output = command([*archive_compose, "exec", "-T", "api", "python", "-c", code],
+                             env=env, capture=True)
+            return json.loads(output)
+        engine = create_engine(env["TEST_DATABASE_URL"])
+        try:
+            with engine.connect() as connection:
+                return [list(row) for row in connection.execute(text(sql), parameters).all()]
+        finally:
+            engine.dispose()
 
     def phase(name, service="api"):
         action = "run" if service == "archive-worker" else "exec"
@@ -258,9 +266,16 @@ def verify_archive_lifecycle(compose, project, env, run, source, event_id, comma
     finally:
         if engine is not None:
             engine.dispose()
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        hot_count = database_rows(
+            "SELECT count(*) FROM logs.parsed_logs WHERE id=:event", {"event": event_id})[0][0]
+        if hot_count == 0:
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("Archive worker did not release the confirmed hot event")
     command([*archive_compose, "stop", "archive-worker"], env=env)
-    phase("mixed")
-    phase("release", "archive-worker")
     phase("archived")
     opaque = api_card()
     volumes = volume_ids()
@@ -276,6 +291,21 @@ def verify_archive_lifecycle(compose, project, env, run, source, event_id, comma
     api_card(opaque)
     print("Archive PostgreSQL/volume restart kept the same API event ID and raw content", flush=True)
     command([*archive_compose, "stop", "archive-worker"], env=env)
-    phase("delete", "archive-worker")
+    phase("queue_delete", "archive-worker")
+    command([*archive_compose, "up", "-d", "--wait", "archive-worker"], env=env)
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        state = database_rows(
+            "SELECT status, freed_file_bytes FROM logs.event_archive_deletions "
+            "WHERE idempotency_key='task50-e2e'")
+        retired = database_rows(
+            "SELECT count(*) FROM logs.event_archive_parts "
+            "WHERE retired_by_operation_id IS NOT NULL")[0][0]
+        if state and state[0][0] == "completed" and state[0][1] > 0 and retired == 0:
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("Archive worker did not physically complete queued deletion")
+    command([*archive_compose, "stop", "archive-worker"], env=env)
     phase("deleted")
     print(f"Archive lifecycle passed for real Fluent Bit event {event_id} in {project}", flush=True)

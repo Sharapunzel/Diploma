@@ -192,15 +192,26 @@ def get_parsed_log_service(
     catalog: EcsCatalog = Depends(get_ecs_catalog),
     cursor_codec: CursorCodec = Depends(get_cursor_codec),
 ) -> ParsedLogService:
+    from .adapters.event_archive_files import ArchiveFileError, ArchiveFileStore
     from .repositories.sqlalchemy.event_archive import SqlAlchemyEventArchiveRepository
     from .repositories.sqlalchemy.parsed_logs import SqlAlchemyParsedLogRepository
+    from .services.implementations.event_archive import EventArchiveServiceImpl
+    from .services.implementations.event_archive_deletion import EventArchiveDeletionServiceImpl
+
+    archive_repository = SqlAlchemyEventArchiveRepository(session)
+    try:
+        files = ArchiveFileStore(app_settings.archive_root) if app_settings.archive_root else None
+    except ArchiveFileError:
+        files = None
 
     return ParsedLogServiceImpl(
         SqlAlchemyParsedLogRepository(session),
         SqlAlchemyUnitOfWork(session),
         catalog,
         cursor_codec,
-        SqlAlchemyEventArchiveRepository(session),
+        archive_repository,
+        EventArchiveServiceImpl(archive_repository, files),
+        EventArchiveDeletionServiceImpl(archive_repository, None),
     )
 
 
@@ -238,6 +249,14 @@ def get_event_query_service(
     return EventQueryServiceImpl(repository, providers)
 
 
+def get_event_archive_deletion_service(session: Session = Depends(get_session)):
+    from .repositories.sqlalchemy.event_archive import SqlAlchemyEventArchiveRepository
+    from .services.implementations.event_archive_deletion import EventArchiveDeletionServiceImpl
+
+    # The API only previews and queues operations; the worker owns file writes.
+    return EventArchiveDeletionServiceImpl(SqlAlchemyEventArchiveRepository(session), None)
+
+
 def get_local_event_deletion_service(
     session: Session = Depends(get_session),
     app_settings: Settings = Depends(get_settings),
@@ -245,17 +264,20 @@ def get_local_event_deletion_service(
     from .repositories.sqlalchemy.event_archive import SqlAlchemyEventArchiveRepository
     from .repositories.sqlalchemy.events import SqlAlchemyEventQueryRepository
     from .repositories.sqlalchemy.parsed_logs import SqlAlchemyParsedLogRepository
+    from .services.implementations.event_archive_deletion import EventArchiveDeletionServiceImpl
     from .services.implementations.event_deletion import LocalEventDeletionService
     from .services.implementations.events import LocalEventIdCodec
 
     repository = SqlAlchemyEventQueryRepository(session)
+    archive_repository = SqlAlchemyEventArchiveRepository(session)
     return LocalEventDeletionService(
         repository,
         repository,
         LocalEventIdCodec(app_settings.oidc_state_secret.get_secret_value()),
         SqlAlchemyParsedLogRepository(session),
         SqlAlchemyUnitOfWork(session),
-        SqlAlchemyEventArchiveRepository(session),
+        archive_repository,
+        EventArchiveDeletionServiceImpl(archive_repository, None),
     )
 
 

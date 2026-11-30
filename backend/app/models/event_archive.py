@@ -65,6 +65,8 @@ class EventArchiveEvent(Base):
         ForeignKeyConstraint(["part_id", "frame_ordinal"],
                              ["logs.event_archive_frames.part_id", "logs.event_archive_frames.ordinal"]),
         Index("ix_event_archive_events_source_time", "source_identity", "event_time", "event_id"),
+        Index("ix_event_archive_events_source_processed", "source_identity",
+              "backend_processed_at", "event_id"),
         Index("ix_event_archive_events_part", "part_id"),
         {"schema": "logs"},
     )
@@ -75,6 +77,16 @@ class EventArchiveEvent(Base):
     event_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     serialized_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_id: Mapped[UUID | None] = mapped_column()
+    connection_id: Mapped[UUID | None] = mapped_column()
+    normalizer_id: Mapped[UUID | None] = mapped_column()
+    processed_record_id: Mapped[UUID | None] = mapped_column()
+    kafka_topic: Mapped[str | None] = mapped_column(Text)
+    kafka_partition: Mapped[int | None] = mapped_column(Integer)
+    kafka_offset: Mapped[int | None] = mapped_column(BigInteger)
+    backend_processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    fluent_bit_collected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    event_time_reason: Mapped[str | None] = mapped_column(Text)
 
 
 class EventArchiveFailure(Base):

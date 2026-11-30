@@ -1,26 +1,41 @@
 """Archive copy/read/delete against an isolated migrated PostgreSQL database."""
 
+import json
 import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import Response
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import create_engine, func, select, text, update
 from sqlalchemy.engine import make_url
 
 from app.adapters.event_archive_files import ArchiveFileError, ArchiveFileStore
-from app.api.v1.endpoints.events import get_event, search_events
+from app.aggregation.event_time import OperationBudget
+from app.aggregation.field_catalog import FieldCatalogLimits
+from app.aggregation.rules import Limits
+from app.api.v1.endpoints.events import (
+    archive_deletion_status,
+    confirm_archive_deletion,
+    delete_local_event,
+    get_event,
+    preview_archive_deletion,
+    search_events,
+)
 from app.core.errors import DomainError
 from app.db import Database
 from app.ecs import PackagedEcsCatalog
+from app.event_archive_worker import ArchiveCycleCursors, run_archive_cycle
 from app.models import (
     Aggregate,
     AggregateSchedule,
     AggregateWindowAttempt,
     EventArchiveEvent,
+    EventArchiveFailure,
+    EventArchiveTombstone,
     KafkaConnection,
     ParsedLog,
     ProcessedKafkaRecord,
@@ -32,8 +47,10 @@ from app.repositories.sqlalchemy.event_archive import SqlAlchemyEventArchiveRepo
 from app.repositories.sqlalchemy.events import SqlAlchemyEventQueryRepository
 from app.repositories.sqlalchemy.parsed_logs import SqlAlchemyParsedLogRepository
 from app.repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
+from app.schemas.event_archive_deletion import ArchiveConfirmRequest, ArchiveRangeRequest
 from app.schemas.events import EventSearchRequest
-from app.schemas.parsed_logs import ParsedLogBulkDeleteRequest
+from app.schemas.parsed_logs import ParsedLogBulkDeleteRequest, ParsedLogSearchRequest
+from app.services.implementations.aggregate_snapshot import AggregateSnapshotService
 from app.services.implementations.cursor import SignedParsedLogCursorCodec
 from app.services.implementations.event_archive import EventArchiveServiceImpl
 from app.services.implementations.event_archive_deletion import EventArchiveDeletionServiceImpl
@@ -79,7 +96,8 @@ def context(migrated, tmp_path):
         database.dispose()
 
 
-def write_event(context, stamp: datetime | None, *, raw="synthetic", action="login") -> UUID:
+def write_event(context, stamp: datetime | None, *, raw="synthetic", action="login",
+                network_bytes=42, source_ip="192.0.2.10") -> UUID:
     database, source_id, connection_id, _ = context
     event_id = uuid4()
     now = datetime.now(UTC)
@@ -101,7 +119,8 @@ def write_event(context, stamp: datetime | None, *, raw="synthetic", action="log
             raw=raw, ecs_data={"@timestamp": stamp.isoformat() if stamp else "broken",
                                "event": {"action": action,
                                          "created": stamp.isoformat() if stamp else "broken"},
-                               "network": {"bytes": 42}, "source": {"ip": "192.0.2.10"},
+                               "network": {"bytes": network_bytes},
+                               "source": {"ip": source_ip},
                                "process": {"entry_leader": {"same_as_process": True}},
                                "tags": ["alpha", "beta"]},
             normalization_status="complete", normalization_diagnostics=[],
@@ -160,6 +179,177 @@ def test_copy_page_batches_more_than_sixteen_without_changing_release_limit(cont
         session.close()
 
 
+def test_release_keeps_hot_row_when_archive_frame_is_damaged(context):
+    _, source_id, _, root = context
+    event_id = write_event(context, datetime(2026, 1, 2, tzinfo=UTC))
+    session, archive, events, _ = services(context, allow_release=True)
+    try:
+        assert copy_all(archive, source_id) == 1
+        _, part, frame = archive.repository.locator(source_id, event_id)
+        path = root / part.relative_path
+        original = path.read_bytes()
+        damaged = bytearray(original)
+        damaged[frame.file_offset + 42] ^= 1
+        path.write_bytes(damaged)
+        with pytest.raises(DomainError) as failed:
+            archive.release_hot(source_id)
+        assert failed.value.code == "archive_unavailable"
+        assert failed.value.details["reason"]
+        assert session.get(ParsedLog, event_id) is not None
+        path.write_bytes(original)
+        assert archive.release_hot(source_id) == 1
+        assert events.get(source_id, events.ids.encode(event_id)).details.raw == "synthetic"
+    finally:
+        session.close()
+
+
+def test_coordinate_failure_rotates_sources_and_worker_keeps_progress(context):
+    database, source_a, _, root = context
+    source_b, connection_b = UUID(int=(1 << 128) - 1), uuid4()
+    with database.session_factory.begin() as session:
+        session.add(KafkaConnection(id=connection_b, name=str(connection_b),
+                                    bootstrap_servers=["kafka:9092"],
+                                    cluster_identity=str(connection_b)))
+        session.flush()
+        session.add(Source(id=source_b, connection_id=connection_b, name="Archive B",
+                           topic_name=str(source_b), is_enabled=True))
+    context_b = database, source_b, connection_b, root
+    day = datetime(2026, 1, 3, tzinfo=UTC)
+    old_a = write_event(context, day, raw="old-a")
+    hot_a = write_event(context, day + timedelta(seconds=1), raw="hot-a")
+    old_b = write_event(context_b, day, raw="old-b")
+    session, archive, _, _ = services(context, allow_release=True)
+    try:
+        assert copy_all(archive, source_a) == 2
+        assert archive.release_hot(source_a, 1) == 1
+        assert session.get(ParsedLog, old_a) is None
+        assert session.get(ParsedLog, hot_a) is not None
+        _, part_a, frame_a = archive.repository.locator(source_a, old_a)
+        path_a = root / part_a.relative_path
+        original_a = path_a.read_bytes()
+        assert copy_all(archive, source_b) == 1
+        assert archive.release_hot(source_b) == 1
+        copied_b = write_event(context_b, day + timedelta(seconds=2), raw="copied-b")
+        assert copy_all(archive, source_b) == 2
+        uncopied_b = write_event(context_b, day + timedelta(seconds=3), raw="uncopied-b")
+        session.execute(update(EventArchiveEvent).where(
+            EventArchiveEvent.event_id.in_((old_a, old_b))).values(backend_processed_at=None))
+        session.commit()
+        damaged = bytearray(original_a)
+        damaged[frame_a.file_offset + 42] ^= 1
+        path_a.write_bytes(damaged)
+    finally:
+        session.close()
+
+    cursors = ArchiveCycleCursors()
+    try:
+        for _ in range(3):
+            with database.session_factory() as cycle:
+                run_archive_cycle(cycle, ArchiveFileStore(root), cursors)
+        with database.session_factory() as inspect:
+            repo = SqlAlchemyEventArchiveRepository(inspect)
+            archive = EventArchiveServiceImpl(repo, ArchiveFileStore(root))
+            failure = inspect.get(EventArchiveFailure, old_a)
+            assert failure is not None
+            assert failure.reason.startswith("coordinate_index:archive_unavailable:")
+            assert not archive.coordinates_ready(source_a)
+            assert archive.coordinates_ready(source_b)
+            assert inspect.get(ParsedLog, hot_a) is not None
+            assert inspect.get(ParsedLog, old_a) is None
+            assert all(inspect.get(ParsedLog, event_id) is None
+                       for event_id in (old_b, copied_b, uncopied_b))
+            assert {archive.get(source_b, event_id).raw for event_id in
+                    (old_b, copied_b, uncopied_b)} == {"old-b", "copied-b", "uncopied-b"}
+            assert set(inspect.scalars(select(EventArchiveEvent.event_id).where(
+                EventArchiveEvent.source_identity == source_b))) == {
+                    old_b, copied_b, uncopied_b}
+            assert not list(inspect.scalars(select(EventArchiveTombstone.event_id).where(
+                EventArchiveTombstone.source_identity.in_((source_a, source_b)))))
+            with pytest.raises(DomainError) as incomplete:
+                archive.search_processing(
+                    ParsedLogSearchRequest(source_ids=[source_a]), [], None, datetime.now(UTC), 2)
+            assert incomplete.value.code == "archive_index_incomplete"
+            with pytest.raises(DomainError) as unavailable:
+                archive.get(source_a, old_a)
+            assert unavailable.value.code == "archive_unavailable"
+
+        path_a.write_bytes(original_a)
+        with database.session_factory() as cycle:
+            indexed, _, _ = run_archive_cycle(cycle, ArchiveFileStore(root), cursors)
+            assert indexed == 1
+        with database.session_factory() as inspect:
+            repo = SqlAlchemyEventArchiveRepository(inspect)
+            archive = EventArchiveServiceImpl(repo, ArchiveFileStore(root))
+            assert archive.coordinates_ready(source_a)
+            assert inspect.get(EventArchiveFailure, old_a) is None
+            assert archive.get(source_a, old_a).raw == "old-a"
+            assert archive.get(source_a, hot_a).raw == "hot-a"
+            assert not list(inspect.scalars(select(EventArchiveTombstone.event_id).where(
+                EventArchiveTombstone.source_identity.in_((source_a, source_b)))))
+    finally:
+        path_a.write_bytes(original_a)
+
+
+def test_ingest_measurement_counts_unique_hot_mixed_and_released_events(context):
+    import sys
+    from pathlib import Path
+
+    scripts = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from ingest_baseline import _database_snapshot
+
+    database, source_id, _, _ = context
+    item = SimpleNamespace(name="measure", source_id=str(source_id))
+    day = datetime(2026, 1, 4, tzinfo=UTC)
+    released = write_event(context, day, raw="released")
+    session, archive, _, _ = services(context, allow_release=True)
+    try:
+        assert copy_all(archive, source_id) == 1
+        before = _database_snapshot(database.engine, [item], archive_metrics=True)
+        assert archive.release_hot(source_id, 1) == 1
+        after = _database_snapshot(database.engine, [item], archive_metrics=True)
+        assert before["sources"]["measure"]["events"] == after["sources"]["measure"]["events"]
+        assert after["sources"]["measure"]["events"]["complete"] == 1
+        assert after["sources"]["measure"]["archive"]["released_complete"] == 1
+
+        partial = write_event(context, day + timedelta(seconds=1), raw="partial")
+        with database.session_factory.begin() as change:
+            parsed = change.get(ParsedLog, partial)
+            parsed.normalization_status = "partial"
+            change.get(ProcessedKafkaRecord, parsed.processed_record_id).result_status = "partial"
+        assert copy_all(archive, source_id) == 2
+        assert archive.release_hot(source_id, 1) == 1
+
+        unknown = write_event(context, day + timedelta(seconds=2), raw="unknown")
+        assert copy_all(archive, source_id) == 3
+        assert archive.release_hot(source_id, 1) == 1
+        session.execute(update(EventArchiveEvent).where(
+            EventArchiveEvent.event_id == unknown).values(processed_record_id=None))
+        session.commit()
+
+        mixed = write_event(context, day + timedelta(seconds=3), raw="mixed")
+        assert copy_all(archive, source_id) == 4
+        hot = write_event(context, day + timedelta(seconds=4), raw="hot")
+        measured = _database_snapshot(database.engine, [item], archive_metrics=True)
+        source = measured["sources"]["measure"]
+        assert source["hot_events"] == {"complete": 2}
+        assert source["events"] == {"complete": 3, "partial": 1, "unknown": 1}
+        assert source["archive"]["complete"] == 2
+        assert source["archive"]["released_complete"] == 1
+        assert source["archive"]["released"] == 3
+        assert source["archive"]["mixed"] == 1
+        assert source["archive"]["total"] == 4
+        assert source["archive"]["complete_pending"] == 1
+        assert archive.get(source_id, released).raw == "released"
+        assert archive.get(source_id, partial).raw == "partial"
+        assert archive.get(source_id, unknown).raw == "unknown"
+        assert session.get(ParsedLog, mixed) is not None
+        assert session.get(ParsedLog, hot) is not None
+    finally:
+        session.close()
+
+
 def test_hot_archive_mixed_roundtrip_release_and_exact_delete(context):
     _, source_id, _, _ = context
     day = datetime(2026, 1, 2, tzinfo=UTC)
@@ -201,6 +391,375 @@ def test_hot_archive_mixed_roundtrip_release_and_exact_delete(context):
         session.close()
 
 
+def test_multi_part_cursor_and_condition_parity_through_automatic_release(context):
+    _, source_id, _, _ = context
+    day = datetime(2026, 3, 1, tzinfo=UTC)
+    for group in range(3):
+        for index in range(5):
+            write_event(context, day + timedelta(days=group, minutes=index),
+                        raw=f"part-{group}-{index}",
+                        action="login" if index % 2 else "logout",
+                        network_bytes=40 + index,
+                        source_ip="192.0.2.10" if group % 2 else "192.0.2.20")
+    session, archive, events, _ = services(context, allow_release=True)
+    start = datetime.fromisoformat("2026-03-01T05:00:00+05:00")
+    end = datetime.fromisoformat("2026-03-04T05:00:00+05:00")
+
+    def pages(filters, sort="asc"):
+        rows = []
+        cursor = None
+        for _ in range(20):
+            page = events.search(source_id, EventSearchRequest(
+                timestamp_from=start, timestamp_to=end, filters=filters,
+                sort=sort, limit=2, cursor=cursor))
+            rows.extend((events.ids.decode(item.id), item.event_timestamp,
+                         item.fields) for item in page.items)
+            if not page.has_more:
+                return rows
+            assert page.next_cursor and page.next_cursor != cursor
+            cursor = page.next_cursor
+        raise AssertionError("cursor did not terminate")
+
+    cases = [
+        [],
+        [{"field": "event.action", "operator": "eq", "value": "login"}],
+        [{"field": "network.bytes", "operator": "gte", "value": 43}],
+        [{"field": "source.ip", "operator": "eq", "value": "192.0.2.20"}],
+        [{"field": "host.name", "operator": "not_exists"}],
+        [{"field": "event.action", "operator": "eq", "value": "login"},
+         {"field": "network.bytes", "operator": "gte", "value": 43},
+         {"field": "source.ip", "operator": "eq", "value": "192.0.2.10"}],
+        [{"field": "network.bytes", "operator": "gt", "value": 100}],
+    ]
+    try:
+        baseline = {(str(filters), sort): pages(filters, sort)
+                    for filters in cases for sort in ("asc", "desc")}
+        assert len(baseline[("[]", "asc")]) == 15
+        assert copy_all(archive, source_id) == 15
+        for filters in cases:
+            for sort in ("asc", "desc"):
+                assert pages(filters, sort) == baseline[(str(filters), sort)]
+        assert archive.release_next_page() == 15
+        for filters in cases:
+            for sort in ("asc", "desc"):
+                assert pages(filters, sort) == baseline[(str(filters), sort)]
+        late = write_event(context, day + timedelta(minutes=2, seconds=30),
+                           raw="late", action="login", network_bytes=44)
+        session.rollback()
+        assert archive.archive_next_page(source_id) == 1
+        for _ in range(5):
+            archive.release_next_page()
+            session.expire_all()
+            if session.get(ParsedLog, late) is None:
+                break
+        else:
+            raise AssertionError("normal release did not reach the late event")
+        actual = pages([], "asc")
+        assert len(actual) == 16 and [row[0] for row in actual].count(late) == 1
+        assert actual == sorted(actual, key=lambda item: (item[1], item[0]))
+        assert all(row[1] < end for row in actual)
+    finally:
+        session.close()
+
+
+def test_event_time_snapshot_keeps_membership_after_release(context):
+    _, source_id, _, _ = context
+    stamp = datetime(2026, 1, 2, tzinfo=UTC)
+    expected = {write_event(context, stamp + timedelta(seconds=index)) for index in range(3)}
+    session, archive, _, _ = services(context, allow_release=True)
+    try:
+        repository = SqlAlchemyAggregateRepository(session, archive)
+        reference = datetime.now(UTC)
+        snapshot_service = AggregateSnapshotService(repository, SqlAlchemyUnitOfWork(session),
+                                                     PackagedEcsCatalog.load(), Limits())
+
+        def snapshot():
+            session.rollback()
+            return repository.snapshot_events(
+                source_id, stamp, stamp + timedelta(minutes=1), reference,
+                OperationBudget(30), preview=False,
+            )
+
+        hot = snapshot()
+        assert {item["event_id"] for item in hot[0]} == expected
+        def calculation(origin, *, preview=False):
+            session.rollback()
+            return snapshot_service.build(source_id,
+                {"features": [{"key": "n", "name": "Count", "op": "count"}]},
+                stamp, stamp + timedelta(minutes=1), 60, origin, None,
+                OperationBudget(30), preview=preview)
+
+        modes = (("initial_history", False), ("online", False), ("preview", True))
+        hot_calculations = {(origin, preview): calculation(origin, preview=preview)
+                            for origin, preview in modes}
+        assert copy_all(archive, source_id) == 3
+        mixed = snapshot()
+        assert mixed == hot
+        mixed_calculations = {(origin, preview): calculation(origin, preview=preview)
+                              for origin, preview in modes}
+        for mode in modes:
+            assert mixed_calculations[mode]["values"] == hot_calculations[mode]["values"]
+            assert mixed_calculations[mode]["manifest"] == hot_calculations[mode]["manifest"]
+        assert archive.release_hot(source_id) == 3
+        cold = snapshot()
+        assert cold == hot
+        cold_calculations = {(origin, preview): calculation(origin, preview=preview)
+                             for origin, preview in modes}
+        for mode in modes:
+            assert cold_calculations[mode]["values"] == hot_calculations[mode]["values"]
+            assert cold_calculations[mode]["manifest"] == hot_calculations[mode]["manifest"]
+    finally:
+        session.close()
+
+
+def test_aggregate_supported_window_spans_multiple_archive_read_chunks(context):
+    _, source_id, _, _ = context
+    stamp = datetime(2026, 1, 2, tzinfo=UTC)
+    expected = {write_event(context, stamp + timedelta(seconds=index), raw="r" * (320 * 1024))
+                for index in range(56)}
+    session, archive, _, _ = services(context, allow_release=True)
+    try:
+        repository = SqlAlchemyAggregateRepository(session, archive)
+        snapshot_service = AggregateSnapshotService(repository, SqlAlchemyUnitOfWork(session),
+                                                     PackagedEcsCatalog.load(), Limits())
+
+        def calculation():
+            session.rollback()
+            return snapshot_service.build(source_id,
+                {"features": [{"key": "n", "name": "Count", "op": "count"}]},
+                stamp, stamp + timedelta(minutes=1), 60, "initial_history", None,
+                OperationBudget(30))
+
+        hot = calculation()
+        assert {row["event_id"] for row in hot["manifest"]} == expected
+        assert copy_all(archive, source_id) == len(expected)
+        total_bytes = session.scalar(select(func.sum(EventArchiveEvent.serialized_bytes)).where(
+            EventArchiveEvent.source_identity == source_id))
+        assert total_bytes > 16 * 1024 * 1024
+        assert archive.release_hot(source_id, 256) == len(expected)
+        cold = calculation()
+        assert cold["values"] == hot["values"]
+        assert cold["manifest"] == hot["manifest"]
+    finally:
+        session.close()
+
+
+def test_narrow_aggregate_and_field_catalog_ignore_large_raw_outside_window(context):
+    _, source_id, _, _ = context
+    stamp = datetime(2026, 1, 3, tzinfo=UTC)
+    for index in range(56):
+        write_event(context, stamp + timedelta(seconds=index), raw="o" * (320 * 1024))
+    write_event(context, None, raw="invalid-outside-window")
+    inside = write_event(context, stamp + timedelta(days=1))
+    session, archive, _, _ = services(context, allow_release=True)
+    try:
+        repository = SqlAlchemyAggregateRepository(session, archive)
+        snapshot_service = AggregateSnapshotService(repository, SqlAlchemyUnitOfWork(session),
+                                                     PackagedEcsCatalog.load(), Limits())
+        start, end = stamp + timedelta(days=1), stamp + timedelta(days=1, minutes=1)
+
+        def calculate(origin, preview=False):
+            session.rollback()
+            return snapshot_service.build(source_id,
+                {"features": [{"key": "n", "name": "Count", "op": "count"}]},
+                start, end, 60, origin, None, OperationBudget(30), preview=preview)
+
+        def catalog():
+            session.rollback()
+            limits = FieldCatalogLimits()
+            return (repository.catalog_preflight(source_id, limits.events),
+                    set(repository.catalog_paths(source_id, limits, lambda: None)))
+
+        modes = (("preview", True), ("initial_history", False), ("online", False))
+        hot = [calculate(*mode) for mode in modes]
+        fields = catalog()
+        assert {item["event_id"] for item in hot[1]["manifest"]} == {inside}
+        assert hot[1]["metadata"]["facts"]["exclusions"]
+        assert copy_all(archive, source_id) == 58
+        mixed = [calculate(*mode) for mode in modes]
+        assert catalog() == fields
+        assert archive.release_hot(source_id, 256) == 58
+        cold = [calculate(*mode) for mode in modes]
+        assert catalog() == fields
+        session.rollback()
+        assert repository.estimate_rows(source_id, start, end, "event_time")[0] == 1
+        for expected, intermediate, actual in zip(hot, mixed, cold, strict=True):
+            for result in (intermediate, actual):
+                assert result["values"] == expected["values"]
+                assert result["manifest"] == expected["manifest"]
+                assert result["completeness"] == expected["completeness"]
+                assert result["completeness_reason"] == expected["completeness_reason"]
+                assert result["metadata"]["facts"] == expected["metadata"]["facts"]
+    finally:
+        session.close()
+
+
+def test_field_catalog_observes_archive_only_history(context):
+    _, source_id, _, _ = context
+    stamp = datetime(2026, 1, 3, tzinfo=UTC)
+    for index in range(3):
+        write_event(context, stamp + timedelta(seconds=index))
+    session, archive, _, _ = services(context, allow_release=True)
+    try:
+        repository = SqlAlchemyAggregateRepository(session, archive)
+        limits = FieldCatalogLimits()
+
+        def observed():
+            session.rollback()
+            return (repository.catalog_preflight(source_id, limits.events),
+                    sorted(repository.catalog_paths(source_id, limits, lambda: None)))
+
+        hot = observed()
+        assert ("network", "bytes") in hot[1]
+        assert copy_all(archive, source_id) == 3
+        assert observed() == hot
+        assert archive.release_hot(source_id) == 3
+        assert observed() == hot
+        assert repository.catalog_preflight(source_id, 2) == (3, 0)
+    finally:
+        session.close()
+
+
+def test_legacy_processing_search_and_card_include_archive_only(context):
+    _, source_id, _, _ = context
+    stamp = datetime(2026, 1, 3, tzinfo=UTC)
+    expected = {write_event(context, stamp + timedelta(seconds=index), raw=f"legacy-{index}")
+                for index in range(3)}
+    session, archive, _, _ = services(context, allow_release=True)
+    try:
+        reader = ParsedLogServiceImpl(
+            SqlAlchemyParsedLogRepository(session), SqlAlchemyUnitOfWork(session),
+            PackagedEcsCatalog.load(), SignedParsedLogCursorCodec("archive-test-secret"),
+            archive.repository, archive,
+        )
+        request = ParsedLogSearchRequest(source_ids=[source_id], limit=2,
+            ecs_filters=[{"field": "network.bytes", "operator": "gt", "value": 41}])
+
+        def all_pages():
+            session.rollback()
+            found = []
+            cursor = None
+            while True:
+                page = reader.search(request.model_copy(update={"cursor": cursor}))
+                found.extend(item.id for item in page.items)
+                if not page.has_more:
+                    return found
+                cursor = page.next_cursor
+
+        hot = all_pages()
+        assert set(hot) == expected
+        assert copy_all(archive, source_id) == 3
+        assert all_pages() == hot
+        assert archive.release_hot(source_id) == 3
+        assert all_pages() == hot
+        assert reader.get(hot[0]).raw.startswith("legacy-")
+    finally:
+        session.close()
+
+
+def test_legacy_narrow_processing_window_skips_large_archive_history(context):
+    database, source_id, _, _ = context
+    stamp = datetime(2026, 1, 4, tzinfo=UTC)
+    for index in range(56):
+        write_event(context, stamp + timedelta(seconds=index), raw="o" * (320 * 1024))
+    target_ids = [write_event(context, stamp + timedelta(days=1, seconds=index), raw=f"target-{index}")
+                  for index in range(3)]
+    future = datetime.now(UTC) + timedelta(hours=2)
+    with database.session_factory.begin() as setup:
+        setup.execute(update(ParsedLog).where(ParsedLog.id.in_(target_ids)).values(
+            backend_processed_at=future))
+    session, archive, _, _ = services(context, allow_release=True)
+    try:
+        reader = ParsedLogServiceImpl(
+            SqlAlchemyParsedLogRepository(session), SqlAlchemyUnitOfWork(session),
+            PackagedEcsCatalog.load(), SignedParsedLogCursorCodec("archive-test-secret"),
+            archive.repository, archive)
+        request = ParsedLogSearchRequest(source_ids=[source_id], limit=2,
+            processed_from=future - timedelta(minutes=1),
+            processed_to=future + timedelta(minutes=1))
+
+        def pages():
+            session.rollback()
+            result, cursor = [], None
+            while True:
+                page = reader.search(request.model_copy(update={"cursor": cursor}))
+                result.extend(item.id for item in page.items)
+                if not page.has_more:
+                    return result
+                cursor = page.next_cursor
+
+        hot = pages()
+        assert set(hot) == set(target_ids)
+        assert copy_all(archive, source_id) == 59
+        assert pages() == hot
+        assert archive.release_hot(source_id, 256) == 59
+        session.execute(update(EventArchiveEvent).where(
+            EventArchiveEvent.event_id == target_ids[0]).values(backend_processed_at=None))
+        session.commit()
+        assert not archive.coordinates_ready(source_id)
+        assert archive.index_next_page() == 1
+        assert archive.coordinates_ready(source_id)
+        assert pages() == hot
+    finally:
+        session.close()
+
+
+def test_queued_single_deletion_rewrites_part_before_completion(context):
+    _, source_id, _, _ = context
+    stamp = datetime(2026, 1, 4, tzinfo=UTC)
+    first = write_event(context, stamp, raw="remove")
+    second = write_event(context, stamp + timedelta(seconds=1), raw="retain")
+    session, archive, events, deletion = services(context, allow_release=True)
+    try:
+        assert copy_all(archive, source_id) == 2
+        actor = uuid4()
+        local = LocalEventDeletionService(
+            SqlAlchemyEventQueryRepository(session), SqlAlchemyEventQueryRepository(session),
+            events.ids, SqlAlchemyParsedLogRepository(session), SqlAlchemyUnitOfWork(session),
+            archive.repository, deletion,
+        )
+        response = delete_local_event(source_id, events.ids.encode(first),
+                                      (None, SimpleNamespace(id=actor)), local)
+        assert response.status_code == 202
+        receipt_id = UUID(json.loads(response.body)["operation_id"])
+        assert response.headers["Location"].endswith(str(receipt_id))
+        assert events.get(source_id, events.ids.encode(first)).details.raw == "remove"
+        assert deletion.status_by_id(source_id, receipt_id).status == "pending"
+        assert deletion.finish_next().status == "completed"
+        assert deletion.status_by_id(source_id, receipt_id).status == "completed"
+        with pytest.raises(DomainError) as removed:
+            events.get(source_id, events.ids.encode(first))
+        assert removed.value.code == "event_deleted"
+        assert events.get(source_id, events.ids.encode(second)).details.raw == "retain"
+        assert delete_local_event(source_id, events.ids.encode(first),
+                                  (None, SimpleNamespace(id=actor)), local).status_code == 204
+    finally:
+        session.close()
+
+
+def test_queued_range_deletion_keeps_late_event_outside_manifest(context):
+    _, source_id, _, _ = context
+    stamp = datetime(2026, 1, 5, tzinfo=UTC)
+    original = write_event(context, stamp, raw="original")
+    session, archive, events, deletion = services(context, allow_release=True)
+    try:
+        assert copy_all(archive, source_id) == 1
+        preview = deletion.preview(source_id, stamp, stamp + timedelta(minutes=1))
+        actor = uuid4()
+        queued = deletion.confirm(actor, "range-queued", preview, defer=True)
+        assert queued.status == "pending"
+        assert archive.release_hot(source_id, 256) == 0
+        late = write_event(context, stamp + timedelta(seconds=2), raw="late")
+        session.rollback()
+        assert deletion.finish_next().status == "completed"
+        assert deletion.status(actor, "range-queued").status == "completed"
+        with pytest.raises(DomainError):
+            events.get(source_id, events.ids.encode(original))
+        assert events.get(source_id, events.ids.encode(late)).details.raw == "late"
+    finally:
+        session.close()
+
+
 def test_partial_part_rewrite_and_stale_preview(context):
     _, source_id, _, _ = context
     day = datetime(2026, 1, 3, tzinfo=UTC)
@@ -228,6 +787,36 @@ def test_partial_part_rewrite_and_stale_preview(context):
             deletion.confirm(uuid4(), "stale", stale)
         assert rejected.value.code == "archive_deletion_preview_stale"
         assert events.get(source_id, events.ids.encode(fresh)).details.raw == "same"
+    finally:
+        session.close()
+
+
+def test_archive_deletion_routes_expose_pending_and_completed_status(context):
+    _, source_id, _, _ = context
+    stamp = datetime(2026, 1, 6, tzinfo=UTC)
+    write_event(context, stamp)
+    session, archive, _, deletion = services(context, allow_release=True)
+    try:
+        assert copy_all(archive, source_id) == 1
+        actor = uuid4()
+        principal = (None, SimpleNamespace(id=actor))
+        end = stamp + timedelta(seconds=1)
+        preview = preview_archive_deletion(
+            source_id, ArchiveRangeRequest(event_from=stamp, event_to=end),
+            principal, deletion)
+        assert preview.event_count == 1 and preview.affected_parts == 1
+        response = Response()
+        result = confirm_archive_deletion(
+            source_id, ArchiveConfirmRequest(event_from=stamp, event_to=end,
+                                             selection_sha256=preview.selection_sha256),
+            principal, deletion, response, idempotency_key="route-test")
+        assert result.status == "pending"
+        assert response.headers["Location"].endswith(str(result.operation_id))
+        assert archive_deletion_status(source_id, result.operation_id,
+                                       principal, deletion).status == "pending"
+        assert deletion.finish_next().status == "completed"
+        assert archive_deletion_status(source_id, result.operation_id,
+                                       principal, deletion).status == "completed"
     finally:
         session.close()
 
@@ -363,7 +952,7 @@ def test_partial_deletion_recovers_before_and_after_catalog_commit(context):
         with pytest.raises(RuntimeError, match="lost_commit_response"):
             deletion.confirm(actor, "retry", preview)
         deletion.repository.complete_deletion = original
-        assert deletion.status(actor, "retry").status == "completed"
+        assert deletion.status(actor, "retry").status == "cleanup_pending"
         assert deletion.confirm(actor, "retry", preview).status == "completed"
         with pytest.raises(DomainError) as gone:
             events.get(source_id, events.ids.encode(selected))
@@ -574,6 +1163,97 @@ def test_active_aggregate_blocks_release_and_manual_deletion(context):
         session.close()
 
 
+def test_single_deletion_checks_selected_event_again_at_switch(context):
+    database, source_id, _, root = context
+    stamp = datetime(2026, 2, 8, tzinfo=UTC)
+    unrelated = write_event(context, stamp)
+    selected = write_event(context, stamp + timedelta(days=1))
+    blocked = write_event(context, stamp + timedelta(days=2))
+    invalid = write_event(context, None)
+    session, archive, events, deletion = services(context, allow_release=True)
+    try:
+        assert copy_all(archive, source_id) == 4
+        assert archive.release_hot(source_id, 256) == 4
+        actor = uuid4()
+        first = deletion.enqueue_single(actor, source_id, selected)
+        schedule_id, aggregate_id = uuid4(), uuid4()
+        with database.session_factory.begin() as setup:
+            setup.add(AggregateSchedule(id=schedule_id, source_identity=source_id,
+                anchor_utc=stamp, duration_seconds=60, next_index=0,
+                semantic_basis="event_time"))
+            setup.flush()
+            setup.add(Aggregate(id=aggregate_id, schedule_id=schedule_id,
+                name="Single deletion blocker", source_identity=source_id,
+                source_name="Archive test", source_type="kafka",
+                rule={"features": [{"key": "n", "name": "Count", "op": "count"}]},
+                rule_hash="a" * 64, original_boundary=stamp.isoformat(), timezone="UTC",
+                created_at=stamp, created_by=uuid4(), state="active",
+                request_key=uuid4().hex, request_hash="b" * 64,
+                semantic_basis="event_time", execution_mode="current"))
+            setup.flush()
+            started = datetime.now(UTC)
+            setup.add(AggregateWindowAttempt(schedule_id=schedule_id, aggregate_id=aggregate_id,
+                attempt_id=uuid4(), execution_generation=0, window_index=0,
+                origin="online", cohort_key=None, start_utc=stamp,
+                end_utc=stamp + timedelta(minutes=1), started_at=started,
+                deadline_at=started + timedelta(seconds=10), hard_budget_seconds=10,
+                state="running"))
+        session.rollback()
+        assert deletion.finish_next().status == "completed"
+        assert deletion.status_by_id(source_id, first.operation_id).status == "completed"
+        assert events.get(source_id, events.ids.encode(unrelated))
+        with pytest.raises(DomainError) as unknown_time:
+            deletion.enqueue_single(actor, source_id, invalid)
+        assert unknown_time.value.code == "archive_deletion_blocked"
+        assert events.get(source_id, events.ids.encode(invalid))
+        with pytest.raises(DomainError) as removed:
+            events.get(source_id, events.ids.encode(selected))
+        assert removed.value.code == "event_deleted"
+
+        queued = deletion.enqueue_single(actor, source_id, blocked)
+        files_before = len(list(root.rglob("*.eca")))
+        second_schedule, second_aggregate = uuid4(), uuid4()
+        with database.session_factory.begin() as setup:
+            setup.add(AggregateSchedule(id=second_schedule, source_identity=source_id,
+                anchor_utc=stamp + timedelta(days=2), duration_seconds=60,
+                next_index=0, semantic_basis="event_time"))
+            setup.flush()
+            setup.add(Aggregate(id=second_aggregate, schedule_id=second_schedule,
+                name="Selected event blocker", source_identity=source_id,
+                source_name="Archive test", source_type="kafka",
+                rule={"features": [{"key": "n", "name": "Count", "op": "count"}]},
+                rule_hash="a" * 64, original_boundary=stamp.isoformat(), timezone="UTC",
+                created_at=stamp, created_by=uuid4(), state="active",
+                request_key=uuid4().hex, request_hash="b" * 64,
+                semantic_basis="event_time", execution_mode="current"))
+            setup.flush()
+            started = datetime.now(UTC)
+            setup.add(AggregateWindowAttempt(schedule_id=second_schedule,
+                aggregate_id=second_aggregate, attempt_id=uuid4(),
+                execution_generation=0, window_index=0, origin="online",
+                cohort_key=None, start_utc=stamp + timedelta(days=2),
+                end_utc=stamp + timedelta(days=2, minutes=1), started_at=started,
+                deadline_at=started + timedelta(seconds=10),
+                hard_budget_seconds=10, state="running"))
+        session.rollback()
+        with pytest.raises(DomainError) as conflict:
+            deletion.finish_next()
+        assert conflict.value.code == "archive_deletion_failed"
+        assert deletion.status_by_id(source_id, queued.operation_id).status == "failed"
+        assert events.get(source_id, events.ids.encode(blocked))
+        assert len(list(root.rglob("*.eca"))) == files_before
+        with database.session_factory.begin() as update_session:
+            update_session.get(Aggregate, second_aggregate).state = "archived"
+        session.rollback()
+        assert deletion.enqueue_single(actor, source_id, blocked).status == "pending"
+        assert deletion.finish_next().status == "completed"
+        with pytest.raises(DomainError) as gone:
+            events.get(source_id, events.ids.encode(blocked))
+        assert gone.value.code == "event_deleted"
+    finally:
+        session.close()
+
+
 def test_new_event_during_copy_and_confirmed_delete_keeps_its_identity(context):
     _, source_id, _, root = context
     stamp = datetime(2026, 2, 8, tzinfo=UTC)
@@ -631,19 +1311,35 @@ def test_bulk_delete_rejects_copied_and_archive_only_events_across_sources(conte
     session, archive, events, _ = services(context, allow_release=True)
     try:
         assert copy_all(archive, source_id) == 1
+        same_source_hot = write_event(context, stamp + timedelta(days=1))
         bulk = bulk_service(session)
         with pytest.raises(DomainError) as mixed:
             bulk.delete_many(ParsedLogBulkDeleteRequest(source_id=source_id))
         assert mixed.value.code == "parsed_log_bulk_archive_conflict"
+        assert mixed.value.status_code == 409
+        assert "ECS @timestamp" in mixed.value.message
+        assert "/events/sources/{source_id}/deletions/preview" in mixed.value.message
+        assert session.get(ParsedLog, copied) is not None
+        assert session.get(ParsedLog, same_source_hot) is not None
         assert events.get(source_id, events.ids.encode(copied))
         with pytest.raises(DomainError) as across_sources:
             bulk.delete_many(ParsedLogBulkDeleteRequest(
                 processed_from=stamp, processed_to=datetime.now(UTC) + timedelta(days=1)))
         assert across_sources.value.code == "parsed_log_bulk_archive_conflict"
+        assert session.get(ParsedLog, hot) is not None
+        assert session.get(ParsedLog, same_source_hot) is not None
         assert archive.release_hot(source_id) == 1
         with pytest.raises(DomainError) as archive_only:
             bulk.delete_many(ParsedLogBulkDeleteRequest(source_id=source_id))
         assert archive_only.value.code == "parsed_log_bulk_archive_conflict"
+        assert events.get(source_id, events.ids.encode(copied))
+        assert session.get(ParsedLog, same_source_hot) is not None
+        assert bulk.delete_many(ParsedLogBulkDeleteRequest(
+            source_id=source_id,
+            timestamp_from=stamp + timedelta(days=1),
+            timestamp_to=stamp + timedelta(days=2),
+        )).deleted_count == 1
+        assert session.get(ParsedLog, same_source_hot) is None
         assert events.get(source_id, events.ids.encode(copied))
         assert bulk.delete_many(ParsedLogBulkDeleteRequest(source_id=other_source)).deleted_count == 1
         assert session.get(ParsedLog, hot) is None

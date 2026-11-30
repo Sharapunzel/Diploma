@@ -69,12 +69,16 @@ class ParsedLogServiceImpl:
         catalog: EcsCatalog,
         cursor_codec: CursorCodec,
         archive=None,
+        archive_reader=None,
+        archive_deletion=None,
     ):
         self.repository = repository
         self.unit_of_work = unit_of_work
         self.catalog = catalog
         self.cursor_codec = cursor_codec
         self.archive = archive
+        self.archive_reader = archive_reader
+        self.archive_deletion = archive_deletion
 
     def search(self, request: ParsedLogSearchRequest) -> ParsedLogSearchResponse:
         filters: list[ValidatedEcsFilter] = []
@@ -123,6 +127,15 @@ class ParsedLogServiceImpl:
                 snapshot_boundary=snapshot_boundary,
                 limit=request.limit + 1,
             )
+            if self.archive_reader is not None:
+                archived = self.archive_reader.search_processing(
+                    request, filters, cursor[:2] if cursor is not None else None,
+                    snapshot_boundary, request.limit + 1,
+                )
+                combined = {row[0].id: row for row in archived}
+                combined.update({row[0].id: row for row in rows})
+                rows = sorted(combined.values(), key=lambda row: (
+                    row[0].backend_processed_at, row[0].id), reverse=True)[:request.limit + 1]
         except DomainError:
             self.unit_of_work.rollback()
             raise
@@ -190,31 +203,50 @@ class ParsedLogServiceImpl:
 
     def get(self, log_id: UUID) -> ParsedLogDetail:
         log = self.repository.find_by_id(log_id)
+        if log is None and self.archive_reader is not None:
+            source_id = self.archive_reader.repository.source_for_event(log_id)
+            if source_id is not None:
+                log = self.archive_reader.get(source_id, log_id)
         if log is None:
             raise DomainError("parsed_log_not_found", "Parsed log not found", 404)
         return ParsedLogDetail.from_model(log)
 
-    def delete(self, log_id: UUID) -> None:
+    def delete(self, log_id: UUID, actor_id: UUID | None = None):
+        def queue(source_identity):
+            if self.archive_deletion is None or actor_id is None:
+                raise DomainError("archive_delete_requires_worker",
+                                  "Archived event deletion requires archive cleanup", 409)
+            return self.archive_deletion.enqueue_single(actor_id, source_identity, log_id)
+
         locked_source = None
+        copied_during_lock = False
+        source_identity = None
         try:
             log = self.repository.find_by_id(log_id)
             if log is None:
-                if self.archive is not None and self.archive.has_active_locator(log_id):
-                    raise DomainError("archive_delete_requires_worker",
-                                      "Archived event deletion requires archive cleanup", 409)
+                if self.archive is not None:
+                    source_identity = self.archive.source_for_event(log_id)
+                    if source_identity is not None and (
+                            self.archive.has_active_locator(log_id)
+                            or self.archive.operation_by_single_event(log_id) is not None):
+                        return queue(source_identity)
                 raise DomainError("parsed_log_not_found", "Parsed log not found", 404)
             if self.archive is not None and log.source_identity is not None:
+                source_identity = log.source_identity
+                if (self.archive.locator(source_identity, log_id) is not None
+                        or self.archive.operation_by_single_event(log_id) is not None):
+                    return queue(source_identity)
                 if not self.archive.try_lock(log.source_identity):
                     raise DomainError("archive_busy", "Archive is busy", 503)
                 locked_source = log.source_identity
                 if self.archive.locator(log.source_identity, log_id) is not None:
-                    raise DomainError("archive_delete_requires_worker",
-                                      "Archived event deletion requires archive cleanup", 409)
-                if not self.archive.tombstone_single(log.source_identity, log_id):
+                    copied_during_lock = True
+                elif not self.archive.tombstone_single(log.source_identity, log_id):
                     raise DomainError("parsed_log_not_found", "Parsed log not found", 404)
             else:
                 self.repository.delete(log)
-            self.unit_of_work.commit()
+            if not copied_during_lock:
+                self.unit_of_work.commit()
         except DomainError:
             self.unit_of_work.rollback()
             raise
@@ -228,6 +260,9 @@ class ParsedLogServiceImpl:
         finally:
             if locked_source is not None:
                 self.archive.unlock(locked_source)
+        if copied_during_lock:
+            return queue(source_identity)
+        return None
 
     def delete_many(
         self, request: ParsedLogBulkDeleteRequest
@@ -246,7 +281,9 @@ class ParsedLogServiceImpl:
                     request.source_id, request.timestamp_from, request.timestamp_to
                 ):
                     raise DomainError("parsed_log_bulk_archive_conflict",
-                                      "Archived events require the archive deletion operation", 409)
+                                      "Archived history requires deletion by one source and "
+                                      "an ECS @timestamp range; use "
+                                      "/api/v1/events/sources/{source_id}/deletions/preview", 409)
             deleted = self.repository.delete_many(
                 request.source_id, request.processed_from, request.processed_to,
                 request.timestamp_from, request.timestamp_to,

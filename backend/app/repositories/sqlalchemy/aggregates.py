@@ -13,6 +13,7 @@ from ...aggregation.rules import Limits
 from ...models import (
     Aggregate,
     AggregateSchedule,
+    EventArchiveEvent,
     HistoricalAggregatePoint,
     ParsedLog,
     Source,
@@ -31,8 +32,30 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
                                    SqlAlchemyAggregateDiscovery, SqlAlchemyAggregateCleanupQueries,
                                    SqlAlchemyAggregateOverlapQueries, SqlAlchemyAggregateRetentionQueries,
                                    SqlAlchemyAggregateAttemptQueries):
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, archive=None):
         self.session = session
+        self.archive = archive
+
+    def _event_rows(self, source_id, start, end, reference_at, budget=None):
+        if self.archive is None:
+            return None
+        from .aggregate_event_time import archive_backed_rows
+
+        records = self.archive.aggregate_records(source_id, start, end,
+                                                snapshot_boundary=reference_at,
+                                                include_invalid=start is None and end is None,
+                                                budget=budget)
+        return archive_backed_rows(source_id, records)
+
+    def _quality_rows(self, source_id, reference_at):
+        if self.archive is None:
+            return None
+        from ...core.errors import DomainError
+        from .aggregate_event_time import archive_quality_rows
+
+        if not self.archive.coordinates_ready(source_id):
+            raise DomainError("archive_index_incomplete", "Archive coordinates are unavailable", 503)
+        return archive_quality_rows(source_id, reference_at)
 
     def now(self):
         return self.session.scalar(select(func.clock_timestamp()))
@@ -78,7 +101,9 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
         if basis != "event_time":
             raise ValueError("legacy_calculation_removed")
         from .aggregate_event_time import classified_events
-        events = classified_events(source_id, self.now())
+        reference_at = self.now()
+        events = classified_events(source_id, reference_at,
+                                   self._event_rows(source_id, start, end, reference_at))
         query = select(events.c.ecs_data).where(events.c.static_reason.is_(None), events.c.eligible)
         if start is not None:
             query = query.where(events.c.event_time >= start.astimezone(UTC).replace(tzinfo=None))
@@ -93,7 +118,12 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
         rows, size = self.session.execute(select(func.count(), func.max(func.octet_length(base.c.ecs_data.cast(Text)))).select_from(base)).one()
         if before_read:
             before_read()
-        total = self.session.scalar(select(func.count()).select_from(ParsedLog).where(ParsedLog.source_id == source_id))
+        total = self.session.scalar(select(func.count()).select_from(ParsedLog).where(
+            ParsedLog.source_identity == source_id))
+        if self.archive is not None:
+            total += self.session.scalar(select(func.count()).select_from(EventArchiveEvent).where(
+                EventArchiveEvent.source_identity == source_id,
+                ~select(ParsedLog.id).where(ParsedLog.id == EventArchiveEvent.event_id).exists()))
         return rows, total, (size or 0) + 64
 
 

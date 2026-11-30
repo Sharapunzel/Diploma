@@ -44,7 +44,8 @@ class AggregateFieldCatalogService:
                     raise DomainError("own_source_required", "Каталог доступен только для собственного ECS-источника", 422)
                 normalizer_id = source.normalizer_id
                 before_read()
-                rows, size = self.repository.catalog_preflight(source_id, self.limits.events)
+                rows, size = self.repository.catalog_preflight(source_id, self.limits.events,
+                                                               before_read)
                 check_limit(rows, self.limits.events, "events")
                 check_limit(size, self.limits.json_bytes, "json_bytes")
                 fields = {tuple(name.split(".")): field for name, field in self.catalog.fields.items()}

@@ -4,7 +4,19 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import and_, column, delete, exists, func, literal, select, text, union_all, values
+from sqlalchemy import (
+    and_,
+    column,
+    delete,
+    exists,
+    func,
+    literal,
+    or_,
+    select,
+    text,
+    union_all,
+    values,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Session
@@ -51,6 +63,15 @@ class SqlAlchemyEventArchiveRepository:
             EventArchivePart.source_identity).limit(limit)
         rows = list(self.session.scalars(statement.where(
             EventArchivePart.source_identity > after) if after else statement))
+        return rows if rows or after is None else list(self.session.scalars(statement))
+
+    def release_sources(self, limit: int, after: UUID | None = None) -> list[UUID]:
+        statement = select(ParsedLog.source_identity).join(
+            EventArchiveEvent, EventArchiveEvent.event_id == ParsedLog.id
+        ).where(ParsedLog.source_identity.is_not(None)).distinct().order_by(
+            ParsedLog.source_identity).limit(limit)
+        rows = list(self.session.scalars(statement.where(
+            ParsedLog.source_identity > after) if after else statement))
         return rows if rows or after is None else list(self.session.scalars(statement))
 
     def unattributable_count(self) -> int:
@@ -150,10 +171,10 @@ class SqlAlchemyEventArchiveRepository:
     def publish(self, part: PreparedPart) -> bool:
         ids = [row[0] for row in part.locators]
         # Locks are short and protect against the existing single-event delete during commit.
-        current = set(self.session.scalars(select(ParsedLog.id).where(
+        current_rows = {row.id: row for row in self.session.scalars(select(ParsedLog).where(
             ParsedLog.id.in_(ids), ParsedLog.source_identity == part.source_identity
-        ).with_for_update(read=True)))
-        if current != set(ids) or self.session.scalar(select(func.count()).select_from(
+        ).with_for_update(read=True))}
+        if set(current_rows) != set(ids) or self.session.scalar(select(func.count()).select_from(
             EventArchiveEvent).where(EventArchiveEvent.event_id.in_(ids))):
             self.session.rollback()
             return False
@@ -182,6 +203,16 @@ class SqlAlchemyEventArchiveRepository:
             event_id=event_id, source_identity=part.source_identity, part_id=part.id,
             frame_ordinal=ordinal, event_time=event_time, created_at=created_at,
             serialized_bytes=size,
+            source_id=current_rows[event_id].source_id,
+            connection_id=current_rows[event_id].connection_id,
+            normalizer_id=current_rows[event_id].normalizer_id,
+            processed_record_id=current_rows[event_id].processed_record_id,
+            kafka_topic=current_rows[event_id].kafka_topic,
+            kafka_partition=current_rows[event_id].kafka_partition,
+            kafka_offset=current_rows[event_id].kafka_offset,
+            backend_processed_at=current_rows[event_id].backend_processed_at,
+            fluent_bit_collected_at=current_rows[event_id].fluent_bit_collected_at,
+            event_time_reason=current_rows[event_id].event_time_reason,
         ) for event_id, ordinal, event_time, created_at, size in part.locators)
         self.session.commit()
         return True
@@ -203,21 +234,43 @@ class SqlAlchemyEventArchiveRepository:
             EventArchiveEpoch.source_identity == source_identity)) or 0
 
     def frames(self, source_identity: UUID, start: datetime | None,
-               end: datetime | None) -> list[tuple[EventArchivePart, EventArchiveFrame]]:
+               end: datetime | None, *, include_invalid: bool = False
+               ) -> list[tuple[EventArchivePart, EventArchiveFrame]]:
         statement = select(EventArchivePart, EventArchiveFrame).join(
             EventArchiveFrame, EventArchiveFrame.part_id == EventArchivePart.id
         ).where(
             EventArchivePart.source_identity == source_identity,
             EventArchivePart.retired_at.is_(None),
-            EventArchiveFrame.min_event_time.is_not(None),
         )
+        if not include_invalid:
+            statement = statement.where(EventArchiveFrame.min_event_time.is_not(None))
         if start is not None:
             statement = statement.where(EventArchiveFrame.max_event_time >= start)
         if end is not None:
             statement = statement.where(EventArchiveFrame.min_event_time < end)
         return list(self.session.execute(statement.order_by(
-            EventArchiveFrame.min_event_time, EventArchivePart.id, EventArchiveFrame.ordinal
+            EventArchiveFrame.min_event_time.nullsfirst(), EventArchivePart.id, EventArchiveFrame.ordinal
         ).limit(4097)))
+
+    def frame_page(self, source_identity: UUID, start: datetime | None,
+                   end: datetime | None, after: tuple[UUID, int] | None,
+                   limit: int, *, include_invalid: bool = False) -> list:
+        statement = select(EventArchivePart, EventArchiveFrame).join(
+            EventArchiveFrame, EventArchiveFrame.part_id == EventArchivePart.id
+        ).where(EventArchivePart.source_identity == source_identity,
+                EventArchivePart.retired_at.is_(None))
+        if not include_invalid:
+            statement = statement.where(EventArchiveFrame.min_event_time.is_not(None))
+        if start is not None:
+            statement = statement.where(EventArchiveFrame.max_event_time >= start)
+        if end is not None:
+            statement = statement.where(EventArchiveFrame.min_event_time < end)
+        if after is not None:
+            statement = statement.where(or_(
+                EventArchivePart.id > after[0],
+                and_(EventArchivePart.id == after[0], EventArchiveFrame.ordinal > after[1])))
+        return list(self.session.execute(statement.order_by(
+            EventArchivePart.id, EventArchiveFrame.ordinal).limit(limit)))
 
     def locator(self, source_identity: UUID, event_id: UUID):
         return self.session.execute(select(
@@ -229,6 +282,69 @@ class SqlAlchemyEventArchiveRepository:
             )).where(EventArchiveEvent.event_id == event_id,
                      EventArchiveEvent.source_identity == source_identity,
                      EventArchivePart.retired_at.is_(None))).one_or_none()
+
+    def search_candidates(self, source_identity: UUID, start: datetime | None,
+                          end: datetime | None, after: tuple[datetime, UUID] | None,
+                          sort: str, snapshot_boundary: datetime, limit: int):
+        statement = select(EventArchiveEvent, EventArchivePart, EventArchiveFrame).join(
+            EventArchivePart, EventArchivePart.id == EventArchiveEvent.part_id
+        ).join(EventArchiveFrame, and_(
+            EventArchiveFrame.part_id == EventArchiveEvent.part_id,
+            EventArchiveFrame.ordinal == EventArchiveEvent.frame_ordinal,
+        )).where(
+            EventArchiveEvent.source_identity == source_identity,
+            EventArchiveEvent.event_time.is_not(None),
+            EventArchiveEvent.created_at <= snapshot_boundary,
+            EventArchivePart.retired_at.is_(None),
+            ~exists(select(ParsedLog.id).where(ParsedLog.id == EventArchiveEvent.event_id)),
+        )
+        if start is not None:
+            statement = statement.where(EventArchiveEvent.event_time >= start)
+        if end is not None:
+            statement = statement.where(EventArchiveEvent.event_time < end)
+        if after is not None:
+            comparator = (EventArchiveEvent.event_time < after[0] if sort == "desc" else
+                          EventArchiveEvent.event_time > after[0])
+            tie = (EventArchiveEvent.event_id < after[1] if sort == "desc" else
+                   EventArchiveEvent.event_id > after[1])
+            statement = statement.where(or_(comparator, and_(
+                EventArchiveEvent.event_time == after[0], tie)))
+        order = (EventArchiveEvent.event_time.desc(), EventArchiveEvent.event_id.desc()) if sort == "desc" else (
+            EventArchiveEvent.event_time.asc(), EventArchiveEvent.event_id.asc())
+        return list(self.session.execute(statement.order_by(*order).limit(limit)))
+
+    def processing_candidates(self, source_identity: UUID, request, after,
+                              snapshot_boundary: datetime, limit: int) -> list:
+        row = EventArchiveEvent
+        statement = select(row, EventArchivePart, EventArchiveFrame).join(
+            EventArchivePart, EventArchivePart.id == row.part_id
+        ).join(EventArchiveFrame, and_(
+            EventArchiveFrame.part_id == row.part_id,
+            EventArchiveFrame.ordinal == row.frame_ordinal,
+        )).where(row.source_identity == source_identity,
+                row.created_at <= snapshot_boundary,
+                row.backend_processed_at.is_not(None),
+                EventArchivePart.retired_at.is_(None),
+                ~exists(select(ParsedLog.id).where(ParsedLog.id == row.event_id)))
+        for field_column, selected_values in ((row.connection_id, request.connection_ids),
+                               (row.normalizer_id, request.normalizer_ids),
+                               (row.kafka_topic, request.kafka_topics),
+                               (row.kafka_partition, request.kafka_partitions)):
+            if selected_values is not None:
+                statement = statement.where(field_column.in_(selected_values))
+        for time_column, lower, upper in (
+            (row.backend_processed_at, request.processed_from, request.processed_to),
+            (row.fluent_bit_collected_at, request.collected_from, request.collected_to),
+        ):
+            if lower is not None:
+                statement = statement.where(time_column >= lower)
+            if upper is not None:
+                statement = statement.where(time_column < upper)
+        if after is not None:
+            statement = statement.where(or_(row.backend_processed_at < after[0],
+                and_(row.backend_processed_at == after[0], row.event_id < after[1])))
+        return list(self.session.execute(statement.order_by(
+            row.backend_processed_at.desc(), row.event_id.desc()).limit(limit)))
 
     def has_active_locator(self, event_id: UUID) -> bool:
         return self.session.scalar(select(exists(select(EventArchiveEvent.event_id)
@@ -277,6 +393,77 @@ class SqlAlchemyEventArchiveRepository:
             EventArchivePart.retired_at.is_(None),
         ).limit(1)) is not None
 
+    def archive_sources(self) -> list[UUID]:
+        return list(self.session.scalars(select(EventArchivePart.source_identity).where(
+            EventArchivePart.retired_at.is_(None)).distinct()))
+
+    def incomplete_coordinates(self, source_identity: UUID) -> bool:
+        return self.session.scalar(select(EventArchiveEvent.event_id).where(
+            EventArchiveEvent.source_identity == source_identity,
+            EventArchiveEvent.backend_processed_at.is_(None),
+            ~exists(select(ParsedLog.id).where(ParsedLog.id == EventArchiveEvent.event_id)),
+        ).limit(1)) is not None
+
+    def missing_coordinate_source(self, after: UUID | None = None) -> UUID | None:
+        statement = select(EventArchiveEvent.source_identity).join(
+            EventArchivePart, EventArchivePart.id == EventArchiveEvent.part_id
+        ).where(EventArchiveEvent.backend_processed_at.is_(None),
+                EventArchivePart.retired_at.is_(None),
+                ~exists(select(ParsedLog.id).where(
+                    ParsedLog.id == EventArchiveEvent.event_id))).distinct().order_by(
+                        EventArchiveEvent.source_identity).limit(1)
+        selected = self.session.scalar(statement.where(
+            EventArchiveEvent.source_identity > after)) if after else self.session.scalar(statement)
+        return selected if selected is not None or after is None else self.session.scalar(statement)
+
+    def missing_coordinate_page(self, source_identity: UUID, limit: int) -> list:
+        return list(self.session.execute(select(
+            EventArchiveEvent, EventArchivePart, EventArchiveFrame
+        ).join(EventArchivePart, EventArchivePart.id == EventArchiveEvent.part_id)
+            .join(EventArchiveFrame, and_(
+                EventArchiveFrame.part_id == EventArchiveEvent.part_id,
+                EventArchiveFrame.ordinal == EventArchiveEvent.frame_ordinal,
+            )).where(EventArchiveEvent.source_identity == source_identity,
+                     EventArchiveEvent.backend_processed_at.is_(None),
+                     EventArchivePart.retired_at.is_(None),
+                     ~exists(select(ParsedLog.id).where(
+                         ParsedLog.id == EventArchiveEvent.event_id)))
+            .order_by(EventArchiveEvent.event_id).limit(limit)))
+
+    def update_coordinates(self, rows: list[tuple]) -> None:
+        fields = ("source_id", "connection_id", "normalizer_id", "processed_record_id",
+                  "kafka_topic", "kafka_partition", "kafka_offset", "backend_processed_at",
+                  "fluent_bit_collected_at", "event_time_reason")
+        for locator, record in rows:
+            for name in fields:
+                value = record[name]
+                if name in {"source_id", "connection_id", "normalizer_id", "processed_record_id"}:
+                    value = UUID(value) if value else None
+                if name in {"backend_processed_at", "fluent_bit_collected_at"}:
+                    value = datetime.fromisoformat(value)
+                setattr(locator, name, value)
+            failure = self.session.get(EventArchiveFailure, locator.event_id)
+            if failure is not None and failure.reason.startswith("coordinate_index:"):
+                self.session.delete(failure)
+        self.session.commit()
+
+    def record_coordinate_failure(self, event_id: UUID, reason: str) -> None:
+        failure = self.session.get(EventArchiveFailure, event_id)
+        if failure is None:
+            self.session.add(EventArchiveFailure(event_id=event_id, reason=reason))
+        elif failure.reason.startswith("coordinate_index:"):
+            failure.reason = reason
+            failure.reported_at = self.session.scalar(select(func.clock_timestamp()))
+        self.session.commit()
+
+    def source_for_event(self, event_id: UUID) -> UUID | None:
+        source = self.session.scalar(select(EventArchiveEvent.source_identity).where(
+            EventArchiveEvent.event_id == event_id))
+        if source is not None:
+            return source
+        return self.session.scalar(select(EventArchiveTombstone.source_identity).where(
+            EventArchiveTombstone.event_id == event_id))
+
     def has_deleted_history(self, source_identity: UUID, start: datetime | None,
                             end: datetime | None) -> bool:
         statement = select(EventArchiveTombstone.event_id).where(
@@ -301,6 +488,21 @@ class SqlAlchemyEventArchiveRepository:
                                                        candidates.c.ecs_data))
         return set(self.session.scalars(statement))
 
+    def matching_legacy_ids(self, records: list[dict], filters: list) -> set[UUID]:
+        if not filters:
+            return {UUID(record["id"]) for record in records}
+        from .parsed_logs import _filter_expression
+
+        payload = [{"event_id": record["id"], "ecs_data": record["ecs_data"]}
+                   for record in records]
+        candidates = func.jsonb_to_recordset(literal(payload, type_=JSONB)).table_valued(
+            column("event_id", PG_UUID(as_uuid=True)), column("ecs_data", JSONB())
+        ).render_derived(name="archive_legacy_candidates", with_types=True)
+        statement = select(candidates.c.event_id)
+        for field in filters:
+            statement = statement.where(_filter_expression(field, candidates.c.ecs_data))
+        return set(self.session.scalars(statement))
+
     def own_source(self, source_identity: UUID) -> bool:
         if self.session.scalar(select(Source.id).where(
             Source.id == source_identity, Source.source_type == "kafka"
@@ -320,18 +522,39 @@ class SqlAlchemyEventArchiveRepository:
                 AggregateWindowAttempt.start_utc < end,
                 AggregateWindowAttempt.end_utc > start).limit(1))
 
+    def blocking_aggregate_at(self, source_identity: UUID,
+                              event_time: datetime) -> UUID | None:
+        return self.session.scalar(select(AggregateWindowAttempt.aggregate_id).join(
+            Aggregate, Aggregate.id == AggregateWindowAttempt.aggregate_id
+        ).where(Aggregate.source_identity == source_identity, Aggregate.state == "active",
+                AggregateWindowAttempt.state.in_(("running", "retryable", "finalizing")),
+                AggregateWindowAttempt.start_utc <= event_time,
+                AggregateWindowAttempt.end_utc > event_time).limit(1))
+
     def blocking_aggregate_for_events(self, source_identity: UUID,
                                       event_ids: list[UUID]) -> UUID | None:
         if not event_ids:
             return None
-        event_time = _timestamp_expression()
-        return self.session.scalar(select(AggregateWindowAttempt.aggregate_id).join(
-            Aggregate, Aggregate.id == AggregateWindowAttempt.aggregate_id
-        ).join(ParsedLog, ParsedLog.source_identity == Aggregate.source_identity).where(
-            Aggregate.source_identity == source_identity, Aggregate.state == "active",
-            AggregateWindowAttempt.state.in_(("running", "retryable", "finalizing")),
-            ParsedLog.id.in_(event_ids), event_time >= AggregateWindowAttempt.start_utc,
-            event_time < AggregateWindowAttempt.end_utc).limit(1))
+        for offset in range(0, len(event_ids), 1000):
+            chunk = event_ids[offset:offset + 1000]
+            event_times = union_all(
+                select(_timestamp_expression().label("stamp")).where(
+                    ParsedLog.id.in_(chunk), ParsedLog.source_identity == source_identity),
+                select(EventArchiveEvent.event_time.label("stamp")).where(
+                    EventArchiveEvent.event_id.in_(chunk),
+                    EventArchiveEvent.source_identity == source_identity),
+            ).subquery()
+            blocker = self.session.scalar(select(AggregateWindowAttempt.aggregate_id).join(
+                Aggregate, Aggregate.id == AggregateWindowAttempt.aggregate_id
+            ).where(Aggregate.source_identity == source_identity, Aggregate.state == "active",
+                AggregateWindowAttempt.state.in_(("running", "retryable", "finalizing")),
+                exists(select(event_times.c.stamp).where(or_(
+                    event_times.c.stamp.is_(None),
+                    and_(event_times.c.stamp >= AggregateWindowAttempt.start_utc,
+                         event_times.c.stamp < AggregateWindowAttempt.end_utc))))).limit(1))
+            if blocker is not None:
+                return blocker
+        return None
 
     def selection(self, source_identity: UUID, start: datetime, end: datetime,
                   limit: int = 100001) -> list[tuple[UUID, datetime, int, int, UUID | None]]:
@@ -367,6 +590,24 @@ class SqlAlchemyEventArchiveRepository:
                 result[identity] = (identity, stamp, int(hot_bytes), int(archive_bytes), part_id)
         return sorted(result.values(), key=lambda item: item[0])
 
+    def single_selection(self, source_identity: UUID, event_id: UUID):
+        hot = self.session.execute(select(
+            _timestamp_expression(),
+            func.octet_length(ParsedLog.raw) + func.pg_column_size(ParsedLog.ecs_data),
+        ).where(ParsedLog.id == event_id,
+                ParsedLog.source_identity == source_identity)).one_or_none()
+        archive = self.session.execute(select(EventArchiveEvent.event_time,
+            EventArchiveEvent.serialized_bytes, EventArchiveEvent.part_id).join(
+            EventArchivePart, EventArchivePart.id == EventArchiveEvent.part_id
+        ).where(EventArchiveEvent.event_id == event_id,
+                EventArchiveEvent.source_identity == source_identity,
+                EventArchivePart.retired_at.is_(None))).one_or_none()
+        if hot is None and archive is None:
+            return None
+        return (event_id, archive[0] if archive is not None else hot[0],
+                int(hot[1]) if hot else 0, int(archive[1]) if archive else 0,
+                archive[2] if archive else None)
+
     def affected_parts(self, event_ids: list[UUID]) -> list[EventArchivePart]:
         if not event_ids:
             return []
@@ -398,8 +639,22 @@ class SqlAlchemyEventArchiveRepository:
             EventArchiveDeletion.actor_id == actor_id,
             EventArchiveDeletion.idempotency_key == key))
 
+    def operation_by_single_event(self, event_id: UUID) -> EventArchiveDeletion | None:
+        return self.session.scalar(select(EventArchiveDeletion).join(
+            EventArchiveDeletionMember,
+            EventArchiveDeletionMember.operation_id == EventArchiveDeletion.id
+        ).where(EventArchiveDeletionMember.event_id == event_id,
+                EventArchiveDeletion.idempotency_key == f"single:{event_id}").order_by(
+                EventArchiveDeletion.created_at).limit(1))
+
     def operation(self, operation_id: UUID) -> EventArchiveDeletion | None:
         return self.session.get(EventArchiveDeletion, operation_id)
+
+    def pending_operations(self, limit: int = 16) -> list[tuple[UUID, UUID]]:
+        return list(self.session.execute(select(EventArchiveDeletion.id,
+            EventArchiveDeletion.source_identity).where(
+                EventArchiveDeletion.status == "pending").order_by(
+                EventArchiveDeletion.created_at, EventArchiveDeletion.id).limit(limit)))
 
     def operation_members(self, operation_id: UUID) -> list[EventArchiveDeletionMember]:
         return list(self.session.scalars(select(EventArchiveDeletionMember).where(
@@ -464,8 +719,11 @@ class SqlAlchemyEventArchiveRepository:
                 EventArchiveEvent.source_identity == operation.source_identity)))
         if not selected.issubset(current_ids):
             raise ValueError("selection_changed_during_execution")
-        if self.blocking_aggregate(operation.source_identity, operation.event_from,
-                                   operation.event_to):
+        blocker = (self.blocking_aggregate_for_events(operation.source_identity, ordered)
+                   if operation.idempotency_key.startswith("single:") else
+                   self.blocking_aggregate(operation.source_identity, operation.event_from,
+                                           operation.event_to))
+        if blocker is not None:
             raise ValueError("aggregate_calculation_active")
         now = self.session.scalar(select(func.clock_timestamp()))
         for old_part, replacement in replacements:
@@ -544,15 +802,31 @@ class SqlAlchemyEventArchiveRepository:
         part.retired_by_operation_id = None
         self.session.commit()
 
-    def release_candidates(self, source_identity: UUID, limit: int) -> list[UUID]:
-        return list(self.session.scalars(select(ParsedLog.id).join(
+    def release_candidates(self, source_identity: UUID, limit: int,
+                           *, exclude_blocked: bool = True) -> list[UUID]:
+        blocked = exists(select(AggregateWindowAttempt.aggregate_id).join(
+            Aggregate, Aggregate.id == AggregateWindowAttempt.aggregate_id
+        ).where(Aggregate.source_identity == source_identity, Aggregate.state == "active",
+                AggregateWindowAttempt.state.in_(("running", "retryable", "finalizing")),
+                EventArchiveEvent.event_time >= AggregateWindowAttempt.start_utc,
+                EventArchiveEvent.event_time < AggregateWindowAttempt.end_utc))
+        statement = select(ParsedLog.id).join(
             EventArchiveEvent, EventArchiveEvent.event_id == ParsedLog.id
         ).join(EventArchivePart, EventArchivePart.id == EventArchiveEvent.part_id).where(
             ParsedLog.source_identity == source_identity,
             EventArchivePart.retired_at.is_(None),
             ~exists(select(EventArchiveTombstone.event_id).where(
                 EventArchiveTombstone.event_id == ParsedLog.id)),
-        ).order_by(ParsedLog.id).limit(limit)))
+            ~exists(select(EventArchiveDeletionMember.event_id).join(
+                EventArchiveDeletion,
+                EventArchiveDeletion.id == EventArchiveDeletionMember.operation_id,
+            ).where(EventArchiveDeletionMember.event_id == ParsedLog.id,
+                    EventArchiveDeletion.status == "pending")),
+        )
+        if exclude_blocked:
+            statement = statement.where(~blocked)
+        return list(self.session.scalars(statement.order_by(
+            ParsedLog.created_at, ParsedLog.id).limit(limit)))
 
     def delete_hot_confirmed(self, source_identity: UUID, event_ids: list[UUID]) -> int:
         if self.blocking_aggregate_for_events(source_identity, event_ids) is not None:

@@ -34,7 +34,10 @@ services:
     cpus: 2
     stop_grace_period: 40s
     environment:
+      ARCHIVE_ROOT: /var/lib/diploma/archive
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-diploma_user}:${POSTGRES_PASSWORD:-diploma_password}@postgres:5432/${POSTGRES_DB:-diploma_db}
+    volumes:
+      - archive_data:/var/lib/diploma/archive:ro
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -213,7 +216,10 @@ services:
     restart: unless-stopped
     stop_grace_period: 70s
     environment:
+      ARCHIVE_ROOT: /var/lib/diploma/archive
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-diploma_user}:${POSTGRES_PASSWORD:-diploma_password}@postgres:5432/${POSTGRES_DB:-diploma_db}
+    volumes:
+      - archive_data:/var/lib/diploma/archive:ro
     depends_on:
       migrate:
         condition: service_completed_successfully

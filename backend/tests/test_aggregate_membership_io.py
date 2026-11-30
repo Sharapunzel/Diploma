@@ -8,6 +8,10 @@ from types import SimpleNamespace
 from uuid import uuid4, uuid5
 
 import pytest
+from sqlalchemy import Text, event, func, select, text
+from sqlalchemy.sql import Insert, Select
+from test_event_time_pipeline import context, create, migrated, turns, write_event
+
 from app.aggregate_composition import build_aggregate_service
 from app.aggregation.event_time import EventTimeBudgetError, OperationBudget, bounds, close_deadline
 from app.models import (
@@ -22,9 +26,6 @@ from app.models import (
 )
 from app.repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
 from app.services.implementations.aggregate_snapshot import AggregateSnapshotService
-from sqlalchemy import Text, event, func, select, text
-from sqlalchemy.sql import Insert, Select
-from test_event_time_pipeline import context, create, migrated, turns, write_event
 
 __all__ = ["context", "migrated"]
 
@@ -98,7 +99,7 @@ class ManifestCursor:
 
 @contextmanager
 def observe_manifest(repository, monkeypatch, *, page_limit=500, stop_after=None, after_count=None):
-    probe = SimpleNamespace(timeouts=[], cursors=[], reads=[])
+    probe = SimpleNamespace(timeouts=[], cursors=[], reads=[], archive_reads=[])
     original_execute, original_budget = repository.session.execute, repository.read_budget
 
     def read(state):
@@ -106,6 +107,9 @@ def observe_manifest(repository, monkeypatch, *, page_limit=500, stop_after=None
             return
         keys = tuple(state.statement.selected_columns.keys())
         if keys and not keys[0].startswith("set_config"):
+            if "event_archive_parts" in str(state.statement):
+                probe.archive_reads.append(state.statement)
+                return
             probe.reads.append(state.statement)
 
     def execute(statement, *args, **kwargs):
@@ -145,6 +149,7 @@ def read_manifest(context, monkeypatch, *, preview=False, page_limit=500, start=
                 manifest, probe.cohorts, rows, probe.width = api.repository.snapshot_events(
                     source, start, start + timedelta(seconds=300), reference, OperationBudget(10),
                     preview=preview)
+                assert len(probe.archive_reads) == 1
     return manifest, rows, probe
 
 

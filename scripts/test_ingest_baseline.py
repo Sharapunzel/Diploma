@@ -6,6 +6,7 @@ import base64
 import json
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -31,6 +32,7 @@ from ingest_baseline import (
     _fluent_bit_config,
     _iis_rule,
     _Input,
+    _interval_rates,
     _is_drained,
     _linux_topic_identity,
     _percentiles,
@@ -39,6 +41,8 @@ from ingest_baseline import (
     _prepare_inputs,
     _retry_coordinator,
     _topic_id_bytes,
+    _verify_event_identities,
+    _volume_sizes,
     _wait_for_agent_ready,
 )
 
@@ -166,6 +170,78 @@ def test_percentiles_keep_actual_count_and_ceil_rank():
     }
 
 
+def test_api_identity_check_keeps_complete_rids_through_release_and_rejects_duplicates(tmp_path):
+    item = _Input("current1", 10, False, "topic", "source", "agent", "user", "pass",
+                  tmp_path / "input", tmp_path / "state", tmp_path / "config")
+    item.submitted = 3
+
+    class Engine:
+        @contextmanager
+        def connect(self):
+            yield object()
+
+    def event(identifier, rid, status="complete"):
+        return {"id": identifier, "normalization_status": status,
+                "fields": {"url": {"query": f"rid={rid:08d}"}}}
+
+    class Api:
+        def __init__(self, pages):
+            self.pages = iter(pages)
+
+        def request(self, method, path, request, timeout):
+            assert method == "POST" and path.endswith("/source/search")
+            assert timeout == 30 and request["limit"] == 100
+            return next(self.pages)
+
+    before = Api([{"items": [event("a", 0), event("b", 1), event("c", 2),
+                              event("partial", 3, "partial")],
+                   "has_more": False}])
+    after = Api([{"items": [event("c", 2), event("partial", 3, "partial")],
+                  "has_more": True, "next_cursor": "next"},
+                 {"items": [event("a", 0), event("b", 1)], "has_more": False}])
+    first = _verify_event_identities(Engine(), [item], before)[item.name]
+    second = _verify_event_identities(Engine(), [item], after)[item.name]
+    assert first["complete_ecs_count"] == second["complete_ecs_count"] == 3
+    assert first["rid_sha256"] == second["rid_sha256"]
+    assert second["unique_event_ids"] == 4 and second["noncomplete_events"] == 1
+    duplicate = Api([{"items": [event("a", 0), event("a", 1)], "has_more": False}])
+    with pytest.raises(RuntimeError, match="repeated an event"):
+        _verify_event_identities(Engine(), [item], duplicate)
+
+
+def test_interval_complete_rate_stays_constant_when_archive_releases_hot_row(tmp_path):
+    item = _Input("current1", 10, False, "topic", "source", "agent", "user", "pass",
+                  tmp_path / "input", tmp_path / "state", tmp_path / "config")
+    positions = {"current1": {"partitions": [
+        {"low": 0, "high": 1, "committed_next": 1}]}}
+    first = {"elapsed_seconds": 0, "kafka": positions, "database": {"sources": {
+        item.name: {"processed_records": 1, "events": {"complete": 1},
+                    "archive": {"complete": 1, "complete_pending": 0}}}}}
+    last = {"elapsed_seconds": 5, "kafka": positions, "database": {"sources": {
+        item.name: {"processed_records": 1, "events": {"complete": 1},
+                    "archive": {"complete": 1, "complete_pending": 0}}}}}
+    rates = _interval_rates(first, last, [item])["sources"][item.name]
+    assert rates["complete_ecs_delta"] == 0
+    assert rates["archive"]["complete_delta"] == 0
+
+
+def test_storage_volume_measurement_uses_allocated_blocks_without_changing_speed_basis():
+    commands = []
+
+    def command(args, *, env, capture, timeout):
+        commands.append(args)
+        assert capture and timeout == 20
+        return "4096 /synthetic"
+
+    allocated = _volume_sizes(["docker", "compose"], {}, command, allocated=True)
+    assert all(item["basis"] == "allocated_blocks" for item in allocated.values())
+    assert all(args[-3:-1] == ["-s", "-B1"] for args in commands)
+    commands.clear()
+    apparent = _volume_sizes(["docker", "compose"], {}, command)
+    assert all(item["basis"] == "apparent_size" for item in apparent.values())
+    assert all(args[-2] == "-sb" for args in commands)
+
+
 def test_api_observer_fairly_polls_sources_and_records_negative_bounds():
     class AbsentApi:
         def request(self, method, path, data, timeout):
@@ -242,19 +318,25 @@ def test_coordinator_query_retries_only_transient_handoff_with_deadline():
     assert elapsed[0] == pytest.approx(0.3)
 
 
-def test_docker_stats_maps_compose_ids_and_fluent_container_name():
+@pytest.mark.parametrize("worker_present", [False, True])
+def test_docker_stats_maps_compose_ids_and_fluent_container_name(worker_present):
     ids = {"api": "a" * 64, "postgres": "b" * 64, "kafka": "c" * 64}
+    if worker_present:
+        ids["archive-worker"] = "d" * 64
     agent_name = "task46-fluent-current1"
     rows = [
         {"ID": ident[:12], "Container": f"task46-{service}-1", "CPUPerc": f"{index}%"}
         for index, (service, ident) in enumerate(ids.items(), start=1)
     ]
-    rows.append({"ID": "d" * 12, "Container": agent_name, "CPUPerc": "4%"})
+    rows.append({"ID": "e" * 12, "Container": agent_name,
+                 "CPUPerc": f"{len(ids) + 1}%"})
     stats_calls = []
+    ps_calls = []
 
     def command(args, **_kwargs):
         if args[-3] == "ps":
-            return ids[args[-1]]
+            ps_calls.append(args[-1])
+            return ids.get(args[-1], "")
         stats_calls.append(args)
         return "\n".join(json.dumps(row) for row in rows)
 
@@ -264,14 +346,19 @@ def test_docker_stats_maps_compose_ids_and_fluent_container_name():
         {},
         command,
     )
-    assert {name: row["CPUPerc"] for name, row in actual.items()} == {
+    expected = {
         "api": "1%",
         "postgres": "2%",
         "kafka": "3%",
-        "fluent_bit_current1": "4%",
+        "fluent_bit_current1": f"{len(ids) + 1}%",
     }
+    if worker_present:
+        expected["archive-worker"] = "4%"
+    assert {name: row["CPUPerc"] for name, row in actual.items()} == expected
+    assert ps_calls == ["api", "postgres", "kafka", "archive-worker"]
     assert len(stats_calls) == 1
     assert all(ident in stats_calls[0] for ident in ids.values())
+    assert ("d" * 64 in stats_calls[0]) is worker_present
     assert agent_name in stats_calls[0]
 
 
