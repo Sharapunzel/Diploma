@@ -2,10 +2,10 @@ FROM fluent/fluent-bit:5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea
 FROM rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4 AS build
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
 RUN dnf install -y python3.12 python3.12-pip rpm-build binutils && dnf clean all
-COPY packaging/managed-agent/requirements-linux.txt /build/requirements-linux.txt
+COPY managed_agent/packaging/requirements-linux.txt /build/requirements-linux.txt
 RUN python3.12 -m venv /build/venv && /build/venv/bin/pip install --no-cache-dir -r /build/requirements-linux.txt
 COPY managed_agent /src/managed_agent
-COPY packaging/managed-agent /src/packaging
+COPY managed_agent/packaging /src/packaging
 RUN /build/venv/bin/pyinstaller --noconfirm --clean \
     --distpath /build/dist --workpath /build/work /src/packaging/agent_rpm.spec
 COPY --from=fluent /fluent-bit/bin/fluent-bit /build/fluent-bit

@@ -6,16 +6,18 @@
 зависимостей закреплены в `requirements-linux.txt` и
 `requirements-windows.txt`.
 
-Linux: создать отдельный Docker Buildx builder типа `docker-container` и
-собрать `Dockerfile.linux` с `--target package --output
-type=local,dest=dist/managed-agent`. Кэш builder хранить отдельно от общего
+Linux: из корня проекта создать отдельный Docker Buildx builder типа
+`docker-container` и собрать `managed_agent/packaging/Dockerfile.linux`
+с контекстом `.` и `--target package --output type=local,dest=dist/managed-agent`.
+Кэш builder хранить отдельно от общего
 окружения и после сборки удалить только собственный builder. Внутренний
 `build_debs.py` создаёт три пакета и manifest с digest источника, версией,
 commit и хешем Fluent Bit binary.
 
 Rocky Linux 9.5/10.3 x86_64: тем же изолированным Buildx builder собрать
-`Dockerfile.rpm` с `--target package --output type=local,dest=<каталог
-артефактов>`. Скрипт `build_rpm.py` создаёт один файл
+`managed_agent/packaging/Dockerfile.rpm` с контекстом `.` и
+`--target package --output type=local,dest=<каталог артефактов>`.
+Скрипт `build_rpm.py` создаёт один файл
 `diploma-managed-agent-0.1.2-1.x86_64.rpm` для обеих систем. Сборочный smoke
 идёт на glibc 2.34; встроенная в wheel `libgcc_s.so.1` исключена из
 PyInstaller bundle, чтобы использовать системную библиотеку Rocky 9.5.
@@ -36,5 +38,6 @@ WiX `msi validate` проверяет таблицы MSI. Рабочий кат�
 должны находиться в `.test_runs/runs/<run-id>/`.
 
 Перед выпуском выполнить матрицу установки и обновления на всех целевых ОС.
-Отчёт конкретного прогона и его незакрытые проверки — в
-`docs/managed-agent-install.md` и `docs/managed-forward-gate-task51.md`.
+Текущий контракт и ограничения установки — в `docs/managed-agent-install.md`
+и `docs/managed-agent-contract.md`; результаты принятой TASK-51 закреплены
+в `harness/branches/branch1/plan1.md`.

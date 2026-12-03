@@ -2,11 +2,11 @@ FROM fluent/fluent-bit:5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea
 FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS build
 ENV DEBIAN_FRONTEND=noninteractive PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv python3-pip libpython3.12 dpkg-dev ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY packaging/managed-agent/requirements-linux.txt /build/requirements-linux.txt
+COPY managed_agent/packaging/requirements-linux.txt /build/requirements-linux.txt
 RUN python3 -m venv /build/venv && /build/venv/bin/pip install --no-cache-dir \
     -r /build/requirements-linux.txt
 COPY managed_agent /src/managed_agent
-COPY packaging/managed-agent /src/packaging
+COPY managed_agent/packaging /src/packaging
 RUN /build/venv/bin/pyinstaller --noconfirm --clean --onefile \
     --name managed-agent --paths /src --distpath /build/dist \
     --workpath /build/work --specpath /build/spec /src/packaging/agent_entry.py
