@@ -1,0 +1,6 @@
+**
+!managed_agent/
+!managed_agent/**
+!packaging/
+!packaging/managed-agent/
+!packaging/managed-agent/**

@@ -239,10 +239,11 @@ def inventory(env: dict[str, str]) -> dict:
 
 
 def remove_new_images(before: dict, env: dict[str, str], project: str,
-                      profile: str, builder_images: set[str] | None = None) -> None:
+                      profile: str, builder_images: set[str] | None = None,
+                      extra_allowed_tags: tuple[str, ...] = ()) -> None:
     prior = set(before["images"])
     prior_ids = {entry.split(" ", 1)[0] for entry in prior}
-    allowed = (f"{project}-", "fluent/fluent-bit:4.2.3", "moby/buildkit:buildx-stable-1",
+    allowed = (f"{project}-", "fluent/fluent-bit:4.2.3", "fluent/fluent-bit:5.2.1", "moby/buildkit:buildx-stable-1",
                "node:20.19.5-bookworm-slim",
                "mcr.microsoft.com/playwright:v1.63.0-noble",
                "python:3.12-slim", "node:20.19.5-alpine", "nginx:1.30.5-alpine",
@@ -255,7 +256,8 @@ def remove_new_images(before: dict, env: dict[str, str], project: str,
         image_id, tag = entry.split(" ", 1)
         if image_id in prior_ids:
             continue
-        if not tag.startswith(allowed) and image_id not in (builder_images or set()):
+        if (not tag.startswith(allowed) and tag not in extra_allowed_tags
+                and image_id not in (builder_images or set())):
             owned_dangling = False
             if tag == "<none>:<none>" and project:
                 details = json.loads(command(["docker", "image", "inspect", image_id], env=env, capture=True))
@@ -2023,6 +2025,23 @@ def main() -> None:
         help="Verify real Fluent Bit ingestion and archive lifecycle in end-to-end or smoke-production")
     parser.add_argument("--archive-performance", action="store_true",
         help="Measure fixed synthetic archive read and storage cohort in isolated end-to-end")
+    parser.add_argument("--managed-agent-prototype", action="store_true",
+        help="Probe Fluent Bit 5.2.1 Kafka delivery and bounded filesystem buffering")
+    parser.add_argument("--managed-forward-prototype", action="store_true",
+        help="Probe Fluent Bit 5.2.1 Forward ACK and Uuid_key delivery boundary")
+    parser.add_argument("--managed-forward-remaining-gate", action="store_true",
+        help="Probe preserved-state crash, two inputs, stock pause and resources")
+    parser.add_argument("--managed-agent-product-probe", action="store_true",
+        help="Probe the installed receiver implementation with stock Fluent Bit and Kafka")
+    parser.add_argument("--managed-agent-tls-probe", action="store_true",
+        help="Probe stock Fluent Bit and product receiver against isolated SASL_SSL Kafka")
+    parser.add_argument("--managed-agent-package-probe", type=Path,
+        help="Install the Linux bundle and exercise the agent with isolated Kafka")
+    parser.add_argument("--managed-agent-package-target",
+        choices=("ubuntu2404", "ubuntu2604", "debian13"), default="ubuntu2404",
+        help="Target OS for the managed Linux package probe")
+    parser.add_argument("--managed-forward-remaining-case", choices=("all", "crash", "dual", "speed", "threshold", "secure", "rotation", "drain"),
+        default="all", help="Select a remaining Forward gate case for a focused retry")
     parser.add_argument("--ingest-run-dir", help=argparse.SUPPRESS)
     parser.add_argument("--ingest-keep-run", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--rcf", action="store_true", help="Run the mandatory Linux/JVM RCF gate in backend-db")
@@ -2042,6 +2061,20 @@ def main() -> None:
         parser.error(str(exc))
     if args.rcf and args.profile != "backend-db":
         parser.error("--rcf requires backend-db")
+    managed_probe = (args.managed_agent_prototype or args.managed_forward_prototype
+                     or args.managed_forward_remaining_gate or args.managed_agent_product_probe
+                     or args.managed_agent_tls_probe
+                     or args.managed_agent_package_probe)
+    if managed_probe and (args.pytest or args.profile != (
+            "smoke-production" if args.managed_agent_tls_probe else "kafka-integration")):
+        parser.error("Managed probe requires its isolated Kafka profile without --pytest")
+    if sum((args.managed_agent_prototype, args.managed_forward_prototype,
+            args.managed_forward_remaining_gate, args.managed_agent_product_probe,
+            args.managed_agent_tls_probe,
+            bool(args.managed_agent_package_probe))) > 1:
+        parser.error("Choose only one managed prototype")
+    if args.managed_forward_remaining_case != "all" and not args.managed_forward_remaining_gate:
+        parser.error("--managed-forward-remaining-case requires --managed-forward-remaining-gate")
     if args.detector_only and args.profile not in {"smoke-development", "smoke-production"}:
         parser.error("--detector-only requires a smoke profile")
     if args.wal and (args.profile != "backend-db" or args.rcf):
@@ -2133,7 +2166,8 @@ def main() -> None:
         (run / "docker-before.json").write_text(json.dumps(before, indent=2), encoding="utf-8")
         if args.browser_only:
             env, compose, project = prepare(run, args.profile, include_oidc="auth.spec.ts" in selected_browsers)
-        elif args.aggregate_only or args.aggregate_performance or args.ingest_baseline or args.archive_performance:
+        elif (args.aggregate_only or args.aggregate_performance or args.ingest_baseline
+              or args.archive_performance or args.managed_agent_tls_probe):
             env, compose, project = prepare(run, args.profile, include_oidc=False)
         else:
             env, compose, project = prepare(run, args.profile)
@@ -2165,6 +2199,18 @@ def main() -> None:
             compose += ["--profile", "verification"]
         if args.profile == "external-end-to-end":
             compose += ["-f", str(wazuh_compose_overlay(run, env))]
+        if managed_probe:
+            # The delivery experiment reuses the already-built Kafka service image.
+            # It must not rebuild the user's shared image or create an unrelated builder.
+            for image in ("diploma-kafka:latest", "diploma-kafka-acls:latest"):
+                command(["docker", "image", "inspect", "--format", "{{.Id}}", image],
+                        env=env, capture=True)
+            overlay = run / "managed-agent-images.yml"
+            overlay.write_text("services:\n  kafka:\n    image: diploma-kafka:latest\n"
+                               "    build: !reset null\n  kafka-acls:\n"
+                               "    image: diploma-kafka-acls:latest\n    build: !reset null\n",
+                               encoding="utf-8")
+            compose += ["-f", str(overlay)]
         print(f"Profile={args.profile}; project={project}; run={run}", flush=True)
         print(f"Addresses: PostgreSQL={env['POSTGRES_BIND']}, Kafka={env['KAFKA_TEST_BOOTSTRAP_SERVERS']}, proxy={env.get('HTTPS_BIND', env['PROXY_BIND'])}", flush=True)
         print("Secret variables: POSTGRES_PASSWORD_FILE, KAFKA_ADMIN_PASSWORD_FILE, KAFKA_READER_PASSWORD_FILE, AGENT_CREDENTIALS_KEY_FILE", flush=True)
@@ -2180,7 +2226,7 @@ def main() -> None:
             if any(entry.split(" ", 1)[1].startswith(f"{project}-") for entry in before["images"]):
                 raise RuntimeError("Ingest matrix project images existed before this run")
             matrix_ownership_verified = True
-        if args.rcf or args.wal or args.profile in {"kafka-integration", "smoke-development", "smoke-production", "end-to-end", "external-end-to-end"}:
+        if not managed_probe and (args.rcf or args.wal or args.profile in {"kafka-integration", "smoke-development", "smoke-production", "end-to-end", "external-end-to-end"}):
             if args.ingest_baseline in INGEST_MATRIX_SELECTORS:
                 pull_buildkit_for_ingest_matrix(env)
             builder = project + "_builder"
@@ -2217,12 +2263,35 @@ def main() -> None:
             command([sys.executable, "-m", "alembic", "upgrade", "head"], env=migration_env, cwd=ROOT / "backend")
             command([sys.executable, "-m", "alembic", "check"], env=migration_env, cwd=ROOT / "backend")
         elif args.profile == "kafka-integration":
-            command([*compose, "up", "-d", "--build", "--wait", "postgres", "kafka", "kafka-acls"], env=env)
+            command([*compose, "up", "-d", "--no-build" if managed_probe else "--build",
+                     "--wait", "postgres", "kafka", "kafka-acls"], env=env)
             verify_kafka_metadata(compose, env)
-            if args.pytest:
+            if args.managed_agent_prototype:
+                from managed_agent_prototype import run_prototype
+                run_prototype(compose, env, project, run)
+            elif args.managed_forward_prototype:
+                from managed_forward_prototype import run_forward_prototype
+                run_forward_prototype(compose, env, project, run)
+            elif args.managed_forward_remaining_gate:
+                from managed_forward_remaining_gate import run_remaining_gate
+                run_remaining_gate(compose, env, project, run, args.managed_forward_remaining_case)
+            elif args.managed_agent_product_probe:
+                from managed_agent_product_probe import run_product_probe
+                run_product_probe(compose, env, project, run)
+            elif args.managed_agent_package_probe:
+                from managed_agent_package_probe_runner import run_package_probe
+                run_package_probe(env, project, args.managed_agent_package_probe,
+                                  run, args.managed_agent_package_target)
+            elif args.pytest:
                 command([sys.executable, "-m", "pytest", "-q", *args.pytest], env=env, cwd=ROOT / "backend")
             else:
                 command([sys.executable, "scripts/run_tests.py", "--temporary"], env=env, cwd=ROOT / "backend")
+        elif args.managed_agent_tls_probe:
+            command([*compose, "up", "-d", "--no-build", "--wait",
+                     "kafka", "kafka-acls"], env=env)
+            verify_kafka_metadata(compose, env)
+            from managed_agent_tls_probe import run_tls_probe
+            run_tls_probe(compose, env, project, run)
         elif args.profile in {"smoke-development", "smoke-production", "end-to-end", "external-end-to-end"}:
             production = args.profile in {"smoke-production", "external-end-to-end"}
             services = ["postgres", "kafka", "kafka-acls", "migrate", "api", "provisioner", "aggregate-worker", "detector-worker", "proxy"]
@@ -2419,7 +2488,13 @@ def main() -> None:
                 if builder:
                     command(["docker", "buildx", "rm", "--force", builder], env=env)
                     env.pop("BUILDX_BUILDER", None)
-                remove_new_images(before, env, project or "", args.profile, owned_builder_images)
+                package_base = ({"ubuntu2404": "ubuntu:24.04",
+                                 "ubuntu2604": "ubuntu:26.04",
+                                 "debian13": "debian:13"}[args.managed_agent_package_target]
+                                if args.managed_agent_package_probe else None)
+                remove_new_images(before, env, project or "", args.profile,
+                                  owned_builder_images,
+                                  (package_base,) if package_base else ())
                 after = inventory(env)
                 (run / "docker-after.json").write_text(json.dumps(after, indent=2), encoding="utf-8")
                 if project and (args.ingest_baseline not in INGEST_MATRIX_SELECTORS or matrix_ownership_verified):
@@ -2450,7 +2525,19 @@ def main() -> None:
             ) from cleanup_error
         import shutil
         if not args.ingest_keep_run:
-            shutil.rmtree(target)
+            if managed_probe:
+                # Docker Desktop on Windows may release a removed container's
+                # SQLite bind mount a moment after the Docker API returns.
+                for attempt in range(5):
+                    try:
+                        shutil.rmtree(target)
+                        break
+                    except PermissionError:
+                        if attempt == 4:
+                            raise
+                        time.sleep(2)
+            else:
+                shutil.rmtree(target)
 
 
 if __name__ == "__main__":

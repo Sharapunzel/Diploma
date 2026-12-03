@@ -1,0 +1,16 @@
+altgraph==0.17.5
+anyio==4.16.0
+certifi==2026.11.20
+cffi==2.1.1
+cryptography==50.0.1
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.20
+msgpack==1.1.2
+packaging==26.4
+pycparser==3.12
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+setuptools==84.2.1
+typing_extensions==4.16.0

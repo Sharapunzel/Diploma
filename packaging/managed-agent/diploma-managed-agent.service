@@ -1,0 +1,27 @@
+[Unit]
+Description=Diploma managed log agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/opt/diploma-managed-agent/managed-agent --state-dir /var/lib/diploma-managed-agent run --fluent-bin /opt/diploma-managed-agent/fluent-bit-wrapper --fluent-user diploma-fluent
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGKILL
+SuccessExitStatus=SIGKILL
+ReadWritePaths=/var/lib/diploma-managed-agent
+Environment=TMPDIR=/var/lib/diploma-managed-agent/tmp
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_CHOWN CAP_SETUID CAP_SETGID
+AmbientCapabilities=CAP_SETUID
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

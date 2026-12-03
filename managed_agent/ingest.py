@@ -1,0 +1,152 @@
+"""Bounded agent_ingest_v1 HTTPS delivery without a local record spool."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid5
+
+import httpx
+
+from .control import _client
+from .state import State
+
+PROTOCOL = "agent_ingest_v1"
+PATH = "/api/v1/agent-ingest/batches"
+MAX_RECORDS = 128
+MAX_BODY = 4 * 1024 * 1024
+MAX_RECORD = 1024 * 1024
+
+
+class IngestUnavailable(RuntimeError):
+    """The broker-confirmed HTTPS boundary was not observed."""
+
+
+class IngestRejected(IngestUnavailable):
+    def __init__(self, status: int):
+        super().__init__(f"ingest HTTP {status}")
+        self.status = status
+
+
+def _bounded_record(record: dict[str, str]) -> dict[str, Any]:
+    delivery_id = str(UUID(record["delivery_id"]))
+    timestamp = record["timestamp"]
+    log = record["log"]
+    if not isinstance(timestamp, str) or not isinstance(log, str):
+        raise TypeError("invalid ingest record")
+    if len(log.encode("utf-8")) > MAX_RECORD:
+        return {"delivery_id": delivery_id, "timestamp": timestamp,
+                "payload_too_large": True}
+    return {"delivery_id": delivery_id, "timestamp": timestamp, "log": log}
+
+
+def _body(agent_id: str, source_id: str, kind: str,
+          records: list[dict[str, Any]], draft_id: str | None,
+          sample_run_id: str | None) -> tuple[str, bytes]:
+    key = ":".join((source_id, kind, draft_id or "", sample_run_id or "",
+                    *(record["delivery_id"] for record in records)))
+    batch_id = str(uuid5(UUID(agent_id), key))
+    body: dict[str, Any] = {"protocol_version": PROTOCOL,
+                            "batch_id": batch_id, "agent_id": agent_id,
+                            "source_id": source_id, "kind": kind,
+                            "records": records}
+    if kind == "sample":
+        body["draft_id"] = str(UUID(draft_id or ""))
+        body["sample_run_id"] = str(UUID(sample_run_id or ""))
+    return batch_id, json.dumps(body, ensure_ascii=False,
+                                separators=(",", ":")).encode("utf-8")
+
+
+def split_batches(agent_id: str, source_id: str, kind: str,
+                  records: list[dict[str, str]], draft_id: str | None = None,
+                  sample_run_id: str | None = None) -> list[tuple[str, bytes, int]]:
+    UUID(agent_id)
+    UUID(source_id)
+    if kind not in {"work", "sample"} or not records:
+        raise ValueError("invalid ingest batch")
+    if kind == "sample":
+        UUID(draft_id or "")
+        UUID(sample_run_id or "")
+    batches: list[tuple[str, bytes, int]] = []
+    pending: list[dict[str, Any]] = []
+    for raw in records:
+        bounded = _bounded_record(raw)
+        candidate = [*pending, bounded]
+        _, payload = _body(agent_id, source_id, kind, candidate,
+                           draft_id, sample_run_id)
+        if pending and (len(candidate) > MAX_RECORDS or len(payload) > MAX_BODY):
+            batch_id, payload = _body(agent_id, source_id, kind, pending,
+                                      draft_id, sample_run_id)
+            batches.append((batch_id, payload, len(pending)))
+            candidate = [bounded]
+            _, payload = _body(agent_id, source_id, kind, candidate,
+                               draft_id, sample_run_id)
+        if len(payload) > MAX_BODY:
+            raise ValueError("single ingest marker exceeds body limit")
+        pending = candidate
+    if pending:
+        batch_id, payload = _body(agent_id, source_id, kind, pending,
+                                  draft_id, sample_run_id)
+        batches.append((batch_id, payload, len(pending)))
+    return batches
+
+
+class IngestClient:
+    def __init__(self, state: State, secret_path: Path):
+        self.state = state
+        self.secret_path = secret_path
+
+    def send(self, source_id: str, kind: str, records: list[dict[str, str]],
+             *, draft_id: str | None = None,
+             sample_run_id: str | None = None) -> int:
+        agent_id = self.state.get("agent_id")
+        server = self.state.get("server")
+        if not agent_id or not server or not self.secret_path.is_file():
+            raise IngestUnavailable("ingest registration is incomplete")
+        ca_path = self.state.get("ca_path")
+        ca = Path(ca_path) if ca_path else None
+        batches = split_batches(agent_id, source_id, kind, records,
+                                draft_id, sample_run_id)
+        try:
+            with _client(server, ca, timeout=httpx.Timeout(50, connect=5)) as client:
+                confirmed = 0
+                for batch_id, payload, count in batches:
+                    self._post(client, agent_id, batch_id, payload, count)
+                    confirmed += count
+                return confirmed
+        except httpx.HTTPError as exc:
+            raise IngestUnavailable("HTTPS ingest outcome unknown") from exc
+
+    def _post(self, client: httpx.Client, agent_id: str, batch_id: str,
+              payload: bytes, count: int) -> None:
+        secret = self.secret_path.read_text(encoding="utf-8").strip()
+        if len(secret) < 32:
+            raise IngestUnavailable("ingest secret unavailable")
+        response = client.post(PATH, content=payload, headers={
+            "Authorization": f"Bearer {secret}", "X-Agent-ID": agent_id,
+            "Content-Type": "application/json"})
+        if response.status_code == 413 and count > 1:
+            body = json.loads(payload)
+            records = body["records"]
+            midpoint = len(records) // 2
+            for part in (records[:midpoint], records[midpoint:]):
+                child_id, child_payload = _body(agent_id, body["source_id"],
+                                                body["kind"], part,
+                                                body.get("draft_id"),
+                                                body.get("sample_run_id"))
+                self._post(client, agent_id, child_id, child_payload, len(part))
+            return
+        if response.status_code in {401, 403, 413}:
+            raise IngestRejected(response.status_code)
+        if response.status_code != 200:
+            raise IngestUnavailable(f"ingest HTTP {response.status_code}")
+        try:
+            result = response.json()
+        except ValueError as exc:
+            raise IngestUnavailable("invalid ingest confirmation") from exc
+        if (not isinstance(result, dict)
+                or result.get("protocol_version") != PROTOCOL
+                or result.get("batch_id") != batch_id
+                or result.get("confirmed_records") != count):
+            raise IngestUnavailable("incomplete ingest confirmation")

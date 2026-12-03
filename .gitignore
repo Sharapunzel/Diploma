@@ -1,6 +1,7 @@
 # Temporary agent workflow files
 /harness/tasks/
 /.test_runs/
+/dist/
 __pycache__/
 *.py[cod]
 .pytest_cache/

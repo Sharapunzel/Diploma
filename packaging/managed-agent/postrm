@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+if [ "${1:-}" = purge ]; then
+    # Purge is an explicit administrator action; ordinary remove/upgrade keeps
+    # the identity, cursor databases and undelivered Fluent Bit chunks.
+    if [ -d /var/lib/diploma-managed-agent ]; then
+        rm -r -- /var/lib/diploma-managed-agent
+    fi
+    if getent passwd diploma-fluent >/dev/null; then
+        userdel diploma-fluent || true
+    fi
+fi

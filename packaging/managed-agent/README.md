@@ -1,0 +1,40 @@
+# Сборка пакета TASK-51
+
+Исходник Fluent Bit не меняется. Linux binary берётся из образа
+`fluent/fluent-bit:5.2.1` по digest в `Dockerfile.linux`; Windows EXE и DLL —
+из официального ZIP с SHA-256, проверяемой `build_msi.py`. Версии Python
+зависимостей закреплены в `requirements-linux.txt` и
+`requirements-windows.txt`.
+
+Linux: создать отдельный Docker Buildx builder типа `docker-container` и
+собрать `Dockerfile.linux` с `--target package --output
+type=local,dest=dist/managed-agent`. Кэш builder хранить отдельно от общего
+окружения и после сборки удалить только собственный builder. Внутренний
+`build_debs.py` создаёт три пакета и manifest с digest источника, версией,
+commit и хешем Fluent Bit binary.
+
+Rocky Linux 9.5/10.3 x86_64: тем же изолированным Buildx builder собрать
+`Dockerfile.rpm` с `--target package --output type=local,dest=<каталог
+артефактов>`. Скрипт `build_rpm.py` создаёт один файл
+`diploma-managed-agent-0.1.2-1.x86_64.rpm` для обеих систем. Сборочный smoke
+идёт на glibc 2.34; встроенная в wheel `libgcc_s.so.1` исключена из
+PyInstaller bundle, чтобы использовать системную библиотеку Rocky 9.5.
+Проверять один и тот же SHA-256 файла при установке в обе VM.
+
+Windows 11 x64: установить закреплённые Python зависимости в отдельный venv
+по `requirements-windows.txt`, собрать `agent_entry.py` через PyInstaller
+`--onedir --hidden-import win32timezone --paths .`, скачать официальный
+`fluent-bit-5.2.1-win64.zip`, затем запустить `build_msi.py --agent-dir
+<PyInstaller/dist/managed-agent> --fluent-zip <ZIP> --wix <WiX 6.0.2>
+--work .test_runs/runs/<run-id>/wix --output
+dist/managed-agent/diploma-managed-agent_0.1.2_windows11_x64.msi`.
+Если официальный ZIP временно недоступен, сборщик принимает только ранее
+проверенный MSI с закреплённым SHA-256 через `--prior-msi` и извлечённые из
+него EXE/DLL через `--fluent-extracted`. Бинарники должны совпасть с
+закреплёнными хешами Fluent Bit 5.2.1; их исходный код не меняется.
+WiX `msi validate` проверяет таблицы MSI. Рабочий каталог сборки и кэш
+должны находиться в `.test_runs/runs/<run-id>/`.
+
+Перед выпуском выполнить матрицу установки и обновления на всех целевых ОС.
+Отчёт конкретного прогона и его незакрытые проверки — в
+`docs/managed-agent-install.md` и `docs/managed-forward-gate-task51.md`.

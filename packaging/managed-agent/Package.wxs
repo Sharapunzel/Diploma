@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Diploma Managed Log Agent"
+           Manufacturer="Diploma project"
+           Version="0.1.2"
+           UpgradeCode="7D1472D1-53F8-45CA-9B9E-C73AA404C3B5"
+           Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer managed agent is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Diploma Managed Agent" />
+    </StandardDirectory>
+
+    <Component Id="AgentService" Directory="INSTALLFOLDER" Guid="*">
+      <File Id="AgentExe" Source="!(bindpath.Payload)\managed-agent.exe" KeyPath="yes" />
+      <ServiceInstall Id="ManagedServiceInstall"
+                      Name="DiplomaManagedAgent"
+                      DisplayName="Diploma Managed Log Agent"
+                      Description="Manages Fluent Bit inputs and broker-confirmed log delivery."
+                      Type="ownProcess" Start="auto" ErrorControl="normal"
+                      Account="LocalSystem" Arguments="service" />
+      <ServiceControl Id="ManagedServiceControl"
+                      Name="DiplomaManagedAgent" Start="install"
+                      Stop="both" Remove="uninstall" Wait="yes" />
+    </Component>
+
+    <Feature Id="AgentFeature" Title="Managed Agent" Level="1">
+      <ComponentRef Id="AgentService" />
+      <Files Directory="INSTALLFOLDER" Subdirectory="_internal" Include="!(bindpath.Payload)\_internal\**" />
+      <Files Directory="INSTALLFOLDER" Subdirectory="fluent-bit" Include="!(bindpath.Payload)\fluent-bit\**" />
+      <Files Directory="INSTALLFOLDER" Include="!(bindpath.Payload)\BUILD-MANIFEST.json" />
+    </Feature>
+  </Package>
+</Wix>

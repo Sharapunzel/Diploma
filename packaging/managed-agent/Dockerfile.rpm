@@ -1,0 +1,24 @@
+FROM fluent/fluent-bit:5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d AS fluent
+FROM rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4 AS build
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
+RUN dnf install -y python3.12 python3.12-pip rpm-build binutils && dnf clean all
+COPY packaging/managed-agent/requirements-linux.txt /build/requirements-linux.txt
+RUN python3.12 -m venv /build/venv && /build/venv/bin/pip install --no-cache-dir -r /build/requirements-linux.txt
+COPY managed_agent /src/managed_agent
+COPY packaging/managed-agent /src/packaging
+RUN /build/venv/bin/pyinstaller --noconfirm --clean \
+    --distpath /build/dist --workpath /build/work /src/packaging/agent_rpm.spec
+COPY --from=fluent /fluent-bit/bin/fluent-bit /build/fluent-bit
+COPY --from=fluent /usr/lib/x86_64-linux-gnu /build/fluent-libs
+RUN mkdir -p /opt && ln -s /build /opt/diploma-managed-agent \
+    && cp /src/packaging/fluent-bit-wrapper /build/fluent-bit-wrapper \
+    && chmod +x /build/fluent-bit-wrapper
+ARG RPM_VERSION=0.1.2
+RUN /build/fluent-libs/ld-linux-x86-64.so.2 --library-path /build/fluent-libs /build/fluent-bit --version \
+    && /build/dist/managed-agent version \
+    && (timeout 4 /build/dist/managed-agent --state-dir /build/rpm-smoke run \
+        --fluent-bin /build/fluent-bit-wrapper --fluent-user root; result=$?; \
+        test "$result" -eq 0 -o "$result" -eq 124) \
+    && python3.12 /src/packaging/build_rpm.py /build/dist/managed-agent /build/fluent-bit /build/fluent-libs /out --rpm-version "$RPM_VERSION"
+FROM scratch AS package
+COPY --from=build /out/ /
