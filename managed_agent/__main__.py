@@ -38,6 +38,13 @@ def main() -> None:
     reader.add_argument("--source-id", required=True)
     reader.add_argument("--kind", required=True)
     reader.add_argument("--selector", required=True)
+    reader.add_argument("--fluent-bin", type=Path)
+    reader.add_argument("--probe-dir", type=Path)
+    reader.add_argument("--ca-file", type=Path)
+    reader.add_argument("--read-from-head", choices=["true", "false"], default="true")
+    reader.add_argument("--refresh-interval", type=int, default=1)
+    reader.add_argument("--rotate-wait", type=int, default=5)
+    reader.add_argument("--interval-sec", type=int, default=1)
     reader.add_argument("--output-file", type=Path)
     check_read = sub.add_parser("check-read", help=argparse.SUPPRESS)
     check_read.add_argument("--selector", type=Path, required=True)
@@ -48,12 +55,19 @@ def main() -> None:
         return
     if args.action == "sample-reader":
         from .fluent_config import SourceSpec
-        from .sample import collect
-        spec = SourceSpec(args.source_id, args.kind, args.selector, "sample")
+        from .sample import collect, collect_tail
+        spec = SourceSpec(args.source_id, args.kind, args.selector, "sample",
+                          args.read_from_head == "true", args.refresh_interval,
+                          args.rotate_wait, args.interval_sec)
         spec.validate(windows=__import__("os").name == "nt")
-        records, content_bytes, reason = collect(spec)
+        if spec.kind in {"file", "glob"} and args.fluent_bin and args.probe_dir and args.ca_file:
+            records, content_bytes, reason, matches = collect_tail(
+                spec, args.fluent_bin, args.probe_dir, args.ca_file)
+        else:
+            records, content_bytes, reason = collect(spec)
+            matches = []
         data = json.dumps({"records": records, "content_bytes": content_bytes,
-                           "reason": reason}, ensure_ascii=False)
+                           "reason": reason, "matches": matches}, ensure_ascii=False)
         if args.output_file is None:
             print(data)
         else:

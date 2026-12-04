@@ -1,9 +1,10 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol, Sequence
+from typing import Literal, Protocol
 from uuid import UUID
 
-from ...repositories.protocols.processing import KafkaCoordinates
+from ...repositories.protocols.processing import AgentDeliveryIdentity, KafkaCoordinates
 
 ProcessingOutcome = Literal[
     "stored_complete", "stored_partial", "stored_failed", "already_processed"
@@ -22,6 +23,7 @@ class ProcessingInput:
     payload: bytes | None
     received_at: datetime
     rejected_size: int | None = None
+    delivery: AgentDeliveryIdentity | None = None
 
 
 class DurableProcessingService(Protocol):
@@ -32,6 +34,7 @@ class DurableProcessingService(Protocol):
         payload: bytes | None,
         received_at: datetime,
         rejected_size: int | None = None,
+        delivery: AgentDeliveryIdentity | None = None,
     ) -> ProcessMessageResult: ...
 
     def process_batch(

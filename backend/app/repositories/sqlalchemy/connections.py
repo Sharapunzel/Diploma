@@ -9,6 +9,7 @@ from ...models import (
     FluentBitAgent,
     FluentBitAgentTopic,
     KafkaConnection,
+    ManagedInput,
     ProcessedKafkaRecord,
     Source,
 )
@@ -193,3 +194,14 @@ class SqlAlchemySourceRepository:
         return bool(self.session.scalar(select(FluentBitAgentTopic.id).where(
             FluentBitAgentTopic.source_id == source_id
         ).limit(1)))
+
+    def managed_input_id(self, source_id: UUID) -> UUID | None:
+        return self.session.scalar(select(ManagedInput.id).where(
+            ManagedInput.source_id == source_id).limit(1))
+
+    def normalizer_in_use(self, normalizer_id: UUID, except_source_id: UUID) -> bool:
+        return self.session.scalar(select(Source.id).where(
+            Source.normalizer_id == normalizer_id,
+            Source.id != except_source_id,
+            Source.is_archived.is_(False),
+        ).limit(1)) is not None

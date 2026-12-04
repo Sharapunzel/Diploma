@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     kafka_runtime_password_file: Path | None = None
     kafka_admin_username: str | None = None
     kafka_admin_password_file: Path | None = None
+    kafka_ingest_password_file: Path | None = None
     agent_credentials_key_file: Path | None = None
     kafka_ca_file: Path | None = None
     kafka_agent_public_host: str | None = None
@@ -200,8 +201,10 @@ class Settings(BaseSettings):
             not self.oidc_redirect_uri or not self.oidc_redirect_uri.startswith("https://")
         ):
             raise ValueError("production OIDC_REDIRECT_URI must use public HTTPS")
-        if self.environment == "production" and self.kafka_security_protocol != "SASL_SSL":
-            raise ValueError("production Kafka requires SASL_SSL")
+        if (self.environment == "production" and self.kafka_security_protocol == "SASL_PLAINTEXT"
+                and any(server.casefold() not in {"kafka:9092", "127.0.0.1:9092", "localhost:9092", "[::1]:9092"}
+                        for server in self.kafka_dev_allowed_bootstrap_servers)):
+            raise ValueError("production internal Kafka must remain local")
         return self
 
 

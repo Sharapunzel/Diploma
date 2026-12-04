@@ -32,6 +32,7 @@ from .repositories.sqlalchemy.connections import (
 from .repositories.sqlalchemy.diagnostics import SqlAlchemyDiagnosticsRepository
 from .repositories.sqlalchemy.external import SqlAlchemyExternalRepository
 from .repositories.sqlalchemy.findings import SqlAlchemyFindingRepository
+from .repositories.sqlalchemy.managed_agents import SqlAlchemyManagedAgentRepository
 from .repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
 from .services.implementations.administration import (
     MappingAdministration,
@@ -49,6 +50,7 @@ from .services.implementations.diagnostics import DiagnosticsServiceImpl
 from .services.implementations.events import EventQueryServiceImpl, PostgreSqlEventQueryProvider
 from .services.implementations.external import ExternalServiceImpl
 from .services.implementations.findings import FindingServiceImpl
+from .services.implementations.managed_agents import ManagedAgentService
 from .services.implementations.normalization import NormalizerPreviewServiceImpl
 from .services.implementations.opensearch_events import OpenSearchEventQueryProvider
 from .services.implementations.parsed_logs import EcsCatalogServiceImpl, ParsedLogServiceImpl
@@ -78,6 +80,11 @@ from .services.protocols.processing import DurableProcessingService
 
 def get_settings() -> Settings:
     return settings
+
+
+def get_managed_agent_service(
+        session: Session = Depends(get_session)) -> ManagedAgentService:
+    return ManagedAgentService(SqlAlchemyManagedAgentRepository(session))
 
 
 def get_aggregate_service(request: Request, session: Session = Depends(get_session)):

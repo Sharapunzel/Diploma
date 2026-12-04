@@ -18,6 +18,10 @@ class SourceSpec:
     kind: str  # file, glob, journald, winevtlog
     selector: str
     topic: str = ""  # Stored only to read old SQLite state; never sent by this agent.
+    read_from_head: bool = True
+    refresh_interval: int = 1
+    rotate_wait: int = 5
+    interval_sec: int = 1
 
     @property
     def tag(self) -> str:
@@ -33,6 +37,11 @@ class SourceSpec:
             raise ValueError("winevtlog is only available on Windows")
         if any(c in self.selector for c in "\r\n\x00") or not self.selector.strip():
             raise ValueError("invalid source selector")
+        if (type(self.read_from_head) is not bool
+                or type(self.refresh_interval) is not int or not 1 <= self.refresh_interval <= 60
+                or type(self.rotate_wait) is not int or not 5 <= self.rotate_wait <= 120
+                or type(self.interval_sec) is not int or not 1 <= self.interval_sec <= 60):
+            raise ValueError("invalid source reading parameters")
         if self.kind in {"file", "glob"}:
             path = Path(self.selector)
             if not path.is_absolute():
@@ -68,8 +77,9 @@ def render(spec: SourceSpec, *, state_dir: Path, ca_file: Path,
                         f"    Path {selector}\n"
                         f"    DB {state}/cursor.db\n"
                         "    DB.Sync full\n"
-                        "    Read_from_Head On\n"
-                        "    Refresh_Interval 1\n")
+                        f"    Read_from_Head {'On' if spec.read_from_head else 'Off'}\n"
+                        f"    Refresh_Interval {spec.refresh_interval}\n"
+                        f"    Rotate_Wait {spec.rotate_wait}\n")
         input_config += (f"    Buffer_Max_Size {TAIL_BUFFER_MAX_SIZE_BYTES // (1024 * 1024)}M\n"
                          "    Skip_Long_Lines On\n"
                          "    Truncate_Long_Lines Off\n")
@@ -79,13 +89,13 @@ def render(spec: SourceSpec, *, state_dir: Path, ca_file: Path,
         input_config = ("    Name systemd\n"
                         f"    Systemd_Filter _SYSTEMD_UNIT={spec.selector}\n"
                         f"    DB {state}/cursor.db\n"
-                        "    Read_From_Tail Off\n")
+                        f"    Read_From_Tail {'Off' if spec.read_from_head else 'On'}\n")
     else:
         input_config = ("    Name winevtlog\n"
                         f"    Channels {spec.selector}\n"
                         f"    DB {state}/cursor.db\n"
-                        "    Read_Existing_Events True\n"
-                        "    Interval_Sec 1\n")
+                        f"    Read_Existing_Events {'True' if spec.read_from_head else 'False'}\n"
+                        f"    Interval_Sec {spec.interval_sec}\n")
     return ("[SERVICE]\n"
             "    Flush 0.1\n"
             "    Grace 3\n"

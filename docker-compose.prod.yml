@@ -17,18 +17,13 @@ services:
   kafka:
     environment:
       DIPLOMA_KAFKA_MODE: production
-      KAFKA_BIND_ADDRESS: ${KAFKA_BIND_ADDRESS:-0.0.0.0}
-      KAFKA_PUBLIC_HOST: ${KAFKA_PUBLIC_HOST:?Set public DNS name matching the Kafka certificate}
-      KAFKA_HOST_PORT: ${KAFKA_HOST_PORT:-9094}
-      KAFKA_BROKER_PEM_FILE: /run/secrets/kafka_broker_pem
-      KAFKA_CA_FILE: /run/secrets/kafka_ca
-    ports: ["${KAFKA_BIND_ADDRESS:-0.0.0.0}:${KAFKA_HOST_PORT:-9094}:${KAFKA_EXTERNAL_PORT:-9094}"]
-    secrets: [kafka_admin_password, kafka_reader_password, kafka_broker_pem, kafka_ca]
+      KAFKA_LEGACY_EXTERNAL_ENABLED: "false"
+    ports: !reset []
+    secrets: [kafka_admin_password, kafka_reader_password, kafka_ingest_password]
   kafka-acls:
     environment:
       DIPLOMA_KAFKA_MODE: production
-      KAFKA_CA_FILE: /run/secrets/kafka_ca
-    secrets: [kafka_admin_password, kafka_ca]
+    secrets: [kafka_admin_password]
   migrate:
     environment:
       DATABASE_URL: ""
@@ -52,10 +47,9 @@ services:
   api:
     environment:
       ENVIRONMENT: production
-      KAFKA_SECURITY_PROTOCOL: SASL_SSL
-      KAFKA_AGENT_PUBLIC_HOST: ${KAFKA_PUBLIC_HOST:?Set public DNS name matching the Kafka certificate}
-      KAFKA_AGENT_PUBLIC_PORT: ${KAFKA_HOST_PORT:-9094}
-      KAFKA_CA_FILE: /run/secrets/kafka_ca
+      KAFKA_SECURITY_PROTOCOL: SASL_PLAINTEXT
+      KAFKA_AGENT_PUBLIC_HOST: ""
+      KAFKA_DEV_ALLOWED_BOOTSTRAP_SERVERS: kafka:9092
       DATABASE_URL: ""
       DATABASE_URL_FILE: /run/secrets/database_url
       OIDC_STATE_SECRET_FILE: /run/secrets/oidc_state_secret
@@ -73,17 +67,18 @@ services:
       SESSION_COOKIE_SECURE: "true"
       TRUSTED_HOSTS: ${PUBLIC_HOST:?Set public web DNS name},localhost
       FORWARDED_ALLOW_IPS: ${PROXY_IP:-172.30.0.10}
-    secrets: [database_url, oidc_state_secret, oidc_client_secret, external_secret_key, kafka_reader_password, kafka_ca, agent_credentials_key]
+    secrets: [database_url, oidc_state_secret, oidc_client_secret, external_secret_key, kafka_reader_password, agent_credentials_key]
   provisioner:
     environment:
       ENVIRONMENT: production
       PROCESS_ROLE: provisioner
-      KAFKA_SECURITY_PROTOCOL: SASL_SSL
+      KAFKA_SECURITY_PROTOCOL: SASL_PLAINTEXT
       KAFKA_RUNTIME_USERNAME: diploma-reader
+      KAFKA_DEV_ALLOWED_BOOTSTRAP_SERVERS: kafka:9092
       KAFKA_RUNTIME_PASSWORD_FILE: /run/secrets/kafka_reader_password
       KAFKA_ADMIN_USERNAME: diploma-kafka-admin
       KAFKA_ADMIN_PASSWORD_FILE: /run/secrets/kafka_admin_password
-      KAFKA_CA_FILE: /run/secrets/kafka_ca
+      KAFKA_INGEST_PASSWORD_FILE: /run/secrets/kafka_ingest_password
       DATABASE_URL: ""
       DATABASE_URL_FILE: /run/secrets/database_url
       AGENT_CREDENTIALS_KEY_FILE: /run/secrets/agent_credentials_key
@@ -92,14 +87,18 @@ services:
       SESSION_COOKIE_SECURE: "true"
       TRUSTED_HOSTS: ${PUBLIC_HOST:?Set public web DNS name},localhost
       FORWARDED_ALLOW_IPS: ${PROXY_IP:-172.30.0.10}
-    secrets: [database_url, kafka_reader_password, kafka_admin_password, kafka_ca, agent_credentials_key, oidc_state_secret, external_secret_key]
+    secrets: [database_url, kafka_reader_password, kafka_admin_password, kafka_ingest_password, agent_credentials_key, oidc_state_secret, external_secret_key]
+  agent-ingest:
+    environment:
+      DATABASE_URL: ""
+      DATABASE_URL_FILE: /run/secrets/database_url
+    secrets: [database_url, kafka_ingest_password]
   proxy:
     image: ${COMPOSE_PROJECT_NAME:-diploma}-proxy
     build:
       context: .
       dockerfile: nginx/Dockerfile.prod
     ports:
-      - "${HTTP_BIND:-0.0.0.0:80:80}"
       - "${HTTPS_BIND:-0.0.0.0:443:443}"
     volumes: !reset []
     secrets: [web_certificate, web_private_key]
@@ -109,10 +108,8 @@ secrets:
     file: ${KAFKA_ADMIN_PASSWORD_FILE:?Set path to protected Kafka admin password file}
   kafka_reader_password:
     file: ${KAFKA_READER_PASSWORD_FILE:?Set path to protected Kafka reader password file}
-  kafka_broker_pem:
-    file: ${KAFKA_BROKER_PEM_FILE:?Set path to protected Kafka broker PEM file}
-  kafka_ca:
-    file: ${KAFKA_CA_FILE:?Set path to trusted Kafka CA PEM file}
+  kafka_ingest_password:
+    file: ${KAFKA_INGEST_PASSWORD_FILE:?Set path to protected Kafka ingest password file}
   postgres_password:
     file: ${POSTGRES_PASSWORD_FILE:?Set path to protected PostgreSQL password file}
   database_url:

@@ -180,6 +180,17 @@ class Normalizer(TimestampMixin, Base):
     )
 
 
+class NormalizerSplitHistory(Base):
+    __tablename__ = "normalizer_split_history"
+    __table_args__ = ({"schema": "app"},)
+
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    original_normalizer_id: Mapped[UUID] = mapped_column(nullable=False)
+    cloned_normalizer_id: Mapped[UUID] = mapped_column(unique=True, nullable=False)
+    rule_at_split: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    version_at_split: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class KafkaConnection(TimestampMixin, Base):
     __tablename__ = "kafka_connections"
     __table_args__ = (
@@ -234,6 +245,8 @@ class ExternalConnection(TimestampMixin, Base):
 class Source(TimestampMixin, Base):
     __tablename__ = "sources"
     __table_args__ = (
+        Index("uq_sources_current_normalizer", "normalizer_id", unique=True,
+              postgresql_where=text("is_archived = false AND normalizer_id IS NOT NULL")),
         Index(
             "uq_sources_current_connection_topic", "connection_id", "topic_name",
             unique=True, postgresql_where=text("is_archived = false"),
@@ -284,6 +297,7 @@ class Source(TimestampMixin, Base):
         primary_key=True, server_default=text("gen_random_uuid()")
     )
     name: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
     source_type: Mapped[str] = mapped_column(Text, server_default=text("'kafka'"), nullable=False)
     connection_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("app.kafka_connections.id", ondelete="CASCADE")

@@ -41,16 +41,18 @@ def _bounded_record(record: dict[str, str]) -> dict[str, Any]:
     return {"delivery_id": delivery_id, "timestamp": timestamp, "log": log}
 
 
-def _body(agent_id: str, source_id: str, kind: str,
+def _body(agent_id: str, source_id: str | None, input_id: str, kind: str,
           records: list[dict[str, Any]], draft_id: str | None,
           sample_run_id: str | None) -> tuple[str, bytes]:
-    key = ":".join((source_id, kind, draft_id or "", sample_run_id or "",
+    key = ":".join((input_id, source_id or "", kind, draft_id or "", sample_run_id or "",
                     *(record["delivery_id"] for record in records)))
     batch_id = str(uuid5(UUID(agent_id), key))
     body: dict[str, Any] = {"protocol_version": PROTOCOL,
                             "batch_id": batch_id, "agent_id": agent_id,
-                            "source_id": source_id, "kind": kind,
+                            "input_id": input_id, "kind": kind,
                             "records": records}
+    if source_id is not None:
+        body["source_id"] = source_id
     if kind == "sample":
         body["draft_id"] = str(UUID(draft_id or ""))
         body["sample_run_id"] = str(UUID(sample_run_id or ""))
@@ -58,13 +60,19 @@ def _body(agent_id: str, source_id: str, kind: str,
                                 separators=(",", ":")).encode("utf-8")
 
 
-def split_batches(agent_id: str, source_id: str, kind: str,
+def split_batches(agent_id: str, source_id: str | None, kind: str,
                   records: list[dict[str, str]], draft_id: str | None = None,
-                  sample_run_id: str | None = None) -> list[tuple[str, bytes, int]]:
+                  sample_run_id: str | None = None,
+                  input_id: str | None = None) -> list[tuple[str, bytes, int]]:
     UUID(agent_id)
-    UUID(source_id)
+    if source_id is not None:
+        UUID(source_id)
+    input_id = input_id or source_id
+    UUID(input_id or "")
     if kind not in {"work", "sample"} or not records:
         raise ValueError("invalid ingest batch")
+    if kind == "work" and source_id is None:
+        raise ValueError("work source is required")
     if kind == "sample":
         UUID(draft_id or "")
         UUID(sample_run_id or "")
@@ -73,20 +81,20 @@ def split_batches(agent_id: str, source_id: str, kind: str,
     for raw in records:
         bounded = _bounded_record(raw)
         candidate = [*pending, bounded]
-        _, payload = _body(agent_id, source_id, kind, candidate,
+        _, payload = _body(agent_id, source_id, input_id, kind, candidate,
                            draft_id, sample_run_id)
         if pending and (len(candidate) > MAX_RECORDS or len(payload) > MAX_BODY):
-            batch_id, payload = _body(agent_id, source_id, kind, pending,
+            batch_id, payload = _body(agent_id, source_id, input_id, kind, pending,
                                       draft_id, sample_run_id)
             batches.append((batch_id, payload, len(pending)))
             candidate = [bounded]
-            _, payload = _body(agent_id, source_id, kind, candidate,
+            _, payload = _body(agent_id, source_id, input_id, kind, candidate,
                                draft_id, sample_run_id)
         if len(payload) > MAX_BODY:
-            raise ValueError("single ingest marker exceeds body limit")
+            raise IngestUnavailable("single ingest record exceeds HTTPS body limit; queue retained")
         pending = candidate
     if pending:
-        batch_id, payload = _body(agent_id, source_id, kind, pending,
+        batch_id, payload = _body(agent_id, source_id, input_id, kind, pending,
                                   draft_id, sample_run_id)
         batches.append((batch_id, payload, len(pending)))
     return batches
@@ -97,9 +105,9 @@ class IngestClient:
         self.state = state
         self.secret_path = secret_path
 
-    def send(self, source_id: str, kind: str, records: list[dict[str, str]],
+    def send(self, source_id: str | None, kind: str, records: list[dict[str, str]],
              *, draft_id: str | None = None,
-             sample_run_id: str | None = None) -> int:
+             sample_run_id: str | None = None, input_id: str | None = None) -> int:
         agent_id = self.state.get("agent_id")
         server = self.state.get("server")
         if not agent_id or not server or not self.secret_path.is_file():
@@ -107,7 +115,7 @@ class IngestClient:
         ca_path = self.state.get("ca_path")
         ca = Path(ca_path) if ca_path else None
         batches = split_batches(agent_id, source_id, kind, records,
-                                draft_id, sample_run_id)
+                                draft_id, sample_run_id, input_id)
         try:
             with _client(server, ca, timeout=httpx.Timeout(50, connect=5)) as client:
                 confirmed = 0
@@ -131,7 +139,8 @@ class IngestClient:
             records = body["records"]
             midpoint = len(records) // 2
             for part in (records[:midpoint], records[midpoint:]):
-                child_id, child_payload = _body(agent_id, body["source_id"],
+                child_id, child_payload = _body(agent_id, body.get("source_id"),
+                                                body["input_id"],
                                                 body["kind"], part,
                                                 body.get("draft_id"),
                                                 body.get("sample_run_id"))

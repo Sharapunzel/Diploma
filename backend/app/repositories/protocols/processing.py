@@ -18,6 +18,13 @@ class KafkaCoordinates:
 
 
 @dataclass(frozen=True)
+class AgentDeliveryIdentity:
+    agent_id: UUID
+    source_id: UUID
+    delivery_id: UUID
+
+
+@dataclass(frozen=True)
 class ProcessingContext:
     connection_id: UUID
     connection_name: str
@@ -33,10 +40,14 @@ class ProcessingContext:
 
 class ProcessingRepository(Protocol):
     def find_result(self, coordinates: KafkaCoordinates) -> StoredResultStatus | None: ...
+    def find_delivery(self, identity: AgentDeliveryIdentity) -> tuple[UUID, StoredResultStatus] | None: ...
+    def store_duplicate(self, record: ProcessedKafkaRecord) -> bool: ...
     def resolve_context(self, source_id: UUID) -> ProcessingContext | None: ...
-    def store_event(self, record: ProcessedKafkaRecord, event: ParsedLog) -> bool: ...
+    def store_event(self, record: ProcessedKafkaRecord, event: ParsedLog,
+                    delivery: AgentDeliveryIdentity | None = None) -> bool: ...
     def store_error(
-        self, record: ProcessedKafkaRecord, error: ProcessingError
+        self, record: ProcessedKafkaRecord, error: ProcessingError,
+        delivery: AgentDeliveryIdentity | None = None,
     ) -> bool: ...
 
 

@@ -39,10 +39,17 @@ def stage_probe_product(project_root: Path, staging: Path) -> None:
 
 def checked_package(package_dir: Path, target: str) -> Path:
     """Select the final package by exact name and verify its release manifest."""
-    package = package_dir / f"diploma-managed-agent_0.1.2+{target}_amd64.deb"
+    versions = ("0.1.5", "0.1.4", "0.1.3", "0.1.2")
+    matches = [version for version in versions if
+               (package_dir / f"SHA256SUMS-{version}.txt").is_file() and
+               (package_dir / f"diploma-managed-agent_{version}+{target}_amd64.deb").is_file()]
+    if not matches:
+        raise FileNotFoundError(f"no verified package for {target}")
+    version = matches[0]
+    package = package_dir / f"diploma-managed-agent_{version}+{target}_amd64.deb"
     if not package.is_file() or package.resolve() != package:
         raise FileNotFoundError(package)
-    manifest = package_dir / "SHA256SUMS-0.1.2.txt"
+    manifest = package_dir / f"SHA256SUMS-{version}.txt"
     entries = [line.split("  ", 1) for line in manifest.read_text(
         encoding="utf-8").splitlines() if line.strip()]
     expected = [digest for digest, name in entries if name == package.name]
@@ -59,7 +66,8 @@ def stage_probe_package(package_dir: Path, target: str, staging: Path) -> Path:
     package = checked_package(package_dir, target)
     staging.mkdir(parents=True, exist_ok=False)
     shutil.copy2(package, staging / package.name)
-    shutil.copy2(package_dir / "SHA256SUMS-0.1.2.txt", staging)
+    version = package.name.split("_", 1)[1].split("+", 1)[0]
+    shutil.copy2(package_dir / f"SHA256SUMS-{version}.txt", staging)
     return checked_package(staging, target)
 
 

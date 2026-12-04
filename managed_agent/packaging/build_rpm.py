@@ -24,8 +24,8 @@ def sha256(path: Path) -> str:
 
 
 def build(agent: Path, fluent: Path, libraries: Path, output: Path,
-          packaging: Path, *, rpm_version: str = "0.1.2") -> None:
-    if rpm_version not in {"0.1.1", "0.1.2"}:
+          packaging: Path, *, rpm_version: str = "0.1.5") -> None:
+    if rpm_version not in {"0.1.1", "0.1.2", "0.1.3", "0.1.4", "0.1.5"}:
         raise ValueError("unsupported RPM version")
     top = Path("/build/rpmbuild")
     payload = top / "SOURCES" / "payload"
@@ -38,7 +38,7 @@ def build(agent: Path, fluent: Path, libraries: Path, output: Path,
     wrapper.write_bytes((packaging / "fluent-bit-wrapper").read_bytes().replace(b"\r\n", b"\n"))
     wrapper.chmod(0o755)
     (product / "BUILD-MANIFEST.json").write_text(json.dumps({
-        "agent_version": "0.1.2",
+        "agent_version": rpm_version,
         "fluent_bit_version": "5.2.1",
         "fluent_bit_commit": "d83ce705c6abae6526dfdeecbc736aa199eda339",
         "fluent_bit_origin": ORIGIN_IMAGE,
@@ -112,7 +112,7 @@ if __name__ == "__main__":
     parser.add_argument("fluent", type=Path)
     parser.add_argument("libraries", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--rpm-version", default="0.1.2")
+    parser.add_argument("--rpm-version", default="0.1.5")
     args = parser.parse_args()
     build(args.agent, args.fluent, args.libraries, args.output,
           Path(__file__).resolve().parent, rpm_version=args.rpm_version)

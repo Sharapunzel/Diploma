@@ -1,0 +1,258 @@
+"""Exercise the packaged Linux agent against a real isolated Compose HTTPS server."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from sqlalchemy import func, select
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "backend"))
+
+from app.db import Database
+from app.models import (
+    ManagedAgent,
+    ManagedInput,
+    ManagedSample,
+    ManagedTopic,
+    Normalizer,
+    ParsedLog,
+)
+from app.repositories.sqlalchemy.managed_agents import SqlAlchemyManagedAgentRepository
+from app.services.implementations.managed_agents import ManagedAgentService
+
+
+def _run(*args: str, input_text: str | None = None, timeout: int = 180) -> str:
+    # Windows text pipes translate LF to CRLF; getpass in the Linux package
+    # would then include the CR in the one-time registration code.
+    payload = input_text.encode("utf-8") if input_text is not None else None
+    result = subprocess.run(args, input=payload, capture_output=True,
+                            check=False, timeout=timeout)
+    stdout = result.stdout.decode("utf-8", errors="replace")
+    stderr = result.stderr.decode("utf-8", errors="replace")
+    if result.returncode:
+        raise RuntimeError(f"installed agent command failed ({result.returncode}): "
+                           + (stderr or stdout)[-1200:])
+    return stdout.strip()
+
+
+def _wait(label: str, condition, *, seconds: int = 120) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        time.sleep(0.5)
+    raise RuntimeError(f"installed agent timed out: {label}")
+
+
+def _package(run: Path) -> Path:
+    source = ROOT / "dist" / "managed-agent"
+    name = "diploma-managed-agent_0.1.5+ubuntu2404_amd64.deb"
+    manifest = source / "SHA256SUMS-0.1.5.txt"
+    checks = {name: digest for digest, name in (
+        line.split("  ", 1) for line in manifest.read_text(
+            encoding="utf-8").splitlines() if line.strip()
+    )}
+    package = source / name
+    digest = hashlib.sha256(package.read_bytes()).hexdigest()
+    if not hmac.compare_digest(digest, checks[name]):
+        raise RuntimeError("installed agent package manifest mismatch")
+    staged = run / "managed-installed-package"
+    staged.mkdir()
+    shutil.copy2(package, staged / name)
+    shutil.copy2(ROOT / "scripts" / "managed_agent_package_systemctl_stub.sh",
+                 staged / "systemctl")
+    return staged
+
+
+def _rule() -> dict:
+    return {"format_version": 1, "variants": [{
+        "key": "plain", "priority": 1,
+        "when": {"kind": "prefix", "value": "ok"},
+        "blocks": [
+            {"key": "message", "kind": "map_ecs", "target": "message",
+             "source": {"ref": "log"}, "required": True},
+            {"key": "event_time", "kind": "map_ecs", "target": "@timestamp",
+             "source": {"literal": "2026-12-03T00:00:00Z"}, "required": True},
+        ],
+    }]}
+
+
+def run_installed_https_smoke(env: dict[str, str], project: str,
+                              run: Path, *, production: bool) -> None:
+    staged = _package(run)
+    name = f"{project}-installed-https"
+    # A test-local TCP relay preserves the public hostname in TLS and Host while
+    # reaching the Compose Nginx from the installed package container.
+    origin = "https://localhost"
+    proxy_port = "443" if production else "8443"
+    database = Database(env["TEST_DATABASE_URL"])
+    container_started = False
+    try:
+        _run("docker", "run", "-d", "--name", name,
+             "--label", f"diploma.prototype.project={project}",
+             "--network", f"{project}_internal", "--memory", "1024m", "--cpus", "1",
+             "--mount", f"type=bind,source={staged.resolve()},target=/probe/packages,readonly",
+             "--mount", f"type=bind,source={(run / 'ca.pem').resolve()},target=/probe/ca.pem,readonly",
+             "ubuntu:24.04", "sleep", "infinity", timeout=90)
+        container_started = True
+        _run("docker", "exec", name, "sh", "-c",
+             "apt-get update -qq >/tmp/apt.log 2>&1 && "
+             "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+             "--no-install-recommends passwd socat systemd >/tmp/apt.log 2>&1 && "
+             "install -d /probe/bin && install -d -m 700 /probe/state && "
+             "install -m 755 /probe/packages/systemctl /probe/bin/systemctl && "
+             "PATH=/probe/bin:$PATH dpkg -i "
+             "/probe/packages/diploma-managed-agent_0.1.5+ubuntu2404_amd64.deb "
+             ">/tmp/dpkg.log 2>&1 && "
+             "printf 'ok installed HTTPS Tail\\n' > /tmp/managed-agent.log",
+             timeout=300)
+        version = _run("docker", "exec", name,
+                       "/opt/diploma-managed-agent/managed-agent", "version")
+        if "0.1.5" not in version:
+            raise RuntimeError("installed agent version mismatch")
+        print("Installed 0.1.5 DEB and bundled Fluent Bit", flush=True)
+        _run("docker", "exec", "-d", name, "sh", "-c",
+             "socat TCP-LISTEN:443,bind=127.0.0.1,fork,reuseaddr "
+             f"TCP:proxy:{proxy_port} >/tmp/relay.log 2>&1")
+        def relay_ready() -> bool:
+            check = subprocess.run(
+                ["docker", "exec", name, "sh", "-c",
+                 "printf x | socat - TCP4:127.0.0.1:443,connect-timeout=2 >/dev/null 2>&1"],
+                capture_output=True, check=False, timeout=8,
+            )
+            return check.returncode == 0
+
+        _wait("HTTPS relay", relay_ready, seconds=15)
+        with database.session_factory() as session:
+            created = ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).create_agent("installed HTTPS edge", "linux")
+            agent_id = UUID(created["agent_id"])
+            normalizer = Normalizer(name=f"installed-rule-{uuid4()}", rule=_rule())
+            session.add(normalizer)
+            session.commit()
+            normalizer_id = normalizer.id
+        untrusted = subprocess.run(
+            ["docker", "exec", "-i", name,
+             "/opt/diploma-managed-agent/managed-agent",
+             "--state-dir", "/probe/state", "enroll", "--server", origin],
+            input=(created["registration_code"] + "\n").encode("utf-8"),
+            capture_output=True, check=False, timeout=45,
+        )
+        untrusted_error = untrusted.stderr.decode("utf-8", errors="replace")
+        if (untrusted.returncode == 0
+                or "certificate verify failed" not in untrusted_error.lower()):
+            raise RuntimeError("installed agent untrusted HTTPS result: "
+                               f"code={untrusted.returncode}, "
+                               f"stderr={untrusted_error[-600:]!r}")
+        enrolled = _run("docker", "exec", "-i", name,
+                        "/opt/diploma-managed-agent/managed-agent",
+                        "--state-dir", "/probe/state", "enroll", "--server", origin,
+                        "--ca", "/probe/ca.pem",
+                        input_text=created["registration_code"] + "\n", timeout=45)
+        if str(agent_id) not in enrolled:
+            raise RuntimeError("installed agent enrollment identity mismatch")
+        print("Installed agent enrolled over Nginx HTTPS", flush=True)
+        _run("docker", "exec", "-d", name, "sh", "-c",
+             "/opt/diploma-managed-agent/managed-agent --state-dir /probe/state "
+             "run --fluent-bin /opt/diploma-managed-agent/fluent-bit-wrapper "
+             "--fluent-user root --poll-interval 0.5 >/tmp/agent-service.log 2>&1")
+
+        def topic_ready(source_id: UUID | None) -> bool:
+            with database.session_factory() as session:
+                return session.scalar(select(ManagedTopic.id).where(
+                    ManagedTopic.agent_id == agent_id,
+                    ManagedTopic.source_id == source_id,
+                    ManagedTopic.state == "ready").limit(1)) is not None
+
+        _wait("sample topic", lambda: topic_ready(None))
+        with database.session_factory() as session:
+            entry = ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).create_input(agent_id, {
+                "kind": "file", "selector": "/tmp/managed-agent.log",
+                "read_from_head": True,
+            })
+            input_id = entry.id
+
+        def prepared() -> bool:
+            with database.session_factory() as session:
+                item = session.get(ManagedInput, input_id)
+                return item.state == "prepared" and item.applied_revision == 1
+
+        _wait("Tail preparation", prepared)
+        print("Installed Tail input prepared", flush=True)
+        with database.session_factory() as session:
+            sample_run = ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).sample(input_id)
+
+        def sampled() -> bool:
+            with database.session_factory() as session:
+                item = session.get(ManagedInput, input_id)
+                return (item.sample_ready and item.sample_run_id == sample_run
+                        and session.scalar(select(func.count()).select_from(ManagedSample).where(
+                            ManagedSample.input_id == input_id)) >= 1)
+
+        _wait("installed Tail sample", sampled)
+        print("Installed Tail sample persisted", flush=True)
+        with database.session_factory() as session:
+            source = ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).activate(
+                input_id, "installed HTTPS source", normalizer_id)
+            source_id = source.id
+        _wait("work topic", lambda: topic_ready(source_id))
+
+        def durable() -> bool:
+            with database.session_factory() as session:
+                item = session.get(ManagedInput, input_id)
+                agent = session.get(ManagedAgent, agent_id)
+                for observed in agent.observations.get("sources", []):
+                    if (observed.get("source_id") == str(input_id)
+                            and observed.get("status") == "faulted"):
+                        raise RuntimeError("installed Tail faulted: "
+                                           + str(observed.get("read_state", {})))
+                logs = list(session.scalars(select(ParsedLog).where(
+                    ParsedLog.source_id == source_id)))
+                return (item.state == "active" and item.first_started_at is not None
+                        and any(log.ecs_data.get("message") == "ok installed HTTPS Tail"
+                                for log in logs))
+
+        _wait("installed package HTTPS to ECS", durable, seconds=180)
+        with database.session_factory() as session:
+            agent = session.get(ManagedAgent, agent_id)
+            if not agent.last_seen_at or not agent.observations:
+                raise RuntimeError("installed agent did not report observations")
+            ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).stop_input(input_id)
+
+        def paused() -> bool:
+            with database.session_factory() as session:
+                return session.get(ManagedInput, input_id).state == "paused"
+
+        _wait("installed package stop and Kafka drain", paused)
+        print("Installed 0.1.5 DEB: HTTPS Nginx enrollment, Tail sample, work ECS, drain passed",
+              flush=True)
+    except Exception:
+        if container_started:
+            diagnostic = ("for file in /tmp/apt.log /tmp/dpkg.log "
+                          "/tmp/relay.log /tmp/agent-service.log; do "
+                          "if test -f \"$file\"; then "
+                          "printf '%s\\n' \"$file\"; tail -n 8 \"$file\"; fi; done")
+            result = subprocess.run(["docker", "exec", name, "sh", "-c", diagnostic],
+                                    capture_output=True,
+                                    text=True, check=False, timeout=15)
+            if result.returncode == 0:
+                print("Installed agent diagnostic: " + result.stdout[-1500:], flush=True)
+            if "input_id" in locals():
+                child_log = f"/probe/state/fluent/{input_id.hex}/fluent-bit.log"
+                child = subprocess.run(["docker", "exec", name, "tail", "-n", "24",
+                                        child_log], capture_output=True, text=True,
+                                       check=False, timeout=15)
+                if child.returncode == 0:
+                    print("Installed Tail diagnostic: " + child.stdout[-2000:], flush=True)
+        raise
+    finally:
+        database.dispose()
+        if container_started:
+            _run("docker", "rm", "-f", name, timeout=60)

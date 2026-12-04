@@ -96,6 +96,10 @@ class SqlAlchemyNormalizerRepository:
     def __init__(self, session: Session):
         self.session = session
 
+    def has_sources(self, normalizer_id: UUID) -> bool:
+        return self.session.scalar(select(Source.id).where(
+            Source.normalizer_id == normalizer_id).limit(1)) is not None
+
     def list(
         self, query: str | None, limit: int, offset: int
     ) -> tuple[list[Normalizer], int]:

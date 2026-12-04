@@ -17,6 +17,7 @@ from sqlalchemy.engine import make_url
 from app.db import Database
 from app.ecs import PackagedEcsCatalog
 from app.models import (
+    AgentDelivery,
     KafkaConnection,
     Normalizer,
     ParsedLog,
@@ -25,7 +26,7 @@ from app.models import (
     Source,
 )
 from app.normalization.engine import NormalizationEngine
-from app.repositories.protocols.processing import KafkaCoordinates
+from app.repositories.protocols.processing import AgentDeliveryIdentity, KafkaCoordinates
 from app.repositories.sqlalchemy import SqlAlchemyUnitOfWork
 from app.repositories.sqlalchemy.parsed_logs import SqlAlchemyParsedLogRepository
 from app.repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
@@ -33,8 +34,8 @@ from app.schemas.parsed_logs import ParsedLogBulkDeleteRequest, ParsedLogSummary
 from app.services.implementations.cursor import SignedParsedLogCursorCodec
 from app.services.implementations.parsed_logs import ParsedLogServiceImpl
 from app.services.implementations.processing import (
-    DurableProcessingServiceImpl,
     MAX_PROCESSING_BATCH_BYTES,
+    DurableProcessingServiceImpl,
     ProcessingConfigurationError,
     ProcessingStorageError,
 )
@@ -81,6 +82,7 @@ def processing_database(processing_database_url):
 
 def _clear_processing_data(database: Database) -> None:
     with database.engine.begin() as connection:
+        connection.execute(text("DELETE FROM logs.agent_deliveries"))
         connection.execute(text("DELETE FROM logs.processing_errors"))
         connection.execute(text("DELETE FROM logs.parsed_logs"))
         connection.execute(text("DELETE FROM logs.processed_kafka_records"))
@@ -209,6 +211,29 @@ def _batch(connection_id, count=3):
     return tuple(ProcessingInput(
         _coordinates(connection_id, 0, offset), _payload(f"ok {offset}"), RECEIVED_AT,
     ) for offset in range(count))
+
+
+def test_agent_delivery_retry_records_new_offset_without_second_event(
+    processing_database, clean_processing_data,
+):
+    connection_id, source_id, _ = _context(processing_database)
+    identity = AgentDeliveryIdentity(uuid4(), source_id, uuid4())
+    with processing_database.session_factory() as session:
+        first = _service(session).process(source_id, _coordinates(connection_id, offset=0),
+                                          _payload("ok original"), RECEIVED_AT,
+                                          delivery=identity)
+        assert first.outcome == "stored_complete"
+    with processing_database.session_factory() as session:
+        repeated = _service(session).process(source_id, _coordinates(connection_id, offset=1),
+                                             _payload("ok changed"), RECEIVED_AT,
+                                             delivery=identity)
+        assert repeated.outcome == "already_processed"
+        assert session.scalar(select(func.count()).select_from(ParsedLog)) == 1
+        assert session.scalar(select(func.count()).select_from(ProcessedKafkaRecord)) == 2
+        assert session.scalar(select(func.count()).select_from(AgentDelivery)) == 1
+        duplicate = session.scalar(select(ProcessedKafkaRecord).where(
+            ProcessedKafkaRecord.kafka_offset == 1))
+        assert duplicate.duplicate_of_id == first.processed_record_id
 
 
 def test_batch_rolls_back_all_results_on_middle_failure_and_retries(

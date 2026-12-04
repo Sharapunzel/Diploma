@@ -15,6 +15,8 @@ from .config import settings
 from .db import Database
 from .kafka import ConfluentKafkaMetadataClient, KafkaConnectionConfig
 from .kafka_security import KafkaSecurityProfile
+from .managed_drain import ManagedDrainSupervisor
+from .managed_topic_provisioner import ManagedTopicProvisioner
 from .models import (
     FluentBitAgent,
     FluentBitAgentTopic,
@@ -593,6 +595,14 @@ def main():
         settings.kafka_metadata_timeout_seconds,
         settings.agent_credentials_key_file,
     )
+    managed_topics = ManagedTopicProvisioner(
+        worker.database, worker.admin, worker.metadata,
+        settings.kafka_ingest_password_file, settings.kafka_metadata_timeout_seconds,
+    ) if settings.kafka_ingest_password_file else None
+    managed_drain = ManagedDrainSupervisor(
+        worker.database, worker.metadata, runtime_profile,
+        settings.kafka_metadata_timeout_seconds,
+    )
     next_reconcile = 0.0
     while True:
         if time.monotonic() >= next_reconcile:
@@ -600,6 +610,10 @@ def main():
             next_reconcile = time.monotonic() + 30.0
         operation_id = worker.claim()
         if operation_id is None:
+            if managed_topics is not None and managed_topics.reconcile_one():
+                continue
+            if managed_drain.reconcile_one():
+                continue
             time.sleep(1)
             continue
         worker.execute(operation_id)

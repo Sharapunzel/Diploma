@@ -103,6 +103,7 @@ class NormalizationEngine:
     def normalize(
         self, raw: dict[str, Any], envelope: object, *,
         normalizer_id: UUID | None = None, version: int | None = None,
+        max_log_bytes: int = MAX_LOG_BYTES,
     ) -> NormalizationResult:
         try:
             compiled = self.compile(raw, normalizer_id=normalizer_id, version=version)
@@ -119,7 +120,7 @@ class NormalizationEngine:
             return NormalizationResult(
                 status="failed", diagnostics=[Diagnostic(code="invalid_envelope")]
             )
-        if len(log.encode("utf-8")) > MAX_LOG_BYTES:
+        if len(log.encode("utf-8")) > max_log_bytes:
             return NormalizationResult(
                 status="failed", diagnostics=[Diagnostic(code="log_too_long")]
             )

@@ -4,7 +4,7 @@
 
 Перейти к разделу: [сети](#сервисы-и-сетевые-границы) · [development](#требования-и-запуск-разработки) · [production](#подготовка-production) · [эксплуатация и восстановление](#эксплуатация).
 
-Система принимает локальные логи через Kafka и читает внешние ECS-ориентированные события из OpenSearch-совместимого индексера. React предоставляет вход, управление агентами, подключениями, источниками и нормализаторами, поиск событий, диагностику и администрирование по правам пользователя.
+Система принимает журналы управляемых агентов через HTTPS Nginx и внутреннюю Kafka, а внешние ECS-ориентированные события читает из OpenSearch-совместимого индексера. React предоставляет вход, управление агентами, подключениями, источниками и нормализаторами, поиск событий, диагностику и администрирование по правам пользователя.
 
 ## Сервисы и сетевые границы
 
@@ -19,19 +19,20 @@ Production получает только защищённый `DATABASE_URL_FILE
 ```text
 Браузер ── HTTP (разработка) / HTTPS (production) ──> Nginx ──> FastAPI
                                                        └──> Vite (только разработка)
-Fluent Bit ── SASL/SCRAM (локальный dev) / SASL_SSL (production) ──> Kafka
-                                                   FastAPI ──> PostgreSQL, Kafka
+Fluent Bit → локальный агент ── HTTPS ──> Nginx ──> agent-ingest ──> Kafka
+                                   └── HTTPS ──> FastAPI (регистрация и команды)
+                                                     FastAPI ──> PostgreSQL, Kafka
 ```
 
-Compose размещает PostgreSQL и Kafka в закрытой bridge-сети с постоянными именованными томами. Порт FastAPI не публикуется на хосте. Nginx — единственная опубликованная веб-служба. Controller-порт Kafka остаётся внутренним; внутренний и внешний клиентские listener требуют SCRAM-SHA-512 и ACL. В production оба используют TLS, Kafka не проходит через Nginx. Учётные записи и управление агентами Fluent Bit описаны в [инструкции](agent-lifecycle.md); runtime principal имеет только права чтения.
+Compose размещает PostgreSQL и Kafka в закрытой bridge-сети с постоянными именованными томами. Порты FastAPI и приёмника не публикуются. В production наружу открыт только HTTPS Nginx; Kafka использует внутренний SCRAM-SHA-512 с ACL. Управление агентом описано в [контракте](managed-agent-contract.md).
 
 ## Требования и запуск разработки
 
-Первичная подготовка credentials выполняется один раз. Скрипт проверяет все три пути `kafka_admin_password`, `kafka_reader_password`, `wal_reader_password`: существующие непустые обычные файлы сохраняются вместе с правами, недопустимые объекты дают ненулевой exit без сообщения ready. При прежнем ошибочном пути сначала выполните обычный `docker compose -f docker-compose.yml -f docker-compose.dev.yml down` (без `-v`), проверьте точный путь и его содержимое. Только подтверждённый пустой каталог вместо файла секрета можно вручную удалить как пустой каталог и повторить prepare. Непустой каталог, ссылку или неизвестный файл не удаляйте автоматически: сохраните его отдельно и выясните происхождение. Пустой файл восстановите из сохранённого секрета; замена пароля существующей установки требует согласованной настройки, а не случайной ротации. Пригодные секреты, слоты и тома не удаляются.
+Первичная подготовка credentials выполняется один раз. Скрипт проверяет четыре пути `kafka_admin_password`, `kafka_reader_password`, `kafka_ingest_password`, `wal_reader_password`: существующие непустые обычные файлы сохраняются вместе с правами, недопустимые объекты дают ненулевой exit без сообщения ready. При прежнем ошибочном пути сначала выполните обычный `docker compose -f docker-compose.yml -f docker-compose.dev.yml down` (без `-v`), проверьте точный путь и его содержимое. Неизвестные файлы и рабочие секреты не удаляйте автоматически.
 
 Повседневные команды остаются `docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d` и `docker compose -f docker-compose.yml -f docker-compose.dev.yml down`. Поддержаны повторный up при работающем приложении и up после down с сохранением данных; ручная остановка декодера и повторный prepare не требуются.
 
-Установите Docker Engine с плагином Compose. Перед первым запуском создайте отдельные тестовые Kafka credentials командой `python scripts/prepare_dev_kafka.py`. Скрипт сохраняет их в неотслеживаемой `.dev/` и не перезаписывает существующие файлы. Несекретный шаблон пароля PostgreSQL находится в `.dev/postgres_password.example`. Compose использует одинаковый `POSTGRES_PASSWORD` для PostgreSQL, миграций и FastAPI. Для собственного локального пароля создайте неотслеживаемый `.env` в корне репозитория со строкой `POSTGRES_PASSWORD=<пароль, безопасный для URI>`. `.env` и локальные файлы `.dev/` игнорируются Git. Используйте только `A-Z`, `a-z`, цифры, `_`, `-`, `.`: пароль входит в development URL SQLAlchemy. Пароль по умолчанию намеренно слабый; не используйте его в production.
+Установите Docker Engine с плагином Compose. Перед первым запуском выполните `python scripts/prepare_dev_kafka.py` и `python scripts/prepare_dev_agent_tls.py`. Первый скрипт создаёт локальные SCRAM-пароли, второй — тестовый CA, сертификат и ключ Nginx в неотслеживаемой `.dev/`. Скрипты сохраняют пригодные существующие файлы. Публичный CA для агента — `.dev/agent_ca.pem`. Несекретный шаблон пароля PostgreSQL находится в `.dev/postgres_password.example`. Для собственного локального пароля создайте неотслеживаемый `.env` со строкой `POSTGRES_PASSWORD=<пароль, безопасный для URI>`; используйте только `A-Z`, `a-z`, цифры, `_`, `-`, `.`. Пароль по умолчанию предназначен только для разработки.
 
 Перед созданием внешних OpenSearch-подключений сгенерируйте **один постоянный** ключ Fernet командой ниже и сохраните строку `EXTERNAL_SECRET_KEY=<полученный ключ>` в корневом `.env`. При последующих пересозданиях контейнера используйте тот же файл и ключ: иначе сохранённые пароли нельзя расшифровать. Без ключа остальной dev-стек запускается, но создание внешнего подключения возвращает `503 external_key_unavailable`. Compose читает корневой `.env` для подстановки и явно передаёт ключ в `api`; файл `backend/.env` используется только при прямом запуске backend и не попадает в образ. Не добавляйте `.env` в Git и не публикуйте вывод `docker compose config` или `docker inspect`: они могут содержать значение ключа и другие dev-секреты.
 
@@ -47,7 +48,7 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d
 ```
 
-Dev proxy доступен по `http://localhost:8080`; frontend, глубокие маршруты SPA и HMR идут через этот адрес без второго публичного порта. Этот HTTP адрес предназначен только для локальной отладки: реальные пароли нельзя передавать по недоверенной сети без HTTPS. Решение о сохранении учётных данных принимает браузер или установленный менеджер паролей; приложение не хранит историю логинов и пароли. Маршруты API имеют префикс `/api/v1`, Swagger — `/docs`, OpenAPI — `/openapi.json`. PostgreSQL публикуется только на loopback-порту 5432. Kafka `SASL_PLAINTEXT` с тестовыми credentials публикуется только на `127.0.0.1:9092`; при попытке опубликовать dev Kafka на другом интерфейсе брокер откажет в запуске. `backend/.env.example` настроен на браузерный адрес proxy. Для прямого запуска FastAPI без Compose задайте `DATABASE_URL` с `localhost:5432`, `CORS_ORIGINS=http://localhost:5173`, OIDC callback `http://localhost:8000/api/v1/auth/oidc/callback` и перенаправления `http://localhost:5173/` и `/login?error=oidc`. Для Compose используйте callback через proxy. Kafka-профиль для прямого запуска backend описан в [инструкции по безопасности](kafka-security.md). При создании Kafka-подключения приложения указывайте внутренний адрес `kafka:9092`; `localhost` внутри backend-контейнера указывает на него самого.
+Dev proxy доступен по `http://localhost:8080`; frontend, SPA и HMR используют этот адрес. Управляемый агент обращается только к `https://localhost:8443` и доверяет `.dev/agent_ca.pem`; HTTP-маршруты агента закрыты. Для доступа с отдельного тестового хоста настройте `DEV_HTTPS_BIND` на достижимом интерфейсе и сертификат с SAN адреса агента через `WEB_CERTIFICATE_FILE`/`WEB_PRIVATE_KEY_FILE`. Новый сертификат для другого адреса готовьте отдельно, не перезаписывая действующий `.dev`. PostgreSQL и прежний тестовый Kafka listener публикуются только на loopback; агенту Kafka-адрес и credentials не выдаются. При прямом запуске backend задайте отдельный `DATABASE_URL` и Kafka-профиль по [инструкции](kafka-security.md).
 
 Для локальной работы с фронтендом нужна Node.js 20.19.5 (эта же версия используется в `frontend/Dockerfile.dev`). В `frontend/` выполните `npm ci`, затем `npm run typecheck`, `npm run lint`, `npm run format:check`, `npm run test`, `npm run build`. `npm run dev` запускает Vite; штатный браузерный адрес при Compose — proxy на порту 8080. Файлы `node_modules` на хосте и в контейнере разделены. При каждом запуске frontend-контейнер сравнивает хэш `package-lock.json` с установленными зависимостями в своём volume и запускает `npm ci`, если lockfile изменился. После изменения зависимостей выполните `docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build -d frontend`; общие тома PostgreSQL/Kafka удалять не требуется. Правки исходников подхватываются через HMR без пересборки.
 
@@ -74,7 +75,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml exec api python -
 Используйте Linux-хост и закрытый каталог секретов и сертификатов вне репозитория. Для команд ниже нужны `install`, `setfacl` и `getfacl` (пакет `acl` на большинстве дистрибутивов); выполняйте их с правами администратора хоста. Сначала создайте каталоги:
 
 ```shell
-install -d -o root -g root -m 0700 /etc/diploma /etc/diploma/secrets /etc/diploma/tls/web /etc/diploma/tls/kafka
+install -d -o root -g root -m 0700 /etc/diploma /etc/diploma/secrets /etc/diploma/tls/web
 ```
 
 До настройки ACL разместите в этих каталогах файлы из таблицы. Секреты переносите из защищённого хранилища непосредственно в указанные пути с владельцем `root` и режимом `0600`; сертификаты и ключи — из процедуры выпуска вашей организации. Не помещайте содержимое секретов в `.env.production`, историю команд или репозиторий. Команда для генерации **нового** ключа агента не перезапишет существующий файл (`noclobber`); сохраните его в резервной копии вместе с БД. Она требует установленный Python-пакет `cryptography`:
@@ -88,29 +89,26 @@ install -d -o root -g root -m 0700 /etc/diploma /etc/diploma/secrets /etc/diplom
 | `secrets/postgres_password`, `secrets/database_url` | Один пароль PostgreSQL и SQLAlchemy URL с тем же URL-кодированным паролем. |
 | `secrets/oidc_state_secret`, `secrets/oidc_client_secret` | Уникальный state secret не короче 32 случайных байт и client secret IdP; при выключенном OIDC второй файл всё равно требуется Compose. |
 | `secrets/external_secret_key`, `secrets/agent_credentials_key` | Два независимых постоянных ключа Fernet; первый можно сгенерировать командой ниже, второй — командой выше. |
-| `secrets/kafka_admin_password`, `secrets/kafka_reader_password` | Два независимых пароля SCRAM. |
+| `secrets/kafka_admin_password`, `secrets/kafka_reader_password`, `secrets/kafka_ingest_password` | Три независимых пароля SCRAM для администратора, consumer и HTTPS-приёмника. |
 | `tls/web/fullchain.pem`, `tls/web/privkey.pem` | Цепочка сертификата и приватный ключ для `PUBLIC_HOST`. |
-| `tls/kafka/broker.pem`, `tls/kafka/ca.pem` | Цепочка сертификата брокера и незашифрованный ключ PKCS#8 в одном PEM; доверенный CA. SAN брокера включает `kafka` и `KAFKA_PUBLIC_HOST`. |
 
 После размещения всех файлов проверьте их наличие и задайте узкие POSIX ACL. Блок остановится при отсутствующем или пустом файле. Backend, миграция и provisioner работают с UID/GID `10001`; Kafka и `kafka-acls` — с UID `1000`. Nginx читает только смонтированные ему веб-сертификат и ключ как root, PostgreSQL — только свой пароль при начальной инициализации. Compose secrets с `file:` являются bind mounts: `uid/gid/mode` в Compose не отменяет запреты на исходном пути.
 
 ```shell
 set -eu
-for file in /etc/diploma/secrets/postgres_password /etc/diploma/secrets/database_url /etc/diploma/secrets/oidc_state_secret /etc/diploma/secrets/oidc_client_secret /etc/diploma/secrets/external_secret_key /etc/diploma/secrets/agent_credentials_key /etc/diploma/secrets/kafka_admin_password /etc/diploma/secrets/kafka_reader_password /etc/diploma/secrets/wal_reader_password /etc/diploma/secrets/wal_database_url /etc/diploma/tls/web/fullchain.pem /etc/diploma/tls/web/privkey.pem /etc/diploma/tls/kafka/broker.pem /etc/diploma/tls/kafka/ca.pem; do test -s "$file"; done
+for file in /etc/diploma/secrets/postgres_password /etc/diploma/secrets/database_url /etc/diploma/secrets/oidc_state_secret /etc/diploma/secrets/oidc_client_secret /etc/diploma/secrets/external_secret_key /etc/diploma/secrets/agent_credentials_key /etc/diploma/secrets/kafka_admin_password /etc/diploma/secrets/kafka_reader_password /etc/diploma/secrets/kafka_ingest_password /etc/diploma/secrets/wal_reader_password /etc/diploma/secrets/wal_database_url /etc/diploma/tls/web/fullchain.pem /etc/diploma/tls/web/privkey.pem; do test -s "$file"; done
 setfacl -m u:10001:--x /etc/diploma /etc/diploma/secrets
-setfacl -m u:10001:--x /etc/diploma/tls /etc/diploma/tls/kafka
-setfacl -m u:10001:r-- /etc/diploma/secrets/database_url /etc/diploma/secrets/oidc_state_secret /etc/diploma/secrets/oidc_client_secret /etc/diploma/secrets/external_secret_key /etc/diploma/secrets/agent_credentials_key /etc/diploma/secrets/kafka_admin_password /etc/diploma/secrets/wal_reader_password /etc/diploma/secrets/wal_database_url
-setfacl -m u:1000:--x /etc/diploma /etc/diploma/tls /etc/diploma/tls/kafka
+setfacl -m u:10001:r-- /etc/diploma/secrets/database_url /etc/diploma/secrets/oidc_state_secret /etc/diploma/secrets/oidc_client_secret /etc/diploma/secrets/external_secret_key /etc/diploma/secrets/agent_credentials_key /etc/diploma/secrets/kafka_admin_password /etc/diploma/secrets/kafka_ingest_password /etc/diploma/secrets/wal_reader_password /etc/diploma/secrets/wal_database_url
+setfacl -m u:1000:--x /etc/diploma
 setfacl -m u:1000:--x /etc/diploma/secrets
-setfacl -m u:1000:r-- /etc/diploma/tls/kafka/broker.pem /etc/diploma/tls/kafka/ca.pem
-setfacl -m u:1000:r-- /etc/diploma/secrets/kafka_admin_password /etc/diploma/secrets/kafka_reader_password
-setfacl -m u:10001:r-- /etc/diploma/secrets/kafka_reader_password /etc/diploma/tls/kafka/ca.pem
-getfacl -p /etc/diploma/secrets/agent_credentials_key /etc/diploma/secrets/kafka_admin_password /etc/diploma/tls/kafka/broker.pem
+setfacl -m u:1000:r-- /etc/diploma/secrets/kafka_admin_password /etc/diploma/secrets/kafka_reader_password /etc/diploma/secrets/kafka_ingest_password
+setfacl -m u:10001:r-- /etc/diploma/secrets/kafka_reader_password
+getfacl -p /etc/diploma/secrets/agent_credentials_key /etc/diploma/secrets/kafka_admin_password /etc/diploma/secrets/kafka_ingest_password
 ```
 
-Ожидаются ACL чтения ключа агента для `10001`, Kafka admin password для `1000` и `10001`, broker PEM только для `1000`. Убедитесь от имени этих UID, что назначенные файлы читаются, а чужие нет; Nginx и PostgreSQL получают только свои файлы через список `secrets` в Compose. При отказе в чтении проверьте право прохода по всем родительским каталогам и ACL нужного файла; не открывайте доступ всем пользователям.
+Ожидаются ACL чтения ключа агента для `10001`, Kafka admin password для `1000` и `10001`, ingest password для `1000` и `10001`. Для старого TLS-профиля дополнительно проверьте broker PEM и CA, выдайте чтение broker PEM только `1000`, CA — `1000` и `10001`. Убедитесь от имени этих UID, что назначенные файлы читаются, а чужие нет; Nginx и PostgreSQL получают только свои файлы через список `secrets` в Compose.
 
-Образ Apache Kafka работает с UID/GID 1000; только ему предоставьте чтение broker PEM. Генерация Fernet-ключа для **новой** установки внешних подключений:
+Образ Apache Kafka работает с UID/GID 1000. Генерация Fernet-ключа для **новой** установки внешних подключений:
 
 ```shell
 python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'
@@ -120,8 +118,6 @@ python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 
 ```dotenv
 PUBLIC_HOST=events.example.org
-KAFKA_PUBLIC_HOST=kafka.example.org
-KAFKA_BIND_ADDRESS=0.0.0.0
 POSTGRES_PASSWORD_FILE=/etc/diploma/secrets/postgres_password
 DATABASE_URL_FILE=/etc/diploma/secrets/database_url
 OIDC_STATE_SECRET_FILE=/etc/diploma/secrets/oidc_state_secret
@@ -130,10 +126,9 @@ EXTERNAL_SECRET_KEY_FILE=/etc/diploma/secrets/external_secret_key
 AGENT_CREDENTIALS_KEY_FILE=/etc/diploma/secrets/agent_credentials_key
 WEB_CERTIFICATE_FILE=/etc/diploma/tls/web/fullchain.pem
 WEB_PRIVATE_KEY_FILE=/etc/diploma/tls/web/privkey.pem
-KAFKA_BROKER_PEM_FILE=/etc/diploma/tls/kafka/broker.pem
-KAFKA_CA_FILE=/etc/diploma/tls/kafka/ca.pem
 KAFKA_ADMIN_PASSWORD_FILE=/etc/diploma/secrets/kafka_admin_password
 KAFKA_READER_PASSWORD_FILE=/etc/diploma/secrets/kafka_reader_password
+KAFKA_INGEST_PASSWORD_FILE=/etc/diploma/secrets/kafka_ingest_password
 WAL_READER_PASSWORD_FILE=/etc/diploma/secrets/wal_reader_password
 WAL_DATABASE_URL_FILE=/etc/diploma/secrets/wal_database_url
 OIDC_ENABLED=false
@@ -152,15 +147,15 @@ docker compose --env-file .env.production -f docker-compose.yml -f docker-compos
 
 Production proxy собирает React по `frontend/package-lock.json` и обслуживает готовые файлы через HTTPS. Для обновления фронтенда пересоберите и пересоздайте только proxy: `docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml up --build -d proxy`. Проверьте публичный `/login`, локальный вход, обновление защищённой страницы и `/api/v1/health/ready` на том же адресе. Сертификат и ключ берутся из защищённых файлов `WEB_CERTIFICATE_FILE` и `WEB_PRIVATE_KEY_FILE`; остальные секреты также передаются файлами хоста. Development по-прежнему доступен через `http://localhost:8080` и Vite за proxy. Настройка OIDC через интерфейс доступна администратору в разделе «Администрирование».
 
-Наружу публикуются только Nginx 80/443 и TLS-порт Kafka 9094. Порт 80 перенаправляет на HTTPS. Ограничьте 9094 сетями агентов. FastAPI, PostgreSQL и внутренний `SASL_SSL` listener Kafka не публикуются. Веб- и Kafka-сертификаты имеют независимые имена и процедуры продления. После обновления сертификатов перезапустите затронутые службы командой ниже из корня репозитория на Linux-хосте; тома сохраняются:
+В новом production наружу публикуется только HTTPS Nginx на 443. FastAPI, приёмник, PostgreSQL и внутренний Kafka listener не публикуются. При обновлении веб-сертификата перезапустите proxy из корня репозитория; тома сохраняются:
 
 ```shell
-docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml restart proxy kafka
+docker compose --env-file .env.production -f docker-compose.yml -f docker-compose.prod.yml restart proxy
 ```
 
-Ожидается восстановление HTTPS и Kafka TLS. При ошибке проверьте SAN, цепочку CA, права файлов и журналы служб. Ротация секретов описана в [инструкции по TLS](tls.md). Kafka-подключение приложения использует внутренний `kafka:9092`; внешние агенты используют TLS-адрес и 9094.
+Ожидается восстановление HTTPS. При ошибке проверьте SAN, цепочку CA, права файлов и журналы служб. Kafka-подключение приложения использует внутренний `kafka:9092` с SCRAM/ACL.
 
-Учётные записи агентов и индивидуальные ACL создаёт provisioner. Runtime principal приложения читает существующие топики; он не может создавать топики или записывать сообщения. Готовую конфигурацию администратор однократно получает в разделе «Агенты».
+Топики и ACL управляемых агентов создаёт provisioner; `diploma-ingest` пишет только назначенные топики, runtime principal читает их. Администратор выдаёт одноразовый код регистрации, постоянные секреты агент получает по HTTPS.
 
 ## Эксплуатация
 
@@ -187,7 +182,7 @@ docker compose --env-file .env.production -f docker-compose.yml -f docker-compos
 | --- | --- |
 | `/api/v1/health/ready` недоступен | Проверьте `ps` и журналы `migrate`, `postgres`, `api`. Исправьте причину миграции или подключения к БД; не меняйте Alembic revision вручную. |
 | Агент подключается, но событие не появляется | Проверьте статус агента и источника, назначенный топик, нормализатор, страницу «Диагностика» и Kafka metadata. Не создавайте вручную вторую учётную запись с тем же именем. |
-| Kafka возвращает ошибку TLS, SCRAM или ACL | Сверьте внешний listener, CA и SAN сертификата, актуальный одноразово выданный конфиг, затем состояние provisioner и права топика. См. [безопасность Kafka](kafka-security.md). |
+| Kafka возвращает ошибку SCRAM или ACL | Сверьте внутреннее подключение, состояние provisioner и права топика. См. [безопасность Kafka](kafka-security.md). |
 | Внешний источник не читается | Проверьте достижимость адреса из API-контейнера, сертификат и CA, права чтения индексера и состояние источника. После изменения подключения повторно проверьте и включите источник. |
 | OIDC-вход не завершился | Сверьте issuer, публичный HTTPS callback и точное имя хоста, затем проверьте discovery и пробный вход в «Администрировании». Используйте резервный локальный вход администратора. |
 

@@ -15,20 +15,21 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from ...adapters.replication_slot import PostgreSQLReplicationSlotAdapter
 from ...kafka import (
+    MAX_INGEST_RECORD_BYTES,
+    MAX_MANAGED_KAFKA_BYTES,
     KafkaAssignment,
     KafkaConnectionConfig,
     KafkaConsumer,
     KafkaConsumerError,
     KafkaConsumerFactory,
     KafkaMessage,
-    MAX_INGEST_RECORD_BYTES,
     KafkaMetadataClient,
     KafkaMetadataError,
     KafkaPartition,
     KafkaRevocation,
 )
 from ...repositories.protocols.consumers import ConsumerSourceConfig
-from ...repositories.protocols.processing import KafkaCoordinates
+from ...repositories.protocols.processing import AgentDeliveryIdentity, KafkaCoordinates
 from ...repositories.sqlalchemy import SqlAlchemyUnitOfWork
 from ...repositories.sqlalchemy.capture import SqlAlchemyCaptureStateRepository
 from ...repositories.sqlalchemy.consumers import (
@@ -36,13 +37,13 @@ from ...repositories.sqlalchemy.consumers import (
     SqlAlchemyConsumerStateRepository,
 )
 from ...repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
-from ..protocols.processing import DurableProcessingService, ProcessMessageResult, ProcessingInput
+from ..protocols.processing import DurableProcessingService, ProcessingInput, ProcessMessageResult
 from .consumer_evidence import ConsumerEvidenceService
 from .ingest_timing import IngestTiming, span
 from .processing import (
-    DurableProcessingServiceImpl,
     MAX_PROCESSING_BATCH,
     MAX_PROCESSING_BATCH_BYTES,
+    DurableProcessingServiceImpl,
     ProcessingConfigurationError,
     ProcessingStorageError,
     ProcessingSystemError,
@@ -59,6 +60,44 @@ _FAST_SOURCE_BYTES = 8 * 1024 * 1024
 _FAST_BATCH_WAIT_SECONDS = 0.5
 _FAST_POLL_SECONDS = 0.01
 _FAST_SPARSE_SEEK_SECONDS = 10.0
+
+
+def _bounded_message(message: KafkaMessage) -> KafkaMessage:
+    managed = any(key == "diploma-agent-id" for key, _ in message.headers)
+    limit = MAX_MANAGED_KAFKA_BYTES if managed else MAX_INGEST_RECORD_BYTES
+    if message.value is not None and len(message.value) > limit:
+        return replace(message, value=b"", rejected_size=len(message.value))
+    return message
+
+
+def _managed_metadata(message: KafkaMessage, source_id: UUID
+                      ) -> tuple[AgentDeliveryIdentity | None, int | None]:
+    values: dict[str, bytes | None] = {}
+    for key, value in message.headers:
+        if key.startswith("diploma-"):
+            if key in values:
+                raise ProcessingSystemError("duplicate_agent_metadata")
+            values[key] = value
+    if not values:
+        return None, message.rejected_size
+    required = {"diploma-agent-id", "diploma-source-id", "diploma-delivery-id"}
+    if not required.issubset(values) or set(values) - required - {"diploma-payload-too-large"}:
+        raise ProcessingSystemError("invalid_agent_metadata")
+    try:
+        identity = AgentDeliveryIdentity(
+            UUID((values["diploma-agent-id"] or b"").decode("ascii")),
+            UUID((values["diploma-source-id"] or b"").decode("ascii")),
+            UUID((values["diploma-delivery-id"] or b"").decode("ascii")),
+        )
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ProcessingSystemError("invalid_agent_metadata") from error
+    if identity.source_id != source_id:
+        raise ProcessingSystemError("agent_source_mismatch")
+    marker = values.get("diploma-payload-too-large")
+    if marker not in (None, b"1"):
+        raise ProcessingSystemError("invalid_agent_metadata")
+    return identity, (MAX_INGEST_RECORD_BYTES + 1 if marker == b"1"
+                      else message.rejected_size)
 
 
 @dataclass
@@ -604,19 +643,21 @@ class _SourceWorker:
     def _process_batch(
         self, messages: tuple[KafkaMessage, ...], config: ConsumerSourceConfig
     ) -> tuple[ProcessMessageResult, ...]:
-        with _PROCESSING_SLOTS:
-            with self.session_factory() as session:
-                service: DurableProcessingService = DurableProcessingServiceImpl(
-                    SqlAlchemyProcessingRepository(session),
-                    SqlAlchemyUnitOfWork(session),
-                    self.engine,
-                    capture_guard=CaptureGuard(
-                        SqlAlchemyCaptureStateRepository(session),
-                        PostgreSQLReplicationSlotAdapter(session),
-                    ),
-                    timing=self.timing,
-                )
-                records = tuple(ProcessingInput(
+        with _PROCESSING_SLOTS, self.session_factory() as session:
+            service: DurableProcessingService = DurableProcessingServiceImpl(
+                SqlAlchemyProcessingRepository(session),
+                SqlAlchemyUnitOfWork(session),
+                self.engine,
+                capture_guard=CaptureGuard(
+                    SqlAlchemyCaptureStateRepository(session),
+                    PostgreSQLReplicationSlotAdapter(session),
+                ),
+                timing=self.timing,
+            )
+            records = []
+            for message in messages:
+                delivery, rejected_size = _managed_metadata(message, config.source_id)
+                records.append(ProcessingInput(
                     KafkaCoordinates(
                         connection_id=config.connection_id,
                         topic=message.topic,
@@ -624,18 +665,17 @@ class _SourceWorker:
                         offset=message.offset,
                         kafka_topic_identity=config.kafka_topic_identity,
                     ),
-                    message.value,
-                    message.received_at,
-                    message.rejected_size,
-                ) for message in messages)
-                with span(self.timing, "process_batch_total"):
-                    if (len(records) == 1 and
-                            len(records[0].payload or b"") > MAX_PROCESSING_BATCH_BYTES):
-                        item = records[0]
-                        return (service.process(config.source_id, item.coordinates,
-                                                item.payload, item.received_at,
-                                                item.rejected_size),)
-                    return service.process_batch(config.source_id, records)
+                    message.value, message.received_at, rejected_size, delivery,
+                ))
+            records = tuple(records)
+            with span(self.timing, "process_batch_total"):
+                if (len(records) == 1 and
+                        len(records[0].payload or b"") > MAX_PROCESSING_BATCH_BYTES):
+                    item = records[0]
+                    return (service.process(config.source_id, item.coordinates,
+                                            item.payload, item.received_at,
+                                            item.rejected_size, item.delivery),)
+                return service.process_batch(config.source_id, records)
 
     def _fast_pause(self, partition: int, offset: int) -> None:
         if partition in self.fast_paused:
@@ -703,8 +743,7 @@ class _SourceWorker:
             self._set_state("retrying", kafka_consumer_reason("pause", error))
 
     def _buffer_message(self, message: KafkaMessage) -> None:
-        if message.value is not None and len(message.value) > MAX_INGEST_RECORD_BYTES:
-            message = replace(message, value=b"", rejected_size=len(message.value))
+        message = _bounded_message(message)
         partition = message.partition
         if partition in self.stopped_partitions or partition in self.buffer_reseek:
             return
@@ -717,8 +756,7 @@ class _SourceWorker:
         messages[message.offset] = message
 
     def _fast_message(self, message: KafkaMessage) -> None:
-        if message.value is not None and len(message.value) > MAX_INGEST_RECORD_BYTES:
-            message = replace(message, value=b"", rejected_size=len(message.value))
+        message = _bounded_message(message)
         partition = message.partition
         if partition in self.stopped_partitions or partition in self.fast_retry_due:
             return
@@ -843,7 +881,7 @@ class _SourceWorker:
                     reason = "processing_not_durable"
                 self._fast_fail(partition, flight.messages[0], reason)
                 continue
-            except Exception:  # noqa: BLE001 -- unknown DB outcome must be retried.
+            except Exception:  # Unknown DB outcome must be retried.
                 LOGGER.exception("kafka_batch_processing_failed", extra={"source_id": str(self.config.source_id)})
                 self._fast_fail(partition, flight.messages[0], "processing_not_durable")
                 continue
@@ -948,8 +986,8 @@ class _SourceWorker:
         for flight in self.fast_flights.values():
             try:
                 flight.future.result()
-            except Exception:  # noqa: BLE001 -- durable repeats are resolved by the next assignment.
-                pass
+            except Exception:
+                LOGGER.exception("kafka_batch_processing_reset_failed", extra={"source_id": str(self.config.source_id)})
         self.fast_flights.clear()
         self.fast_queues.clear()
         self.fast_first_seen.clear()
@@ -964,8 +1002,7 @@ class _SourceWorker:
             self.fast_executor = None
 
     def _handle_message(self, message: KafkaMessage) -> None:
-        if message.value is not None and len(message.value) > MAX_INGEST_RECORD_BYTES:
-            message = replace(message, value=b"", rejected_size=len(message.value))
+        message = _bounded_message(message)
         if self.fast_mode:
             self._fast_message(message)
             return
@@ -1135,6 +1172,7 @@ class _SourceWorker:
     def _process(self, message: KafkaMessage) -> None:
         assert self.consumer is not None
         try:
+            delivery, rejected_size = _managed_metadata(message, self.config.source_id)
             with self.session_factory() as session:
                 service: DurableProcessingService = DurableProcessingServiceImpl(
                     SqlAlchemyProcessingRepository(session),
@@ -1156,7 +1194,8 @@ class _SourceWorker:
                         ),
                         payload=message.value,
                         received_at=message.received_at,
-                        rejected_size=message.rejected_size,
+                        rejected_size=rejected_size,
+                        delivery=delivery,
                     )
             if result.outcome not in {
                 "stored_complete",

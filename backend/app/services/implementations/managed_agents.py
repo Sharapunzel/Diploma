@@ -1,0 +1,720 @@
+"""Server-owned control state for installed HTTPS agents and their inputs."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import re
+import secrets
+from datetime import UTC, datetime, timedelta
+from pathlib import PurePosixPath, PureWindowsPath
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+
+from ...agent_credentials import decrypt_pending, encrypt_pending
+from ...config import settings as app_settings
+from ...core.errors import DomainError
+from ...managed_identity import (
+    INTERNAL_BOOTSTRAP,
+    INTERNAL_CONNECTION_ID,
+    INTERNAL_CONNECTION_NAME,
+    INTERNAL_PROTOCOL,
+)
+from ...models import (
+    KafkaConnection,
+    ManagedAgent,
+    ManagedCommand,
+    ManagedInput,
+    ManagedSample,
+    ManagedTopic,
+    Source,
+)
+from ...repositories.protocols.managed_agents import (
+    ManagedAgentRepository,
+    ManagedConnectionConflict,
+)
+from .connections import executable_rule
+
+UNIT = re.compile(r"[A-Za-z0-9_.@:-]+\.(?:service|scope|socket|timer)\Z")
+CHANNEL = re.compile(r"[A-Za-z0-9_. /-]+\Z")
+
+
+def _digest(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def _fail(code: str, status: int = 409) -> None:
+    raise DomainError(code, code.replace("_", " "), status)
+
+
+def validate_input_settings(settings: dict, os_kind: str) -> dict:
+    if not isinstance(settings, dict) or set(settings) - {
+        "kind", "selector", "read_from_head", "refresh_interval", "rotate_wait", "interval_sec"
+    }:
+        _fail("invalid_input_settings", 422)
+    kind, selector = settings.get("kind"), settings.get("selector")
+    windows = os_kind == "windows"
+    if (kind not in {"file", "glob", "journald", "winevtlog"}
+            or not isinstance(selector, str) or not selector.strip()
+            or len(selector) > 1024 or any(ord(char) < 32 for char in selector)):
+        _fail("invalid_input_settings", 422)
+    if kind in {"file", "glob"}:
+        path = PureWindowsPath(selector) if windows else PurePosixPath(selector)
+        wildcards = "*?[]"
+        if (not path.is_absolute() or (kind == "file" and any(c in selector for c in wildcards))
+                or (kind == "glob" and "*" not in selector and
+                    not (not windows and any(c in selector for c in "?[]")))
+                or (windows and kind == "glob" and any(c in selector for c in "?[]"))):
+            _fail("invalid_input_selector", 422)
+        refresh = settings.get("refresh_interval", 1)
+        rotate = settings.get("rotate_wait", 5)
+        if (type(refresh) is not int or not 1 <= refresh <= 60
+                or type(rotate) is not int or not 5 <= rotate <= 120
+                or "interval_sec" in settings):
+            _fail("invalid_input_settings", 422)
+        result = {"kind": kind, "selector": selector,
+                  "read_from_head": settings.get("read_from_head", True),
+                  "refresh_interval": refresh, "rotate_wait": rotate}
+    elif kind == "journald":
+        if windows or not UNIT.fullmatch(selector) or any(
+                key in settings for key in ("refresh_interval", "rotate_wait", "interval_sec")):
+            _fail("invalid_input_settings", 422)
+        result = {"kind": kind, "selector": selector,
+                  "read_from_head": settings.get("read_from_head", True)}
+    else:
+        interval = settings.get("interval_sec", 1)
+        if (not windows or not CHANNEL.fullmatch(selector) or type(interval) is not int
+                or not 1 <= interval <= 60 or any(
+                    key in settings for key in ("refresh_interval", "rotate_wait"))):
+            _fail("invalid_input_settings", 422)
+        result = {"kind": kind, "selector": selector,
+                  "read_from_head": settings.get("read_from_head", True),
+                  "interval_sec": interval}
+    if type(result["read_from_head"]) is not bool:
+        _fail("invalid_input_settings", 422)
+    return result
+
+
+class ManagedAgentService:
+    def __init__(self, repository: ManagedAgentRepository):
+        self.repository = repository
+
+    def _agent(self, agent_id: UUID, *, lock: bool = False) -> ManagedAgent:
+        agent = self.repository.agent(agent_id, lock=lock)
+        if agent is None:
+            _fail("agent_not_found", 404)
+        return agent
+
+    def _input(self, input_id: UUID, *, lock: bool = False) -> ManagedInput:
+        entry = self.repository.input(input_id, lock=lock)
+        if entry is None:
+            _fail("input_not_found", 404)
+        return entry
+
+    def _agent_and_input(self, input_id: UUID) -> tuple[ManagedAgent, ManagedInput]:
+        # Control reports lock the agent before the input. All command paths
+        # use the same order so a concurrent report cannot form a lock cycle.
+        agent_id = self._input(input_id).agent_id
+        agent = self._agent(agent_id, lock=True)
+        entry = self._input(input_id, lock=True)
+        if entry.agent_id != agent.id:
+            _fail("input_agent_changed")
+        return agent, entry
+
+    def list_agents(self) -> list[ManagedAgent]:
+        return self.repository.agents()
+
+    def agent_inputs(self, agent_id: UUID) -> tuple[ManagedAgent, list[ManagedInput]]:
+        agent = self._agent(agent_id)
+        entries = self.repository.inputs(agent_id)
+        return agent, entries
+
+    def rename_agent(self, agent_id: UUID, name: str) -> ManagedAgent:
+        if not name.strip() or len(name) > 120:
+            _fail("invalid_agent_name", 422)
+        agent = self._agent(agent_id, lock=True)
+        if agent.revoked_at is not None:
+            _fail("agent_revoked")
+        agent.name = name.strip()
+        self.repository.commit()
+        return agent
+
+    def update_endpoint(self, agent_id: UUID, server: str,
+                        ca_pem: str | None) -> ManagedAgent:
+        if not isinstance(server, str) or len(server) > 256 or any(
+                ord(char) < 33 for char in server):
+            _fail("invalid_agent_endpoint", 422)
+        try:
+            url = urlsplit(server)
+            port = url.port
+            valid = (url.scheme == "https" and url.hostname is not None
+                     and url.username is None and url.password is None
+                     and url.path in {"", "/"} and not url.query and not url.fragment
+                     and (port is None or 1 <= port <= 65535))
+        except ValueError:
+            _fail("invalid_agent_endpoint", 422)
+        if not valid:
+            _fail("invalid_agent_endpoint", 422)
+        fingerprint = None
+        if ca_pem is not None:
+            if not isinstance(ca_pem, str) or not 1 <= len(ca_pem) <= 32768:
+                _fail("invalid_agent_ca", 422)
+            try:
+                certificate = x509.load_pem_x509_certificate(ca_pem.encode("ascii"))
+            except (ValueError, UnicodeEncodeError):
+                _fail("invalid_agent_ca", 422)
+            fingerprint = certificate.fingerprint(hashes.SHA256()).hex()
+        agent = self._agent(agent_id, lock=True)
+        if agent.revoked_at is not None or not agent.control_secret_hash:
+            _fail("agent_not_registered")
+        desired = {"server": server.rstrip("/"), "ca_sha256": fingerprint}
+        self._command(agent, "update_endpoint", {**desired, "ca_pem": ca_pem})
+        agent.desired_settings = desired
+        self.repository.commit()
+        return agent
+
+    def input_samples(self, input_id: UUID) -> tuple[ManagedInput, list[ManagedSample]]:
+        entry = self._input(input_id)
+        if entry.sample_run_id is None:
+            return entry, []
+        samples = self.repository.samples(input_id, entry.draft_id, entry.sample_run_id)
+        return entry, samples
+
+    def create_agent(self, name: str, os_kind: str) -> dict:
+        if not name.strip() or len(name) > 120 or os_kind not in {"linux", "windows"}:
+            _fail("invalid_agent", 422)
+        connection = self.repository.connection(INTERNAL_CONNECTION_ID, lock=True)
+        if connection is None:
+            if self.repository.internal_connection_name_taken():
+                _fail("managed_connection_name_conflict")
+            connection = KafkaConnection(id=INTERNAL_CONNECTION_ID,
+                                         name=INTERNAL_CONNECTION_NAME,
+                                         bootstrap_servers=list(INTERNAL_BOOTSTRAP),
+                                         security_protocol=INTERNAL_PROTOCOL,
+                                         extra_config={})
+            try:
+                self.repository.add_internal_connection(connection)
+            except ManagedConnectionConflict as error:
+                raise DomainError("managed_connection_conflict",
+                                  "Managed Kafka connection conflicts with existing data", 409) from error
+        if (connection.name != INTERNAL_CONNECTION_NAME
+                or tuple(connection.bootstrap_servers) != INTERNAL_BOOTSTRAP
+                or connection.security_protocol != INTERNAL_PROTOCOL
+                or connection.extra_config != {}):
+            _fail("managed_connection_configuration_invalid")
+        code = secrets.token_urlsafe(32)
+        agent = ManagedAgent(id=uuid4(), name=name.strip(), os_kind=os_kind,
+                             connection_id=connection.id, registration_code_hash=_digest(code),
+                             registration_expires_at=datetime.now(UTC) + timedelta(minutes=15),
+                             desired_settings={}, applied_settings={}, observations={})
+        self.repository.add(agent)
+        self.repository.add(ManagedTopic(id=uuid4(), agent_id=agent.id,
+                                      name=f"managed.sample.{agent.id.hex}", state="pending"))
+        self.repository.commit()
+        return {"agent_id": str(agent.id), "registration_code": code,
+                "expires_at": agent.registration_expires_at.isoformat()}
+
+    def enroll(self, code: str, *, verifier: str | None = None,
+               host_name: str | None = None,
+               os_kind: str | None = None) -> dict:
+        if (not code or len(code) > 256 or not isinstance(verifier, str)
+                or not 32 <= len(verifier) <= 256):
+            _fail("registration_rejected", 401)
+        agent = self.repository.agent_by_registration(_digest(code))
+        if (agent is None or agent.revoked_at is not None
+                or (os_kind is not None and agent.os_kind != os_kind)):
+            _fail("registration_rejected", 401)
+        if agent.registration_consumed_at is None:
+            if (agent.registration_expires_at is None or
+                    agent.registration_expires_at < datetime.now(UTC)):
+                _fail("registration_rejected", 401)
+            agent.registration_verifier_hash = _digest(verifier)
+            agent.registration_consumed_at = datetime.now(UTC)
+        elif (agent.registration_verifier_hash is None or
+              not hmac.compare_digest(agent.registration_verifier_hash,
+                                      _digest(verifier))):
+            _fail("registration_rejected", 401)
+        control = secrets.token_urlsafe(48)
+        ingest = secrets.token_urlsafe(48)
+        agent.control_secret_hash = _digest(control)
+        agent.ingest_secret_hash = _digest(ingest)
+        agent.host_name = host_name[:120] if host_name else None
+        agent.last_seen_at = datetime.now(UTC)
+        self.repository.commit()
+        return {"protocol_version": "agent_control_v1", "agent_id": str(agent.id),
+                "control_secret": control, "ingest_secret": ingest, "revision": 0}
+
+    @staticmethod
+    def _finalize_enrollment(agent: ManagedAgent) -> None:
+        agent.registration_code_hash = None
+        agent.registration_verifier_hash = None
+        agent.registration_expires_at = None
+        agent.registration_consumed_at = None
+
+    def authenticate(self, agent_id: UUID, secret: str, *, kind: str = "control"
+                     ) -> ManagedAgent:
+        agent = self._agent(agent_id, lock=True)
+        expected = agent.control_secret_hash if kind == "control" else agent.ingest_secret_hash
+        pending = (agent.pending_control_secret_hash if kind == "control"
+                   else agent.pending_ingest_secret_hash)
+        if (agent.revoked_at is not None or not expected
+                or not (hmac.compare_digest(expected, _digest(secret)) or
+                        pending and hmac.compare_digest(pending, _digest(secret)))):
+            _fail("agent_authentication_failed", 401)
+        return agent
+
+    def rotate_secret(self, agent_id: UUID, kind: str) -> UUID:
+        if kind not in {"control_secret", "ingest_secret"}:
+            _fail("invalid_credential_kind", 422)
+        agent = self._agent(agent_id, lock=True)
+        if agent.revoked_at is not None or not agent.control_secret_hash:
+            _fail("agent_not_registered")
+        key_file = app_settings.agent_credentials_key_file
+        if key_file is None or not key_file.is_file():
+            _fail("credential_encryption_unavailable", 503)
+        value = secrets.token_urlsafe(48)
+        command = self._command(agent, "replace_credentials", {
+            "encrypted_secret": encrypt_pending(key_file, kind, value),
+            "kind": kind,
+        })
+        if kind == "control_secret":
+            agent.pending_control_secret_hash = _digest(value)
+        else:
+            agent.pending_ingest_secret_hash = _digest(value)
+        self.repository.commit()
+        return command.id
+
+    def _command(self, agent: ManagedAgent, kind: str, payload: dict,
+                 entry: ManagedInput | None = None, *, queue_after_pending: bool = False) -> ManagedCommand:
+        pending = self.repository.commands(
+            agent.id, states=("pending", "accepted", "waiting"))
+        if pending and not queue_after_pending:
+            _fail("agent_command_pending")
+        command = ManagedCommand(id=uuid4(), agent_id=agent.id,
+                                 input_id=entry.id if entry else None,
+                                 revision=agent.desired_revision + 1,
+                                 kind=kind, payload=payload, state="pending")
+        agent.desired_revision = command.revision
+        self.repository.add(command)
+        return command
+
+    def create_input(self, agent_id: UUID, settings: dict) -> ManagedInput:
+        agent = self._agent(agent_id, lock=True)
+        if agent.revoked_at is not None:
+            _fail("agent_revoked")
+        if not agent.control_secret_hash:
+            _fail("agent_not_registered")
+        normalized = validate_input_settings(settings, agent.os_kind or "")
+        entry = ManagedInput(id=uuid4(), agent_id=agent.id, draft_id=uuid4(),
+                             desired_settings=normalized, applied_settings={},
+                             desired_revision=1, state="draft")
+        self.repository.add(entry)
+        if agent.control_secret_hash:
+            self._command(agent, "prepare_source", {
+                "source_id": str(entry.id), "input_id": str(entry.id),
+                "settings": normalized,
+            }, entry)
+        self.repository.commit()
+        return entry
+
+    def update_input(self, input_id: UUID, settings: dict) -> ManagedInput:
+        agent, entry = self._agent_and_input(input_id)
+        if entry.first_started_at is not None or entry.state not in {"draft", "prepared"}:
+            _fail("input_immutable")
+        normalized = validate_input_settings(settings, agent.os_kind or "")
+        self._command(agent, "prepare_source", {
+            "source_id": str(entry.id), "input_id": str(entry.id),
+            "settings": normalized,
+        }, entry)
+        entry.desired_settings = normalized
+        entry.desired_revision += 1
+        entry.draft_id = uuid4()
+        entry.sample_run_id = None
+        entry.sample_ready = False
+        entry.state = "draft"
+        self.repository.delete_samples(entry.id)
+        self.repository.commit()
+        return entry
+
+    def sample(self, input_id: UUID) -> UUID:
+        agent, entry = self._agent_and_input(input_id)
+        if entry.first_started_at is not None or entry.state != "prepared":
+            _fail("input_not_prepared")
+        if not self.repository.sample_topic_ready(agent.id):
+            _fail("sample_topic_unavailable", 503)
+        run_id = uuid4()
+        self._command(agent, "sample_source", {
+            "source_id": str(entry.id), "input_id": str(entry.id),
+            "draft_id": str(entry.draft_id), "sample_run_id": str(run_id),
+        }, entry)
+        entry.sample_run_id = run_id
+        entry.sample_ready = False
+        self.repository.delete_samples(entry.id)
+        self.repository.commit()
+        return run_id
+
+    def activate(self, input_id: UUID, name: str, normalizer_id: UUID,
+                 description: str | None = None) -> Source:
+        agent, entry = self._agent_and_input(input_id)
+        if (entry.first_started_at is not None or entry.state != "prepared" or not entry.sample_ready
+                or not name.strip() or len(name) > 120):
+            _fail("source_draft_incomplete")
+        normalizer = self.repository.normalizer(normalizer_id, lock=True)
+        if normalizer is None or self.repository.normalizer_in_use(
+                normalizer_id, entry.source_id):
+            _fail("normalizer_unavailable")
+        if entry.source_id is not None:
+            source = self.repository.source(entry.source_id, lock=True)
+            topic = self.repository.topic_by_source(entry.source_id, lock=True)
+            if (source is None or topic is None or topic.state != "ready"
+                    or source.is_enabled or source.is_archived):
+                _fail("source_retry_unavailable")
+            source.name = name.strip()
+            source.description = description
+            source.normalizer_id = normalizer_id
+            entry.state = "provisioning"
+            self.repository.commit()
+            return source
+        source_id = uuid4()
+        source = Source(id=source_id, name=name.strip(), description=description,
+                        source_type="kafka",
+                        connection_id=agent.connection_id, normalizer_id=normalizer_id,
+                        topic_name=f"managed.work.{source_id.hex}", is_enabled=False,
+                        is_archived=False)
+        self.repository.add(source)
+        self.repository.flush()
+        entry.source_id = source_id
+        entry.state = "provisioning"
+        self.repository.add(ManagedTopic(id=uuid4(), agent_id=agent.id,
+                                      source_id=source_id, name=source.topic_name,
+                                      state="pending"))
+        self.repository.commit()
+        return source
+
+    def source_details(self, input_id: UUID) -> tuple[ManagedInput, Source]:
+        entry = self._input(input_id)
+        source = self.repository.source(entry.source_id) if entry.source_id else None
+        if source is None or source.is_archived:
+            _fail("managed_source_not_found", 404)
+        return entry, source
+
+    def update_source(self, input_id: UUID, values: dict) -> tuple[ManagedInput, Source]:
+        _, entry = self._agent_and_input(input_id)
+        source = self.repository.source(entry.source_id, lock=True) \
+            if entry.source_id else None
+        if source is None or source.is_archived:
+            _fail("managed_source_not_found", 404)
+        if "name" in values:
+            name = values["name"]
+            if not isinstance(name, str) or not name.strip() or len(name) > 120:
+                _fail("invalid_source_name", 422)
+            source.name = name.strip()
+        if "description" in values:
+            description = values["description"]
+            if description is not None and (not isinstance(description, str)
+                                            or len(description) > 2000):
+                _fail("invalid_source_description", 422)
+            source.description = description
+        self.repository.commit()
+        return entry, source
+
+    def set_source_normalizer(self, input_id: UUID,
+                              normalizer_id: UUID | None) -> tuple[ManagedInput, Source]:
+        _, entry = self._agent_and_input(input_id)
+        if entry.state not in {"paused", "paused_with_gap"}:
+            _fail("source_not_drained")
+        source = self.repository.source(entry.source_id, lock=True) \
+            if entry.source_id else None
+        if source is None or source.is_archived or source.is_enabled:
+            _fail("managed_source_not_found", 404)
+        if normalizer_id is not None:
+            normalizer = self.repository.normalizer(normalizer_id, lock=True)
+            if normalizer is None or not executable_rule(normalizer.rule):
+                _fail("normalizer_unavailable")
+            if self.repository.normalizer_in_use(normalizer_id, source.id):
+                _fail("normalizer_unavailable")
+        source.normalizer_id = normalizer_id
+        self.repository.commit()
+        return entry, source
+
+    def stop_input(self, input_id: UUID) -> ManagedInput:
+        agent, entry = self._agent_and_input(input_id)
+        if entry.state != "active" or entry.source_id is None:
+            _fail("source_not_active")
+        self._command(agent, "stop_source", {"source_id": str(entry.id)}, entry)
+        entry.state = "stopping"
+        self.repository.commit()
+        return entry
+
+    def resume_input(self, input_id: UUID) -> ManagedInput:
+        agent, entry = self._agent_and_input(input_id)
+        if entry.state not in {"paused", "paused_with_gap"} or entry.source_id is None:
+            _fail("source_not_paused")
+        source = self.repository.source(entry.source_id, lock=True)
+        normalizer = self.repository.normalizer(source.normalizer_id, lock=True) \
+            if source is not None and source.normalizer_id is not None else None
+        if normalizer is None or not executable_rule(normalizer.rule):
+            _fail("source_normalizer_unavailable")
+        source.is_enabled = True
+        self._command(agent, "resume_source", {"source_id": str(entry.id)}, entry)
+        entry.state = "resuming"
+        self.repository.commit()
+        return entry
+
+    def remove_input(self, input_id: UUID) -> ManagedInput:
+        agent, entry = self._agent_and_input(input_id)
+        if entry.state not in {"paused", "paused_with_gap"}:
+            _fail("source_not_drained")
+        self._command(agent, "remove_source", {"source_id": str(entry.id)}, entry)
+        entry.state = "removing"
+        self.repository.commit()
+        return entry
+
+    def cancel_input(self, input_id: UUID) -> ManagedInput:
+        entry = self._input(input_id, lock=True)
+        if entry.source_id is not None or entry.first_started_at is not None or entry.state not in {
+                "draft", "prepared", "cancelled"}:
+            _fail("input_not_cancellable")
+        entry.state = "cancelled"
+        entry.sample_run_id = None
+        entry.sample_ready = False
+        self.repository.delete_samples(entry.id)
+        self.repository.commit()
+        return entry
+
+    def _stop_agent(self, agent_id: UUID, *, revoke: bool) -> dict:
+        agent = self._agent(agent_id, lock=True)
+        if revoke and agent.revoked_at is not None:
+            return {"source_ids": [], "status": "revoked"}
+        if revoke:
+            agent.revoke_pending = True
+        entries = self.repository.inputs(
+            agent_id, states=("active", "activating", "provisioning", "resuming",
+                              "stopping", "draining"), source_required=True,
+            order_by_id=True, lock=True)
+        sources = [entry.source_id for entry in entries]
+        pending_stop = next(iter(self.repository.commands(
+            agent_id, states=("pending", "accepted", "waiting"),
+            kind="stop_all_sources")), None)
+        need_stop = any(entry.state in {"active", "activating", "provisioning", "resuming", "stopping"}
+                        for entry in entries)
+        if need_stop:
+            if pending_stop is None:
+                self._command(agent, "stop_all_sources", {"revoke_after_stop": revoke},
+                              queue_after_pending=True)
+            elif revoke:
+                pending_stop.payload = {**pending_stop.payload, "revoke_after_stop": True}
+            for entry in entries:
+                if entry.state in {"active", "activating", "provisioning", "resuming"}:
+                    entry.state = "stopping"
+            self.repository.commit()
+            return {"source_ids": sources, "status": "stopping"}
+        if entries:
+            if revoke:
+                self.repository.commit()
+            return {"source_ids": sources, "status": "draining"}
+        if not revoke:
+            return {"source_ids": [], "status": "already_stopped"}
+        self._revoke_stopped(agent)
+        self.repository.commit()
+        return {"source_ids": [], "status": "revoked"}
+
+    def stop_agent(self, agent_id: UUID) -> dict:
+        return self._stop_agent(agent_id, revoke=False)
+
+    def revoke_agent(self, agent_id: UUID) -> dict:
+        return self._stop_agent(agent_id, revoke=True)
+
+    def _revoke_stopped(self, agent: ManagedAgent) -> None:
+        agent.revoked_at = datetime.now(UTC)
+        agent.revoke_pending = False
+        agent.control_secret_hash = None
+        agent.ingest_secret_hash = None
+        agent.pending_control_secret_hash = None
+        agent.pending_ingest_secret_hash = None
+        releasable = {entry.source_id for entry in self.repository.inputs(
+            agent.id, states=("paused", "paused_with_gap", "removed")) if entry.source_id}
+        for topic in self.repository.topics_for_agent(agent.id):
+            if topic.source_id is None or topic.source_id in releasable:
+                topic.state = "removing"
+
+    def poll(self, agent: ManagedAgent, revision: int) -> dict:
+        if revision > agent.desired_revision:
+            _fail("agent_revision_invalid")
+        self._finalize_enrollment(agent)
+        pending = next(iter(self.repository.commands(
+            agent.id, states=("pending", "accepted", "waiting"))), None)
+        if pending is None:
+            cancelled = self.repository.first_input(agent.id, "cancelled", lock=True)
+            if cancelled is not None:
+                pending = self._command(agent, "remove_source", {
+                    "source_id": str(cancelled.id),
+                }, cancelled)
+                cancelled.state = "removing"
+                self.repository.commit()
+        if pending is None:
+            entry = self.repository.ready_provisioning_input(agent.id)
+            if entry is not None:
+                source = self.repository.source(entry.source_id)
+                source.is_enabled = True
+                pending = self._command(agent, "activate_source", {
+                    "source_id": str(entry.id), "input_id": str(entry.id),
+                    "server_source_id": str(entry.source_id),
+                }, entry)
+                entry.state = "activating"
+                self.repository.commit()
+        agent.last_seen_at = datetime.now(UTC)
+        self.repository.commit()
+        if pending is None:
+            return {"protocol_version": "agent_control_v1", "command": None}
+        payload = dict(pending.payload)
+        if pending.kind == "replace_credentials":
+            key_file = app_settings.agent_credentials_key_file
+            if key_file is None or not key_file.is_file():
+                _fail("credential_encryption_unavailable", 503)
+            kind, value = decrypt_pending(key_file, payload.pop("encrypted_secret"))
+            if kind != payload.pop("kind") or kind not in {"control_secret", "ingest_secret"}:
+                _fail("credential_encryption_unavailable", 503)
+            payload = {"credentials": {kind: value}}
+        return {"protocol_version": "agent_control_v1", "command": {
+            "command_id": str(pending.id), "agent_id": str(agent.id),
+            "expected_revision": pending.revision - 1,
+            "revision": pending.revision, "type": pending.kind, **payload,
+        }}
+
+    def report(self, agent: ManagedAgent, body: dict) -> dict:
+        seq = body.get("report_seq")
+        if type(seq) is not int or seq <= 0:
+            _fail("report_sequence_invalid", 422)
+        if seq <= agent.report_seq:
+            return {"protocol_version": "agent_control_v1", "report_seq": seq}
+        self._finalize_enrollment(agent)
+        if seq != agent.report_seq + 1:
+            _fail("report_sequence_gap")
+        command_id = body.get("command_id")
+        status = body.get("status")
+        if status not in {"accepted", "waiting", "applied", "failed", "observation"}:
+            _fail("report_status_invalid", 422)
+        try:
+            command = self.repository.command(UUID(command_id)) if command_id else None
+        except ValueError:
+            _fail("command_not_found", 404)
+        if command_id and (command is None or command.agent_id != agent.id):
+            _fail("command_not_found", 404)
+        if command is not None and command.state in {"applied", "failed", "superseded"}:
+            _fail("command_already_terminal")
+        if command is not None and body.get("revision") != (
+                command.revision if status in {"applied", "failed"}
+                else command.revision - 1):
+            _fail("report_revision_invalid")
+        if command is not None and status in {"accepted", "waiting", "applied", "failed"}:
+            command.state = status
+            command.outcome = body.get("outcome") if isinstance(body.get("outcome"), dict) else {}
+            if status in {"applied", "failed"}:
+                agent.terminal_revision = command.revision
+                if command.kind == "replace_credentials":
+                    kind = command.payload.get("kind")
+                    if kind == "control_secret":
+                        if status == "applied":
+                            agent.control_secret_hash = agent.pending_control_secret_hash
+                        agent.pending_control_secret_hash = None
+                    elif kind == "ingest_secret":
+                        if status == "applied":
+                            agent.ingest_secret_hash = agent.pending_ingest_secret_hash
+                        agent.pending_ingest_secret_hash = None
+                elif command.kind == "update_endpoint" and status == "applied":
+                    agent.applied_settings = {
+                        "server": command.payload["server"],
+                        "ca_sha256": command.payload["ca_sha256"],
+                    }
+            if command.input_id is not None:
+                entry = self._input(command.input_id, lock=True)
+                if command.kind == "prepare_source" and status == "applied" and entry.state != "cancelled":
+                    entry.applied_settings = entry.desired_settings
+                    entry.applied_revision = entry.desired_revision
+                    entry.state = "prepared"
+                elif command.kind == "sample_source" and status == "applied" and entry.state != "cancelled":
+                    count = (command.outcome or {}).get("count", 0)
+                    entry.sample_ready = bool(count and self.repository.sample_exists(
+                        entry.id, entry.draft_id, entry.sample_run_id))
+                elif command.kind == "activate_source":
+                    if status == "applied":
+                        entry.first_started_at = datetime.now(UTC)
+                        if entry.state != "stopping":
+                            entry.state = "active"
+                    elif status == "failed":
+                        if entry.state != "stopping":
+                            entry.state = "prepared"
+                        source = self.repository.source(entry.source_id)
+                        source.is_enabled = False
+                elif command.kind == "stop_source" and status in {"applied", "failed"}:
+                    if status == "applied":
+                        entry.state = "draining"
+                    elif entry.state != "stopping":
+                        entry.state = "active"
+                elif command.kind == "resume_source" and status in {"applied", "failed"}:
+                    if entry.state != "stopping":
+                        entry.state = "active" if status == "applied" else "paused"
+                    if status == "failed":
+                        source = self.repository.source(entry.source_id)
+                        source.is_enabled = False
+                elif command.kind == "remove_source" and status == "applied":
+                    entry.state = "removed"
+                    entry.sample_ready = False
+                    entry.sample_run_id = None
+                    self.repository.delete_samples(entry.id)
+                    if entry.source_id is not None:
+                        source = self.repository.source(entry.source_id)
+                        if source is not None:
+                            source.is_archived = True
+                            source.is_enabled = False
+                            source.normalizer_id = None
+                        topic = self.repository.topic_by_source(entry.source_id)
+                        if topic is not None:
+                            topic.state = "removing"
+            if command.kind == "stop_all_sources" and status == "applied":
+                for entry in self.repository.inputs(agent.id, states=("stopping",)):
+                    entry.state = "draining"
+                self.repository.flush()
+                if agent.revoke_pending and not self.repository.input_in_states(
+                        agent.id, ("active", "activating", "provisioning",
+                                   "resuming", "stopping", "draining")):
+                    self._revoke_stopped(agent)
+            elif command.kind == "stop_all_sources" and status == "failed":
+                for entry in self.repository.inputs(agent.id, states=("stopping",)):
+                    entry.drain_warning = "agent_stop_unconfirmed"
+            if status == "applied":
+                for prior in self.repository.commands(
+                        agent.id, states=("failed",), before_revision=command.revision):
+                    if (prior.kind == command.kind and prior.input_id == command.input_id
+                            and (command.kind != "replace_credentials" or
+                                 prior.payload.get("kind") == command.payload.get("kind"))):
+                        prior.state = "superseded"
+                self.repository.flush()
+                if not self.repository.commands(agent.id, states=("failed",)):
+                    agent.applied_revision = command.revision
+        if isinstance(body.get("observations"), dict):
+            agent.observations = body["observations"]
+            for observed in body["observations"].get("sources", []):
+                if not isinstance(observed, dict):
+                    continue
+                try:
+                    observed_id = UUID(observed.get("source_id", ""))
+                except (TypeError, ValueError):
+                    continue
+                entry = self.repository.input(observed_id)
+                if entry is None or entry.agent_id != agent.id:
+                    continue
+                warning = observed.get("tail_warning")
+                if isinstance(warning, dict) and warning.get("reason") == (
+                        "Строка длиннее буфера Tail, часть журнала пропущена"):
+                    entry.warning = warning["reason"]
+                if observed.get("status") in {"active", "draining"} and entry.source_id:
+                    entry.first_started_at = entry.first_started_at or datetime.now(UTC)
+        agent.report_seq = seq
+        agent.last_seen_at = datetime.now(UTC)
+        self.repository.commit()
+        return {"protocol_version": "agent_control_v1", "report_seq": seq}

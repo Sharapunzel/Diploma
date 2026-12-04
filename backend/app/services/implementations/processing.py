@@ -14,6 +14,7 @@ from ...normalization.engine import NormalizationEngine
 from ...normalization.schema import Diagnostic
 from ...repositories.protocols import UnitOfWork
 from ...repositories.protocols.processing import (
+    AgentDeliveryIdentity,
     KafkaCoordinates,
     ProcessingClock,
     ProcessingContext,
@@ -26,6 +27,7 @@ from .wal_guard import CaptureGuard, CaptureUnavailable
 LOGGER = logging.getLogger("app.durable_processing")
 MAX_PROCESSING_BATCH = 64
 MAX_PROCESSING_BATCH_BYTES = 512 * 1024
+MAX_MANAGED_LOG_BYTES = 1024 * 1024
 
 
 class ProcessingConfigurationError(RuntimeError):
@@ -151,7 +153,7 @@ class DurableProcessingServiceImpl:
         try:
             results = tuple(
                 self.process(source_id, item.coordinates, item.payload, item.received_at,
-                             item.rejected_size)
+                             item.rejected_size, item.delivery)
                 for item in records
             )
             try:
@@ -172,8 +174,11 @@ class DurableProcessingServiceImpl:
         payload: bytes | None,
         received_at: datetime,
         rejected_size: int | None = None,
+        delivery: AgentDeliveryIdentity | None = None,
     ) -> ProcessMessageResult:
         self._validate_call(coordinates, payload, received_at)
+        if delivery is not None and delivery.source_id != source_id:
+            raise ProcessingConfigurationError("agent_delivery_source_mismatch")
         record_id = uuid4()
         operation = "storage"
         try:
@@ -192,6 +197,26 @@ class DurableProcessingServiceImpl:
             self._validate_context(context, source_id, coordinates)
             if self._batch_active:
                 self._batch_context = context
+            if delivery is not None:
+                prior_delivery = self.repository.find_delivery(delivery)
+                if prior_delivery is not None:
+                    processed_at = self._processed_at(received_at)
+                    duplicate = ProcessedKafkaRecord(
+                        id=record_id, connection_id=context.connection_id,
+                        connection_identity=context.connection_id,
+                        kafka_topic_identity=context.kafka_topic_identity,
+                        source_id=context.source_id, normalizer_id=context.normalizer_id,
+                        kafka_topic=coordinates.topic,
+                        kafka_partition=coordinates.partition,
+                        kafka_offset=coordinates.offset,
+                        result_status=prior_delivery[1], duplicate_of_id=prior_delivery[0],
+                        backend_received_at=received_at,
+                        backend_processed_at=processed_at,
+                    )
+                    self.repository.store_duplicate(duplicate)
+                    if not self._batch_active:
+                        self.unit_of_work.commit()
+                    return ProcessMessageResult("already_processed")
             operation = "processing"
             try:
                 with span(self.timing, "compile_rule"):
@@ -215,12 +240,14 @@ class DurableProcessingServiceImpl:
             normalized = None
             if envelope is not None:
                 with span(self.timing, "normalize_rule"):
-                    normalized = self.engine.normalize(
-                        context.rule,
-                        envelope,
-                        normalizer_id=context.normalizer_id,
-                        version=context.normalizer_version,
-                    )
+                    normalize_kwargs = {
+                        "normalizer_id": context.normalizer_id,
+                        "version": context.normalizer_version,
+                    }
+                    if delivery is not None:
+                        normalize_kwargs["max_log_bytes"] = MAX_MANAGED_LOG_BYTES
+                    normalized = self.engine.normalize(context.rule, envelope,
+                                                       **normalize_kwargs)
                 collected_at = normalized.fluent_bit_collected_at or collected_at
                 status = normalized.status
                 if status == "failed":
@@ -272,7 +299,8 @@ class DurableProcessingServiceImpl:
                 )
                 operation = "storage"
                 with span(self.timing, "store_result"):
-                    inserted = self.repository.store_error(record, error)
+                    inserted = (self.repository.store_error(record, error, delivery)
+                                if delivery is not None else self.repository.store_error(record, error))
             else:
                 if normalized is None or normalized.ecs_data is None:
                     raise ProcessingSystemError("normalizer_returned_no_ecs_data")
@@ -305,7 +333,8 @@ class DurableProcessingServiceImpl:
                 if not capture.ready:
                     raise CaptureUnavailable(capture.reason)
                 with span(self.timing, "store_result"):
-                    inserted = self.repository.store_event(record, event)
+                    inserted = (self.repository.store_event(record, event, delivery)
+                                if delivery is not None else self.repository.store_event(record, event))
 
             if not self._batch_active:
                 with span(self.timing, "db_commit"):

@@ -170,7 +170,8 @@ def certificates(run: Path) -> dict[str, Path]:
     ca_path = run / "ca.pem"
     ca_path.write_bytes(ca.public_bytes(serialization.Encoding.PEM))
     result = {"KAFKA_CA_FILE": ca_path}
-    for service, names in (("kafka", ["localhost", "kafka"]), ("web", ["localhost"])):
+    for service, names in (("kafka", ["localhost", "kafka"]),
+                           ("web", ["localhost", "proxy"])):
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, names[0])])
         san = [x509.DNSName(item) for item in names]
@@ -748,14 +749,15 @@ def prepare(run: Path, profile: str, *, include_oidc=True) -> tuple[dict[str, st
         "POSTGRES_PASSWORD_FILE": secret_file(run, "postgres_password", db_password),
         "KAFKA_ADMIN_PASSWORD_FILE": secret_file(run, "kafka_admin_password", secrets.token_urlsafe(32)),
         "KAFKA_READER_PASSWORD_FILE": secret_file(run, "kafka_reader_password", secrets.token_urlsafe(32)),
+        "KAFKA_INGEST_PASSWORD_FILE": secret_file(run, "kafka_ingest_password", secrets.token_urlsafe(32)),
         "AGENT_CREDENTIALS_KEY_FILE": secret_file(run, "agent_credentials_key", Fernet.generate_key().decode()),
         "WAL_READER_PASSWORD_FILE": secret_file(run, "wal_reader_password", wal_password),
     }
-    production = profile in {"smoke-production", "external-end-to-end"}
+    production = profile in {"smoke-production", "external-end-to-end", "managed-production"}
+    files.update(certificates(run))
     if profile in {"smoke-development", "smoke-production"}:
         files.update(oidc_certificates(run))
     if production:
-        files.update(certificates(run))
         files.update({
             "DATABASE_URL_FILE": secret_file(
                 run, "database_url",
@@ -812,6 +814,8 @@ def prepare(run: Path, profile: str, *, include_oidc=True) -> tuple[dict[str, st
         env["OIDC_DEV_HTTP_ISSUER"] = f"http://localhost:{env['OIDC_STUB_PUBLIC_PORT']}/realms/master"
     else:
         env["OIDC_DEV_HTTP_ISSUER"] = ""
+    if profile == "managed-development":
+        env["DEV_HTTPS_BIND"] = f"127.0.0.1:{https_port}:8443"
     if production:
         env.update({
             "KAFKA_PUBLIC_HOST": "127.0.0.1",
@@ -835,8 +839,17 @@ def prepare(run: Path, profile: str, *, include_oidc=True) -> tuple[dict[str, st
             "proxy": "256m", "frontend": "2g",
         }.items() if not production or service != "frontend"
     ), encoding="utf-8")
-    compose = [*COMPOSE, "-f", str(ROOT / ("docker-compose.prod.yml" if production else "docker-compose.dev.yml")),
-               "-f", str(limits), "-p", project]
+    compose = [*COMPOSE, "-f", str(ROOT / ("docker-compose.prod.yml" if production else "docker-compose.dev.yml"))]
+    compose += ["-f", str(limits), "-p", project]
+    if profile == "managed-production":
+        # Host-side assertions inspect the disposable database. Production
+        # itself keeps PostgreSQL private; only this profile binds loopback.
+        probe_ports = run / "managed-db-port.yml"
+        probe_ports.write_text(
+            "services:\n  postgres:\n    ports:\n      - '${POSTGRES_BIND}'\n",
+            encoding="utf-8",
+        )
+        compose += ["-f", str(probe_ports)]
     if profile in {"smoke-development", "smoke-production"} and include_oidc:
         compose += ["-f", str(oidc_compose_overlay(run, env, project))]
     return env, compose, project
@@ -2006,7 +2019,7 @@ def external_end_to_end(compose: list[str], project: str, env: dict[str, str], r
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=["frontend", "backend-db", "kafka-integration", "end-to-end", "smoke-development", "smoke-production", "external-end-to-end"])
+    parser.add_argument("profile", choices=["frontend", "backend-db", "kafka-integration", "end-to-end", "smoke-development", "smoke-production", "external-end-to-end", "managed-development", "managed-production"])
     parser.add_argument("--pytest", nargs="*", help="Specific backend test nodes for a focused retry")
     parser.add_argument("--check-only", action="store_true", help="Resolve and validate Compose without starting containers")
     parser.add_argument("--aggregate-only", action="store_true", help="Run the aggregate end-to-end scenario without unrelated UI scenarios")
@@ -2226,7 +2239,7 @@ def main() -> None:
             if any(entry.split(" ", 1)[1].startswith(f"{project}-") for entry in before["images"]):
                 raise RuntimeError("Ingest matrix project images existed before this run")
             matrix_ownership_verified = True
-        if not managed_probe and (args.rcf or args.wal or args.profile in {"kafka-integration", "smoke-development", "smoke-production", "end-to-end", "external-end-to-end"}):
+        if not managed_probe and (args.rcf or args.wal or args.profile in {"kafka-integration", "smoke-development", "smoke-production", "end-to-end", "external-end-to-end", "managed-development", "managed-production"}):
             if args.ingest_baseline in INGEST_MATRIX_SELECTORS:
                 pull_buildkit_for_ingest_matrix(env)
             builder = project + "_builder"
@@ -2249,7 +2262,8 @@ def main() -> None:
                                           "tests/ml/rcf_worker.py", "tests/test_model_runtime.py", "tests/ml/event_time.py",
                                           "tests/ml/rcf_migrations.py"])], env=env, timeout=600)
             elif args.pytest:
-                command([sys.executable, "-m", "pytest", "-q", *args.pytest], env=env, cwd=ROOT / "backend")
+                command([sys.executable, "-m", "pytest", "-q", "--tb=line", *args.pytest],
+                        env=env, cwd=ROOT / "backend")
             else:
                 # The DB profile runs all broker-independent tests through the
                 # same disposable database runner as kafka-integration.
@@ -2262,6 +2276,16 @@ def main() -> None:
             migration_env.pop("DATABASE_URL_FILE", None)
             command([sys.executable, "-m", "alembic", "upgrade", "head"], env=migration_env, cwd=ROOT / "backend")
             command([sys.executable, "-m", "alembic", "check"], env=migration_env, cwd=ROOT / "backend")
+        elif args.profile in {"managed-development", "managed-production"}:
+            services = ["postgres", "kafka", "kafka-acls", "migrate", "api",
+                        "provisioner", "agent-ingest", "proxy"]
+            command([*compose, "up", "--build", "-d", "--wait", *services], env=env)
+            from managed_https_scenarios import run_managed_https_smoke
+            from managed_installed_https_scenarios import run_installed_https_smoke
+            run_managed_https_smoke(compose, env, project, run,
+                                    production=args.profile == "managed-production")
+            run_installed_https_smoke(env, project, run,
+                                      production=args.profile == "managed-production")
         elif args.profile == "kafka-integration":
             command([*compose, "up", "-d", "--no-build" if managed_probe else "--build",
                      "--wait", "postgres", "kafka", "kafka-acls"], env=env)
@@ -2469,8 +2493,8 @@ def main() -> None:
                             remove_owned_ingest_agents(project, env)
                         except (RuntimeError, ValueError) as exc:
                             agent_cleanup_error = exc
-                    if not successful and args.profile in {"backend-db", "kafka-integration", "smoke-development", "smoke-production", "end-to-end", "external-end-to-end"}:
-                        logs = subprocess.run([*compose, "logs", "--no-color", "--tail=100", "postgres", "kafka", "api", "proxy"], cwd=ROOT, env=env, check=False, text=True, capture_output=True)
+                    if not successful and args.profile in {"backend-db", "kafka-integration", "smoke-development", "smoke-production", "end-to-end", "external-end-to-end", "managed-development", "managed-production"}:
+                        logs = subprocess.run([*compose, "logs", "--no-color", "--tail=100", "postgres", "kafka", "api", "agent-ingest", "proxy"], cwd=ROOT, env=env, check=False, text=True, capture_output=True)
                         selected = [line for line in logs.stdout.splitlines() if any(
                             token in line for token in ("ERROR", "Exception", "Caused by", "SSL", "TLS", "certificate", "unhealthy")
                         )]
@@ -2479,7 +2503,7 @@ def main() -> None:
                     cleanup_compose = [*compose, "--profile", "archive"] if args.archive_only else compose
                     command([*cleanup_compose, "down", "--volumes", "--remove-orphans"], env=env)
                     remove_recorded_volumes(project, env, run, before)
-                    for service in ("kafka", "kafka-acls", "migrate", "api", "archive-worker", "provisioner", "wal-bootstrap", "wal-decoder", "aggregate-worker", "detector-worker", "frontend", "proxy", "browser", "oidc-browser", "oidc-idp", "ml-verification"):
+                    for service in ("kafka", "kafka-acls", "migrate", "api", "agent-ingest", "archive-worker", "provisioner", "wal-bootstrap", "wal-decoder", "aggregate-worker", "detector-worker", "frontend", "proxy", "browser", "oidc-browser", "oidc-idp", "ml-verification"):
                         image = f"{project}-{service}"
                         matches = command(["docker", "image", "ls", "--filter", f"reference={image}", "--format", "{{.Repository}}"], env=env, capture=True).splitlines()
                         if image in matches:
@@ -2491,7 +2515,9 @@ def main() -> None:
                 package_base = ({"ubuntu2404": "ubuntu:24.04",
                                  "ubuntu2604": "ubuntu:26.04",
                                  "debian13": "debian:13"}[args.managed_agent_package_target]
-                                if args.managed_agent_package_probe else None)
+                                if args.managed_agent_package_probe else
+                                "ubuntu:24.04" if args.profile in {
+                                    "managed-development", "managed-production"} else None)
                 remove_new_images(before, env, project or "", args.profile,
                                   owned_builder_images,
                                   (package_base,) if package_base else ())

@@ -217,8 +217,8 @@ def test_dev_broker_refuses_non_loopback_publication():
     assert "Kafka secure startup failed" in result.stderr
 
 
-def test_production_settings_reject_insecure_kafka_transport(tmp_path: Path):
-    with pytest.raises(ValidationError, match="production Kafka requires SASL_SSL"):
+def test_production_settings_reject_plaintext_nonlocal_kafka(tmp_path: Path):
+    with pytest.raises(ValidationError, match="production internal Kafka must remain local"):
         Settings(
             environment="production",
             session_cookie_secure=True,
@@ -229,6 +229,7 @@ def test_production_settings_reject_insecure_kafka_transport(tmp_path: Path):
             kafka_security_protocol="SASL_PLAINTEXT",
             kafka_runtime_username="diploma-reader",
             kafka_runtime_password_file=tmp_path / "reader_password",
+            kafka_dev_allowed_bootstrap_servers=["remote.example:9092"],
         )
 
 

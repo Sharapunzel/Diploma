@@ -2704,6 +2704,26 @@ def test_mapping_pagination_and_normalizer_delete_graph(client, auth_database):
         session.commit()
         source_id, parsed_id = source.id, parsed.id
         source_updated_at = source.updated_at
+    attached = client.delete(
+        f"/api/v1/normalizers/{normalizer['id']}?version=1", headers=headers
+    )
+    assert attached.status_code == 409
+    assert attached.json()["code"] == "normalizer_source_attached"
+    with auth_database.session_factory() as session:
+        source = session.get(Source, source_id)
+        parsed = session.get(ParsedLog, parsed_id)
+        assert source.is_enabled is True and source.normalizer_id == UUID(normalizer["id"])
+        assert source.updated_at == source_updated_at
+        assert session.get(Normalizer, UUID(normalizer["id"])) is not None
+        assert parsed is not None and parsed.normalizer_id == UUID(normalizer["id"])
+        assert parsed.raw == "raw" and parsed.normalizer_name == "Legacy test normalizer"
+    stopped = client.post(f"/api/v1/sources/{source_id}/disable", headers=headers)
+    assert stopped.status_code == 200 and stopped.json()["is_enabled"] is False
+    detached = client.put(
+        f"/api/v1/sources/{source_id}/normalizer",
+        json={"normalizer_id": None}, headers=headers,
+    )
+    assert detached.status_code == 200 and detached.json()["normalizer_id"] is None
     assert client.delete(
         f"/api/v1/normalizers/{normalizer['id']}?version=1", headers=headers
     ).status_code == 204
@@ -2712,7 +2732,9 @@ def test_mapping_pagination_and_normalizer_delete_graph(client, auth_database):
         parsed = session.get(ParsedLog, parsed_id)
         assert source.is_enabled is False and source.normalizer_id is None
         assert source.updated_at > source_updated_at
+        assert session.get(Normalizer, UUID(normalizer["id"])) is None
         assert parsed is not None and parsed.normalizer_id is None
+        assert parsed.raw == "raw" and parsed.normalizer_name == "Legacy test normalizer"
 
 
 def test_concurrent_version_conflicts_roll_back_side_effects(auth_database):
@@ -2775,13 +2797,64 @@ def test_concurrent_version_conflicts_roll_back_side_effects(auth_database):
             normalizers_two.delete(normalizer_id, 1)
         assert stale_normalizer.value.code == "version_conflict"
         assert stale_normalizer.value.details["current_version"] == 2
+        assert not second.in_transaction()
+        with pytest.raises(DomainError) as stale_rule:
+            normalizers_two.update(
+                normalizer_id,
+                NormalizerPatch(rule=simple_normalizer_rule(), version=1), actor_id,
+            )
+        assert stale_rule.value.code == "version_conflict"
+        assert stale_rule.value.details["current_version"] == 2
+        assert not second.in_transaction()
+        with pytest.raises(DomainError) as attached_rule:
+            normalizers_two.update(
+                normalizer_id,
+                NormalizerPatch(rule=simple_normalizer_rule(), version=2), actor_id,
+            )
+        assert attached_rule.value.code == "normalizer_source_attached"
+        assert not second.in_transaction()
+        with pytest.raises(DomainError) as attached_delete:
+            normalizers_two.delete(normalizer_id, 2)
+        assert attached_delete.value.code == "normalizer_source_attached"
+        assert not second.in_transaction()
         with auth_database.session_factory() as session:
-            assert session.get(Normalizer, normalizer_id).description == "first"
+            current = session.get(Normalizer, normalizer_id)
+            assert current.description == "first" and current.version == 2
             source = session.get(Source, source_id)
             assert source.is_enabled is True and source.normalizer_id == normalizer_id
     finally:
         first.close()
         second.close()
+
+    with auth_database.session_factory() as session:
+        source = session.get(Source, source_id)
+        source.is_enabled = False
+        source.normalizer_id = None
+        session.commit()
+    with auth_database.session_factory() as session:
+        normalizers = NormalizerAdministration(
+            SqlAlchemyNormalizerRepository(session), SqlAlchemyUnitOfWork(session)
+        )
+        with pytest.raises(DomainError) as stale_free_rule:
+            normalizers.update(
+                normalizer_id,
+                NormalizerPatch(rule=simple_normalizer_rule(), version=1), actor_id,
+            )
+        assert stale_free_rule.value.code == "version_conflict"
+        assert not session.in_transaction()
+        assert normalizers.update(
+            normalizer_id,
+            NormalizerPatch(rule=simple_normalizer_rule(), version=2), actor_id,
+        ).version == 3
+        with pytest.raises(DomainError) as stale_free_delete:
+            normalizers.delete(normalizer_id, 2)
+        assert stale_free_delete.value.code == "version_conflict"
+        assert not session.in_transaction()
+        normalizers.delete(normalizer_id, 3)
+    with auth_database.session_factory() as session:
+        assert session.get(Normalizer, normalizer_id) is None
+        source = session.get(Source, source_id)
+        assert source.is_enabled is False and source.normalizer_id is None
 
 
 def test_administration_conflicts_use_real_constraint_names(client, auth_database):

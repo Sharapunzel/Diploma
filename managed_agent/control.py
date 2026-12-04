@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import getpass
+import platform
+import secrets
+import socket
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -51,9 +54,20 @@ def enroll(state: State, server: str, ca: Path | None,
         code = getpass.getpass("One-time registration code: ")
     if not code or len(code) > 256:
         raise ValueError("invalid registration code")
+    verifier_path = secret_path.with_name("enrollment.nonce")
+    if not verifier_path.is_file():
+        private_file(verifier_path, secrets.token_urlsafe(48).encode("ascii"),
+                     prepare_parent=False)
+    verifier = verifier_path.read_text(encoding="ascii").strip()
+    if not 32 <= len(verifier) <= 256:
+        raise ControlError("local enrollment verifier is invalid")
     with _client(server, ca) as client:
         response = client.post("/api/v1/agent-control/enroll",
-                               json={"protocol_version": PROTOCOL, "code": code})
+                               json={"protocol_version": PROTOCOL, "code": code,
+                                     "verifier": verifier,
+                                     "host_name": socket.gethostname()[:120],
+                                     "os_kind": "windows" if platform.system() == "Windows"
+                                     else "linux"})
     if response.status_code != 200:
         raise ControlError(f"enrollment rejected: HTTP {response.status_code}")
     body = response.json()
@@ -73,6 +87,7 @@ def enroll(state: State, server: str, ca: Path | None,
     private_file(secret_path.with_name("ingest.secret"), ingest_secret.encode("utf-8"),
                  prepare_parent=False)
     state.save_registration(agent_id, server, str(ca) if ca else "")
+    verifier_path.unlink()
     return agent_id
 
 
@@ -121,4 +136,7 @@ class ControlClient:
         if response.get("report_seq") != seq:
             raise ControlError("report sequence not confirmed")
         self.state.acknowledge_report(seq)
+        self.server = self.state.get("server")
+        ca_path = self.state.get("ca_path")
+        self.ca = Path(ca_path) if ca_path else None
         return True

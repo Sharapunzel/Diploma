@@ -82,6 +82,13 @@ class ConfluentAgentKafkaAdmin:
         )
         self._resolve(futures, timeout, allow_exists=False)
 
+    def delete_topic(self, config: KafkaConnectionConfig, name: str,
+                     timeout: float) -> None:
+        client = self._client(config)
+        futures = client.delete_topics([name], operation_timeout=timeout,
+                                       request_timeout=timeout)
+        self._resolve(futures, timeout)
+
     def grant_write(
         self, config: KafkaConnectionConfig, topic: str, principal: str, timeout: float
     ) -> None:

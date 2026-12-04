@@ -38,7 +38,7 @@ def build(agent: Path, fluent: Path, libraries: Path, output: Path,
         shutil.copy2(fluent, product / "fluent-bit")
         shutil.copytree(libraries, product / "fluent-libs", symlinks=True)
         install_script(packaging / "fluent-bit-wrapper", product / "fluent-bit-wrapper")
-        manifest = {"agent_version": "0.1.2", "fluent_bit_version": "5.2.1",
+        manifest = {"agent_version": "0.1.5", "fluent_bit_version": "5.2.1",
                     "fluent_bit_commit": "d83ce705c6abae6526dfdeecbc736aa199eda339",
                     "fluent_bit_origin": ORIGIN_IMAGE,
                     "fluent_bit_binary_sha256": sha256(product / "fluent-bit"),
@@ -52,7 +52,7 @@ def build(agent: Path, fluent: Path, libraries: Path, output: Path,
         control.mkdir()
         (control / "control").write_text(
             "Package: diploma-managed-agent\n"
-            f"Version: 0.1.2+{target}\n"
+            f"Version: 0.1.5+{target}\n"
             "Section: admin\nPriority: optional\nArchitecture: amd64\n"
             "Maintainer: Diploma project <local@invalid>\n"
             "Depends: libc6 (>= 2.39), systemd\n"
@@ -60,7 +60,7 @@ def build(agent: Path, fluent: Path, libraries: Path, output: Path,
             " Local Forward receiver, HTTPS delivery and bundled Fluent Bit.\n")
         for script in ("postinst", "prerm", "postrm"):
             install_script(packaging / script, control / script)
-        package = output / f"diploma-managed-agent_0.1.2+{target}_amd64.deb"
+        package = output / f"diploma-managed-agent_0.1.5+{target}_amd64.deb"
         subprocess.run(["dpkg-deb", "--build", "--root-owner-group", str(stage),
                         str(package)], check=True)
         print(json.dumps({"target": target, "file": str(package),

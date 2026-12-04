@@ -47,30 +47,45 @@ def main() -> None:
     mode = required("DIPLOMA_KAFKA_MODE")
     if mode not in {"development", "production"}:
         raise ValueError("invalid Kafka mode")
-    bind = required("KAFKA_BIND_ADDRESS")
+    bind = os.environ.get("KAFKA_BIND_ADDRESS", "127.0.0.1")
     if mode == "development" and bind not in {"127.0.0.1", "::1"}:
         raise ValueError("development Kafka must bind only to loopback")
-    public_host = required("KAFKA_PUBLIC_HOST")
-    public_port = int(required("KAFKA_HOST_PORT"))
+    external_enabled = mode == "development" or os.environ.get(
+        "KAFKA_LEGACY_EXTERNAL_ENABLED", "false").lower() == "true"
+    internal_protocol = os.environ.get("KAFKA_INTERNAL_SECURITY_PROTOCOL", "SASL_PLAINTEXT")
+    if internal_protocol not in {"SASL_PLAINTEXT", "SASL_SSL"}:
+        raise ValueError("invalid internal Kafka security protocol")
+    public_host = os.environ.get("KAFKA_PUBLIC_HOST", "")
+    public_port = int(os.environ.get("KAFKA_HOST_PORT", "9094"))
     external_port = int(os.environ.get("KAFKA_EXTERNAL_PORT", "9094"))
-    if not 1 <= public_port <= 65535 or any(c in public_host for c in "\r\n, /\\"):
+    if external_enabled and (not public_host or not 1 <= public_port <= 65535
+                             or any(c in public_host for c in "\r\n, /\\")):
         raise ValueError("invalid advertised Kafka endpoint")
     if not 1 <= external_port <= 65535 or external_port in {9092, 9093}:
         raise ValueError("invalid Kafka external listener port")
     admin_name = "diploma-kafka-admin"
     reader_name = "diploma-reader"
+    ingest_name = "diploma-ingest"
     admin_password = secret("KAFKA_ADMIN_PASSWORD_FILE")
     reader_password = secret("KAFKA_READER_PASSWORD_FILE")
-    if admin_password == reader_password:
-        raise ValueError("Kafka admin and reader passwords must differ")
-    protocol = "SASL_SSL" if mode == "production" else "SASL_PLAINTEXT"
+    ingest_password = secret("KAFKA_INGEST_PASSWORD_FILE")
+    if len({admin_password, reader_password, ingest_password}) != 3:
+        raise ValueError("Kafka component passwords must differ")
+    listeners = "INTERNAL://:9092,CONTROLLER://127.0.0.1:9093"
+    advertised = "INTERNAL://kafka:9092"
+    protocols = f"INTERNAL:{internal_protocol},CONTROLLER:PLAINTEXT"
+    if external_enabled:
+        listeners += f",EXTERNAL://:{external_port}"
+        advertised += f",EXTERNAL://{public_host}:{public_port}"
+        external_protocol = "SASL_SSL" if mode == "production" else "SASL_PLAINTEXT"
+        protocols += f",EXTERNAL:{external_protocol}"
     lines = [
         "node.id=1", "process.roles=broker,controller",
         "controller.quorum.voters=1@127.0.0.1:9093",
         "controller.listener.names=CONTROLLER",
-        f"listeners=INTERNAL://:9092,CONTROLLER://127.0.0.1:9093,EXTERNAL://:{external_port}",
-        f"advertised.listeners=INTERNAL://kafka:9092,EXTERNAL://{public_host}:{public_port}",
-        f"listener.security.protocol.map=INTERNAL:{protocol},CONTROLLER:PLAINTEXT,EXTERNAL:{protocol}",
+        f"listeners={listeners}",
+        f"advertised.listeners={advertised}",
+        f"listener.security.protocol.map={protocols}",
         "inter.broker.listener.name=INTERNAL",
         "sasl.enabled.mechanisms=SCRAM-SHA-512",
         "sasl.mechanism.inter.broker.protocol=SCRAM-SHA-512",
@@ -83,15 +98,16 @@ def main() -> None:
         "transaction.state.log.min.isr=1",
         "group.initial.rebalance.delay.ms=0",
         "num.partitions=3",
+        "message.max.bytes=7340032",
         "auto.create.topics.enable=false",
     ]
-    for listener in ("internal", "external"):
+    for listener in (("internal", "external") if external_enabled else ("internal",)):
         lines.append(
             f"listener.name.{listener}.scram-sha-512.sasl.jaas.config="
             "org.apache.kafka.common.security.scram.ScramLoginModule required "
             f'username="{admin_name}" password="{admin_password}";'
         )
-    if mode == "production":
+    if internal_protocol == "SASL_SSL" or mode == "production" and external_enabled:
         broker_pem = Path(required("KAFKA_BROKER_PEM_FILE"))
         ca_file = Path(required("KAFKA_CA_FILE"))
         if not broker_pem.is_file() or not ca_file.is_file():
@@ -105,20 +121,21 @@ def main() -> None:
         ])
     properties(CONFIG, lines)
     client_lines = [
-        f"security.protocol={protocol}",
+        f"security.protocol={internal_protocol}",
         "sasl.mechanism=SCRAM-SHA-512",
         ("sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule "
          f'required username="{admin_name}" password="{admin_password}";'),
     ]
-    if mode == "production":
-        client_lines.extend(["ssl.truststore.type=PEM", f"ssl.truststore.location={ca_file}"])
+    if internal_protocol == "SASL_SSL":
+        client_lines.append(f"ssl.truststore.location={required('KAFKA_CA_FILE')}")
     properties(ADMIN_CONFIG, client_lines)
-    del admin_password, reader_password
+    del admin_password, reader_password, ingest_password
     if not (DATA / "meta.properties").exists():
         command = [str(BIN / "kafka-storage.sh"), "format", "--config", str(CONFIG),
                    "--cluster-id", required("CLUSTER_ID")]
         command.extend(["--add-scram", scram(admin_name, secret("KAFKA_ADMIN_PASSWORD_FILE"))])
         command.extend(["--add-scram", scram(reader_name, secret("KAFKA_READER_PASSWORD_FILE"))])
+        command.extend(["--add-scram", scram(ingest_name, secret("KAFKA_INGEST_PASSWORD_FILE"))])
         subprocess.run(command, check=True)
     os.execv(str(BIN / "kafka-server-start.sh"),
              [str(BIN / "kafka-server-start.sh"), str(CONFIG)])

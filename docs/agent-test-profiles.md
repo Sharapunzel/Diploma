@@ -77,6 +77,7 @@ MSI прошёл повторный VM-прогон 20/20. На Windows неве
 | Внешний индексер, API и UI | `python -B scripts/agent_test_profiles.py external-end-to-end` |
 | Постоянные браузерные сценарии | Playwright на подготовленном изолированном development/production-контуре; ограничения текущих команд описаны ниже |
 | Запуск, повторный запуск, HTTP(S), сессия, OIDC и TLS | `python -B scripts/agent_test_profiles.py smoke-development` и `python -B scripts/agent_test_profiles.py smoke-production` |
+| Управляемый HTTPS агент, Kafka и ECS | `python -B scripts/agent_test_profiles.py managed-development` и `python -B scripts/agent_test_profiles.py managed-production` |
 
 Не повторяйте обычный полный `backend-db` после полного `kafka-integration`: его тесты уже выполнены. Проверки Alembic сохраняются в `backend-db --rcf`. Отдельный `backend-db --wal` не требуется, если прошли оба smoke: они уже выполняют тот же WAL bootstrap-сценарий. Он не заменяет общий `check_pgoutput_gate.py`. Исторический исследовательский `check_commit_timestamp_retention.py` не является обязательной ежедневной регрессией.
 

@@ -87,11 +87,13 @@ def test_empty_cycle_then_archive_only_downgrade_refuses_without_data_loss(
             serialized_bytes=prepared.locators[0][-1],
         ))
 
+    with engine.connect() as connection:
+        revision_before = connection.scalar(text("SELECT version_num FROM alembic_version"))
     rejected = _alembic(database_url, "downgrade", "0030_detector_activity_index")
     assert rejected.returncode != 0
     assert "event_archive_downgrade_requires_empty_catalog" in rejected.stderr
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0032_event_archive_coordinates"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == revision_before
         assert connection.scalar(text("SELECT count(*) FROM logs.event_archive_events")) == 1
     path = files.resolve_relative(prepared.relative_path)
     assert path.exists()
@@ -127,11 +129,13 @@ def test_downgrade_refuses_orphan_hot_source_identity(migration_database):
             SELECT source_id, source_identity FROM logs.parsed_logs WHERE id=:event_id
         """), {"event_id": event_id}).one() == (None, source_id)
 
+    with engine.connect() as connection:
+        revision_before = connection.scalar(text("SELECT version_num FROM alembic_version"))
     rejected = _alembic(database_url, "downgrade", "0030_detector_activity_index")
     assert rejected.returncode != 0
     assert "event_archive_downgrade_requires_empty_catalog" in rejected.stderr
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0032_event_archive_coordinates"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == revision_before
         assert connection.scalar(text("SELECT count(*) FROM logs.event_archive_parts")) == 0
     with Session(engine) as session:
         repository = SqlAlchemyEventQueryRepository(session)

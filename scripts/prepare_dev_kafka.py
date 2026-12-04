@@ -9,7 +9,8 @@ from pathlib import Path
 
 def prepare(root: Path) -> None:
     root.mkdir(exist_ok=True)
-    names = ("kafka_admin_password", "kafka_reader_password", "wal_reader_password")
+    names = ("kafka_admin_password", "kafka_reader_password",
+             "kafka_ingest_password", "wal_reader_password")
     # Validate everything before creating anything. Never repair unknown objects.
     for name in names:
         validate_existing(root / name)

@@ -414,11 +414,19 @@ class NormalizerAdministration:
             raise
 
     def update(self, normalizer_id: UUID, data: NormalizerPatch, actor_id: UUID):
-        normalizer = self.get(normalizer_id)
-        values = data.model_dump(exclude_unset=True, exclude={"version"})
-        values["updated_by_user_id"] = actor_id
         try:
+            normalizer = self.normalizers.find_by_id_for_update(normalizer_id)
+            if normalizer is None:
+                fail("normalizer_not_found", "Normalizer not found")
+            if normalizer.version != data.version:
+                fail("version_conflict", "Normalizer version is stale", 409,
+                     {"current_version": normalizer.version})
+            values = data.model_dump(exclude_unset=True, exclude={"version"})
+            values["updated_by_user_id"] = actor_id
             if "rule" in values:
+                if self.normalizers.has_sources(normalizer_id):
+                    fail("normalizer_source_attached",
+                         "Detach and drain sources before changing the normalizer rule", 409)
                 values["rule"] = self._validate_rule(values["rule"])
             updated = self.normalizers.update_versioned(normalizer, values, data.version, now())
             if updated is None:
@@ -448,9 +456,16 @@ class NormalizerAdministration:
             raise
 
     def delete(self, normalizer_id: UUID, version: int) -> None:
-        normalizer = self.get(normalizer_id)
         try:
-            self.normalizers.disable_sources(normalizer.id, now())
+            normalizer = self.normalizers.find_by_id_for_update(normalizer_id)
+            if normalizer is None:
+                fail("normalizer_not_found", "Normalizer not found")
+            if normalizer.version != version:
+                fail("version_conflict", "Normalizer version is stale", 409,
+                     {"current_version": normalizer.version})
+            if self.normalizers.has_sources(normalizer_id):
+                fail("normalizer_source_attached",
+                     "Detach and drain sources before deleting the normalizer", 409)
             if not self.normalizers.delete_versioned(normalizer, version):
                 self.uow.rollback()
                 current = self.normalizers.find_by_id(normalizer_id)
@@ -462,6 +477,7 @@ class NormalizerAdministration:
                 )
             self.uow.commit()
         except DomainError:
+            self.uow.rollback()
             raise
         except Exception:
             self.uow.rollback()

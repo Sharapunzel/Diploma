@@ -304,6 +304,7 @@ class KafkaMessage:
     value: bytes | None
     received_at: datetime
     rejected_size: int | None = None
+    headers: tuple[tuple[str, bytes | None], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -328,6 +329,8 @@ KafkaConsumerEvent = KafkaMessage | KafkaAssignment | KafkaRevocation
 
 
 MAX_INGEST_RECORD_BYTES = 1024 * 1024
+# A 1 MiB source log can expand sixfold when JSON escapes control characters.
+MAX_MANAGED_KAFKA_BYTES = 6 * 1024 * 1024 + 4096
 _COMMIT_BUFFER_MESSAGES = 64
 _COMMIT_BUFFER_BYTES = 512 * 1024
 
@@ -408,12 +411,17 @@ class ConfluentKafkaConsumer:
     def _message(message) -> KafkaMessage:
         value = message.value()
         rejected_size = None
-        if value is not None and len(value) > MAX_INGEST_RECORD_BYTES:
+        header_reader = getattr(message, "headers", None)
+        headers = tuple(header_reader() or ()) if header_reader is not None else ()
+        managed = any(key == "diploma-agent-id" for key, _ in headers)
+        limit = MAX_MANAGED_KAFKA_BYTES if managed else MAX_INGEST_RECORD_BYTES
+        if value is not None and len(value) > limit:
             rejected_size = len(value)
             value = b""
         return KafkaMessage(
             message.topic(), message.partition(), message.offset(), value,
             datetime.now(UTC), rejected_size,
+            headers,
         )
 
     def _restore_replay(self) -> None:
@@ -664,6 +672,7 @@ class ConfluentKafkaConsumerFactory:
                 "auto.offset.reset": "earliest",
                 "enable.partition.eof": True,
                 "allow.auto.create.topics": False,
+                "fetch.message.max.bytes": 8 * 1024 * 1024,
                 "socket.timeout.ms": int(self.operation_timeout * 1000),
                 "on_commit": adapter._on_commit,
                 "error_cb": adapter._on_error,

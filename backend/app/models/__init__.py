@@ -20,6 +20,7 @@ from .app import (
     KafkaConnection,
     KafkaProvisioningOperation,
     Normalizer,
+    NormalizerSplitHistory,
     OidcRoleMapping,
     Role,
     Source,
@@ -47,6 +48,7 @@ from .event_archive import (
     EventArchiveTombstone,
 )
 from .logs import (
+    AgentDelivery,
     AvailabilityMarker,
     InputAttestation,
     InputProbe,
@@ -58,9 +60,18 @@ from .logs import (
     ReplicationProgress,
     SourceInterruption,
 )
+from .managed_agent import (
+    ManagedAgent,
+    ManagedCommand,
+    ManagedIngestUncertain,
+    ManagedInput,
+    ManagedSample,
+    ManagedTopic,
+)
 from .oidc_provider import OidcProvider
 
 __all__ = [
+    "AgentDelivery",
     "Aggregate",
     "AggregateCleanupOperation",
     "AggregateClosure",
@@ -101,7 +112,14 @@ __all__ = [
     "KafkaConnection",
     "KafkaOperationalEvent",
     "KafkaProvisioningOperation",
+    "ManagedAgent",
+    "ManagedCommand",
+    "ManagedIngestUncertain",
+    "ManagedInput",
+    "ManagedSample",
+    "ManagedTopic",
     "Normalizer",
+    "NormalizerSplitHistory",
     "OidcProvider",
     "OidcRoleMapping",
     "ParsedLog",

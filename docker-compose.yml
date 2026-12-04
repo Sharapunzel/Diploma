@@ -103,8 +103,9 @@ services:
       KAFKA_EXTERNAL_PORT: ${KAFKA_EXTERNAL_PORT:-9094}
       KAFKA_ADMIN_PASSWORD_FILE: /run/secrets/kafka_admin_password
       KAFKA_READER_PASSWORD_FILE: /run/secrets/kafka_reader_password
+      KAFKA_INGEST_PASSWORD_FILE: /run/secrets/kafka_ingest_password
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
-    secrets: [kafka_admin_password, kafka_reader_password]
+    secrets: [kafka_admin_password, kafka_reader_password, kafka_ingest_password]
     volumes:
       - kafka_data:/var/lib/kafka/data
     healthcheck:
@@ -156,6 +157,7 @@ services:
       KAFKA_AGENT_PUBLIC_PORT: ${KAFKA_HOST_PORT:-9092}
       KAFKA_RUNTIME_USERNAME: diploma-reader
       KAFKA_RUNTIME_PASSWORD_FILE: /run/secrets/kafka_reader_password
+      KAFKA_INGEST_PASSWORD_FILE: /run/secrets/kafka_ingest_password
       AGENT_CREDENTIALS_KEY_FILE: /run/secrets/agent_credentials_key
       KAFKA_DEV_ALLOWED_BOOTSTRAP_SERVERS: "127.0.0.1:${KAFKA_HOST_PORT:-9092},localhost:${KAFKA_HOST_PORT:-9092},[::1]:${KAFKA_HOST_PORT:-9092},kafka:9092"
       TRUSTED_HOSTS: ${TRUSTED_HOSTS:-localhost,127.0.0.1}
@@ -242,6 +244,7 @@ services:
       KAFKA_RUNTIME_PASSWORD_FILE: /run/secrets/kafka_reader_password
       KAFKA_ADMIN_USERNAME: diploma-kafka-admin
       KAFKA_ADMIN_PASSWORD_FILE: /run/secrets/kafka_admin_password
+      KAFKA_INGEST_PASSWORD_FILE: /run/secrets/kafka_ingest_password
       KAFKA_CA_FILE: /run/secrets/kafka_ca
       AGENT_CREDENTIALS_KEY_FILE: /run/secrets/agent_credentials_key
     depends_on:
@@ -251,13 +254,33 @@ services:
         condition: service_healthy
       kafka-acls:
         condition: service_completed_successfully
-    secrets: [kafka_reader_password, kafka_admin_password, agent_credentials_key]
+    secrets: [kafka_reader_password, kafka_admin_password, kafka_ingest_password, agent_credentials_key]
+    networks: [internal]
+
+  agent-ingest:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["uvicorn", "app.agent_ingest_app:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "1"]
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-diploma_user}:diploma_password@postgres:5432/${POSTGRES_DB:-diploma_db}
+      KAFKA_INTERNAL_BOOTSTRAP: kafka:9092
+      KAFKA_INGEST_PASSWORD_FILE: /run/secrets/kafka_ingest_password
+    secrets: [kafka_ingest_password]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      kafka-acls:
+        condition: service_completed_successfully
     networks: [internal]
 
   proxy:
     image: nginx:1.30.5-alpine
     restart: unless-stopped
-    depends_on: [api]
+    depends_on: [api, agent-ingest]
     networks:
       internal:
         ipv4_address: ${PROXY_IP:-172.30.0.10}
@@ -281,6 +304,8 @@ secrets:
     file: ${KAFKA_ADMIN_PASSWORD_FILE:-./.dev/kafka_admin_password}
   kafka_reader_password:
     file: ${KAFKA_READER_PASSWORD_FILE:-./.dev/kafka_reader_password}
+  kafka_ingest_password:
+    file: ${KAFKA_INGEST_PASSWORD_FILE:-./.dev/kafka_ingest_password}
   agent_credentials_key:
     file: ${AGENT_CREDENTIALS_KEY_FILE:-./.dev/agent_credentials_key}
   wal_reader_password:

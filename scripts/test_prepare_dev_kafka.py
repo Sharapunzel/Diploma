@@ -6,7 +6,8 @@ import pytest
 
 from scripts import prepare_dev_kafka as credentials
 
-NAMES = ("kafka_admin_password", "kafka_reader_password", "wal_reader_password")
+NAMES = ("kafka_admin_password", "kafka_reader_password",
+         "kafka_ingest_password", "wal_reader_password")
 
 
 def test_missing_files_are_created_and_repeated_preparation_preserves_them(tmp_path):
@@ -63,3 +64,4 @@ def test_invalid_peer_does_not_change_valid_credentials(tmp_path):
         credentials.prepare(root)
     assert (existing.read_bytes(), existing.stat().st_mode) == before
     assert not (root / "kafka_reader_password").exists()
+    assert not (root / "kafka_ingest_password").exists()

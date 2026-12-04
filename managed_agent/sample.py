@@ -3,21 +3,132 @@
 from __future__ import annotations
 
 import glob
+import json
+import queue
+import sqlite3
 import subprocess
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import UUID, uuid5
 
-from .fluent_config import SourceSpec
+from .fluent_config import SourceSpec, render
 from .ingest import IngestClient, IngestUnavailable
 from .subprocess_env import system_command_env
 
 MAX_RECORDS = 100
 MAX_CONTENT_BYTES = 1024 * 1024
 MAX_READ_SECONDS = 30
+
+
+@contextmanager
+def _sample_directory(parent: Path) -> Iterator[Path]:
+    temporary = TemporaryDirectory(prefix="tail-sample-", dir=parent)
+    try:
+        yield Path(temporary.name)
+    finally:
+        # Windows can keep Tail's cursor handle briefly after the child exits.
+        # Keep the one-shot probe isolated and wait for its own handle to close.
+        for attempt in range(20):
+            try:
+                temporary.cleanup()
+                break
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.5)
+
+
+def collect_tail(spec: SourceSpec, fluent_bin: Path, probe_parent: Path,
+                 ca_file: Path) -> tuple[list[str], int, str, list[str]]:
+    """Use Fluent Bit Tail itself for file selection and the one-shot sample."""
+    started = time.monotonic()
+    with _sample_directory(probe_parent) as root:
+        (root / "storage").mkdir()
+        # A sample must read existing lines even when the working cursor is
+        # configured to start at EOF. The probe has its own disposable DB.
+        config = render(replace(spec, read_from_head=True), state_dir=root, ca_file=ca_file,
+                        shared_key="0" * 64, receiver_port=24224,
+                        windows=__import__("os").name == "nt")
+        config = config.split("[OUTPUT]\n", 1)[0] + (
+            "[OUTPUT]\n    Name stdout\n    Match *\n    Format json_lines\n")
+        config_path = root / "sample.conf"
+        config_path.write_text(config, encoding="utf-8")
+        process = subprocess.Popen([str(fluent_bin), "-c", str(config_path)],
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   env=system_command_env())
+        lines: queue.Queue[str] = queue.Queue(maxsize=128)
+
+        def drain() -> None:
+            assert process.stdout is not None
+            for raw in process.stdout:
+                try:
+                    body = json.loads(raw)
+                except (UnicodeDecodeError, ValueError):
+                    continue
+                if isinstance(body, dict) and isinstance(body.get("log"), str):
+                    try:
+                        lines.put(body["log"], timeout=0.1)
+                    except queue.Full:
+                        return
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        records: list[str] = []
+        total = 0
+        reason = "end_of_available_history"
+        try:
+            while time.monotonic() - started < MAX_READ_SECONDS:
+                try:
+                    line = lines.get(timeout=0.1)
+                except queue.Empty:
+                    # Two refresh cycles allow Tail to discover every current
+                    # match without assuming an ordering of files.
+                    if time.monotonic() - started >= min(MAX_READ_SECONDS, max(2, 2 * spec.refresh_interval)):
+                        break
+                    if process.poll() is not None:
+                        raise OSError("Tail sample reader stopped")
+                    continue
+                size = len(line.encode("utf-8"))
+                if total + size > MAX_CONTENT_BYTES:
+                    reason = "content_limit"
+                    break
+                records.append(line)
+                total += size
+                if len(records) >= MAX_RECORDS:
+                    reason = "record_limit"
+                    break
+            else:
+                reason = "time_limit"
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            if process.stdout is not None:
+                process.stdout.close()
+            reader.join(timeout=2)
+        cursor = root / "cursor.db"
+        matches: list[str] = []
+        if cursor.is_file():
+            with closing(sqlite3.connect(f"file:{cursor.as_posix()}?mode=ro", uri=True)) as db:
+                # Tail creates the cursor database before its first file is
+                # discovered. An empty glob can therefore leave no table.
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                              "AND name = 'in_tail_files'").fetchone():
+                    matches = sorted({row[0] for row in db.execute(
+                        "SELECT name FROM in_tail_files")})
+        if not matches:
+            return [], 0, "no_matching_files", []
+        return records, total, reason, matches
 
 
 def _file_records(spec: SourceSpec) -> Iterator[str]:
@@ -146,7 +257,7 @@ def publish_records(spec: SourceSpec, records: list[str], content_bytes: int,
                                        f"{draft_id}:{spec.source_id}:{index}:{line}"))}
              for index, line in enumerate(records)]
     try:
-        confirmed = ingest.send(spec.source_id, "sample", batch,
+        confirmed = ingest.send(None, "sample", batch, input_id=spec.source_id,
                                 draft_id=draft_id, sample_run_id=sample_run_id)
     except IngestUnavailable:
         return {"status": "failed", "reason": "sample delivery unconfirmed",

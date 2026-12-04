@@ -16,14 +16,17 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 import httpx
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 
-from .control import PROTOCOL, ControlClient, ControlError
+from .control import PROTOCOL, ControlClient, ControlError, _client
 from .fluent_config import SourceSpec, render
 from .forward import ForwardReceiver
 from .identity import (
@@ -63,8 +66,8 @@ def _file_cursor(directory: Path) -> dict[str, Any]:
     if not cursor.exists():
         return {"status": "unknown", "reason": "cursor database absent"}
     try:
-        with sqlite3.connect(f"file:{cursor.as_posix()}?mode=ro", uri=True,
-                             timeout=1) as db:
+        with closing(sqlite3.connect(f"file:{cursor.as_posix()}?mode=ro", uri=True,
+                                    timeout=1)) as db:
             rows = db.execute("SELECT name,inode,offset FROM in_tail_files").fetchall()
         return {"status": "known", "files": [
             {"path": row[0], "inode": row[1], "offset": row[2]} for row in rows]}
@@ -298,8 +301,9 @@ class AgentRuntime:
                                         key=directory / "receiver.key",
                                         shared_key=self.shared_key.encode("ascii"),
                                         source_for_tag=self._source_for_tag,
-                                        deliver=lambda source_id, records:
-                                            ingest.send(source_id, "work", records),
+                                        deliver=lambda input_id, records:
+                                            ingest.send(self.state.bound_source_id(input_id),
+                                                        "work", records, input_id=input_id),
                                         on_confirmed=self._on_confirmed,
                                         on_rejected=self._on_ingest_rejected)
         self.receiver_thread = threading.Thread(target=self.receiver.serve, daemon=True)
@@ -625,53 +629,17 @@ class AgentRuntime:
         settings = command["settings"]
         if "topic" in settings:
             raise ValueError("agent source cannot select a Kafka topic")
-        spec = SourceSpec(source_id, settings["kind"], settings["selector"], "")
+        spec = SourceSpec(
+            source_id, settings["kind"], settings["selector"], "",
+            settings.get("read_from_head", True),
+            settings.get("refresh_interval", 1),
+            settings.get("rotate_wait", 5),
+            settings.get("interval_sec", 1),
+        )
         spec.validate(windows=self.windows)
-        if spec.kind in {"file", "glob"}:
-            import glob
-            matches = glob.glob(spec.selector) if spec.kind == "glob" else [spec.selector]
-            if not matches or not all(Path(path).is_file() for path in matches):
-                raise ValueError("source file unavailable")
-            directories = sorted({str(Path(path).parent) for path in matches}) \
-                if spec.kind == "glob" else []
-            if self.fluent_user and not self.windows:
-                identity = self._fluent_identity()
-                readable = all(subprocess.run(["/usr/bin/test", "-r", path],
-                                              env=system_command_env(),
-                                              **identity,
-                                              check=False).returncode == 0
-                               for path in matches)
-                readable = readable and all(
-                    subprocess.run(["/usr/bin/test", flag, directory],
-                                   env=system_command_env(),
-                                   **identity,
-                                   check=False).returncode == 0
-                    for directory in directories for flag in ("-r", "-x"))
-            elif self.windows:
-                from .windows_security import secure_source_directory, start_restricted
-                assert self.child_identity is not None
-                directory = self._source_dir(source_id)
-                private_directory(directory)
-                secure_source_directory(directory, self.child_identity.sid)
-                executable = ([sys.executable] if getattr(sys, "frozen", False)
-                              else [sys.executable, "-m", "managed_agent"])
-                readable = True
-                for path in [*matches, *directories]:
-                    with open(os.devnull, "wb") as output:
-                        child = start_restricted([*executable, "check-read",
-                                                  "--selector", path],
-                                                 self.child_identity, output)
-                        try:
-                            readable &= child.wait(timeout=10) == 0
-                        finally:
-                            child.close()
-            else:
-                readable = (all(os.access(path, os.R_OK) for path in matches)
-                            and all(os.access(directory, os.R_OK | os.X_OK)
-                                    for directory in directories))
-            if not readable:
-                raise ValueError("source file is not readable")
-        elif spec.kind == "journald" and self.fluent_user:
+        # A file or glob can be absent while the input is a draft. The
+        # installed Tail checks actual matches in the isolated sample probe.
+        if spec.kind == "journald" and self.fluent_user:
             check = subprocess.run(["journalctl", "--no-pager", "-n", "1",
                                     "-u", spec.selector], capture_output=True,
                                    timeout=10, check=False,
@@ -699,8 +667,9 @@ class AgentRuntime:
                         child.kill()
                     child.close()
         current = self.state.source(source_id)
-        if current and current[1] == "active":
-            raise ValueError("active source cannot be prepared again")
+        if (self.state.get(f"first_started:{source_id}")
+                or current and current[1] in {"active", "starting", "draining", "paused"}):
+            raise ValueError("source input is immutable after first start")
         self.state.put_source(spec, "prepared", revision)
         return {"status": "applied", "at": _utc()}
 
@@ -715,10 +684,17 @@ class AgentRuntime:
         executable = ([sys.executable] if getattr(sys, "frozen", False)
                       else [sys.executable, "-m", "managed_agent"])
         read_command = [*executable, "sample-reader", "--source-id", source_id,
-                        "--kind", spec.kind, "--selector", spec.selector]
+                        "--kind", spec.kind, "--selector", spec.selector,
+                        "--fluent-bin", str(self.fluent_bin),
+                        "--read-from-head", "true" if spec.read_from_head else "false",
+                        "--refresh-interval", str(spec.refresh_interval),
+                        "--rotate-wait", str(spec.rotate_wait),
+                        "--interval-sec", str(spec.interval_sec)]
         kwargs = self._fluent_identity(journal_access=spec.kind == "journald")
         sample_tmp = self._source_dir(source_id) / "sample-tmp"
         self._share_source_directory(sample_tmp)
+        read_command.extend(["--probe-dir", str(sample_tmp), "--ca-file",
+                             str(self.fluent_root / "receiver-ca.pem")])
         environment = {**os.environ, "TMPDIR": str(sample_tmp), "TMP": str(sample_tmp),
                        "TEMP": str(sample_tmp), "PYINSTALLER_RESET_ENVIRONMENT": "1"}
         if self.windows:
@@ -754,7 +730,8 @@ class AgentRuntime:
                                   result["reason"], draft_id=command["draft_id"],
                                   sample_run_id=command["sample_run_id"],
                                   ingest=self.ingest_client)
-        return {**outcome, "at": _utc(), "draft_id": command["draft_id"],
+        return {**outcome, "matches": result.get("matches", []),
+                "at": _utc(), "draft_id": command["draft_id"],
                 "sample_run_id": command["sample_run_id"], "source_id": source_id}
 
     def apply_command(self, command: dict[str, Any]) -> dict[str, Any]:
@@ -780,6 +757,7 @@ class AgentRuntime:
             })
             return {"status": "accepted", "at": _utc()}
         action = command.get("type")
+        pending_endpoint: tuple[str, str] | None = None
         try:
             if action == "prepare_source":
                 outcome = self._prepare(command, revision)
@@ -787,11 +765,13 @@ class AgentRuntime:
                 outcome = self._sample(command)
             elif action == "activate_source":
                 source_id = str(UUID(command["source_id"]))
+                server_source_id = str(UUID(command.get("server_source_id", source_id)))
                 source = self.state.source(source_id)
                 if source is None or source[1] not in {"prepared", "paused", "active",
                                                        "faulted", "starting"}:
                     raise ValueError("source is not prepared")
                 self.state.set_source_status(source_id, "starting")
+                self.state.bind_source(source_id, server_source_id)
                 try:
                     self._start_source(source[0])
                 except (OSError, RuntimeError, ValueError) as exc:
@@ -800,6 +780,7 @@ class AgentRuntime:
                     self._mark_source_faulted(source[0], reason)
                     raise
                 self.state.set_source_status(source_id, "active")
+                self.state.set(f"first_started:{source_id}", "1")
                 self.state.set(f"source_failure:{source_id}", "")
                 outcome = {"status": "applied", "at": _utc()}
             elif action == "stop_source":
@@ -867,6 +848,36 @@ class AgentRuntime:
                         # still unconfirmed. Replaying this command is safe.
                         outcome = {"status": "waiting",
                                    "reason": "local receiver unavailable", "at": _utc()}
+            elif action == "update_endpoint":
+                server = command["server"]
+                ca_pem = command.get("ca_pem")
+                fingerprint = command.get("ca_sha256")
+                if not isinstance(server, str) or not isinstance(ca_pem, (str, type(None))):
+                    raise ValueError("invalid HTTPS endpoint")
+                ca_path = ""
+                if ca_pem is not None:
+                    certificate = x509.load_pem_x509_certificate(ca_pem.encode("ascii"))
+                    actual = certificate.fingerprint(hashes.SHA256()).hex()
+                    if actual != fingerprint:
+                        raise ValueError("HTTPS CA fingerprint mismatch")
+                    ca_file = self.state_dir / f"endpoint-ca-{actual}.pem"
+                    private_file(ca_file, ca_pem.encode("ascii"), prepare_parent=False)
+                    ca_path = str(ca_file)
+                elif fingerprint is not None:
+                    raise ValueError("invalid HTTPS CA fingerprint")
+                secret = (self.state_dir / "control.secret").read_text(encoding="utf-8").strip()
+                with _client(server, Path(ca_path) if ca_path else None, timeout=5) as probe:
+                    response = probe.post("/api/v1/agent-control/poll", json={
+                        "protocol_version": PROTOCOL,
+                        "agent_id": agent_id,
+                        "revision": int(self.state.get("revision", "0") or "0"),
+                    }, headers={"Authorization": f"Bearer {secret}",
+                                "X-Agent-ID": agent_id})
+                if response.status_code != 200 or response.json().get("protocol_version") != PROTOCOL:
+                    raise ValueError("new HTTPS control channel unconfirmed")
+                pending_endpoint = (server, ca_path)
+                outcome = {"status": "applied", "at": _utc(),
+                           "ca_sha256": fingerprint}
             elif action == "remove_source":
                 source_id = str(UUID(command["source_id"]))
                 source = self.state.source(source_id)
@@ -882,7 +893,7 @@ class AgentRuntime:
                                        "Tail diagnostic unavailable", "at": _utc()}
             else:
                 raise ValueError("unknown command type")
-        except (ValueError, KeyError, OSError, RuntimeError) as exc:
+        except (ValueError, KeyError, OSError, RuntimeError, httpx.HTTPError) as exc:
             safe_reasons = {"invalid HTTPS credentials",
                             "agent source cannot select a Kafka topic"}
             reason = exc.reason if isinstance(exc, SourceStartError) else (
@@ -895,7 +906,7 @@ class AgentRuntime:
             "command_id": command_id, "status": status,
             "observed_at": _utc(), "outcome": outcome,
             "observations": self.observations(),
-        })
+        }, pending_endpoint=pending_endpoint)
         return outcome
 
     def _report(self, command_id: str | None, status: str,

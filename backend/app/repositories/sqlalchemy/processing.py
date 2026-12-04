@@ -1,10 +1,11 @@
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from ...models import (
+    AgentDelivery,
     AvailabilityMarker,
     KafkaConnection,
     Normalizer,
@@ -13,7 +14,7 @@ from ...models import (
     ProcessingError,
     Source,
 )
-from ..protocols.processing import KafkaCoordinates, ProcessingContext
+from ..protocols.processing import AgentDeliveryIdentity, KafkaCoordinates, ProcessingContext
 
 
 class SqlAlchemyProcessingRepository:
@@ -29,6 +30,15 @@ class SqlAlchemyProcessingRepository:
                 ProcessedKafkaRecord.kafka_offset == coordinates.offset,
             )
         )
+
+    def find_delivery(self, identity: AgentDeliveryIdentity) -> tuple[UUID, str] | None:
+        return self.session.execute(
+            select(AgentDelivery.processed_record_id, AgentDelivery.result_status).where(
+                AgentDelivery.agent_id == identity.agent_id,
+                AgentDelivery.source_id == identity.source_id,
+                AgentDelivery.delivery_id == identity.delivery_id,
+            )
+        ).one_or_none()
 
     def resolve_context(self, source_id: UUID) -> ProcessingContext | None:
         connection_id = self.session.scalar(
@@ -89,6 +99,7 @@ class SqlAlchemyProcessingRepository:
                 kafka_partition=record.kafka_partition,
                 kafka_offset=record.kafka_offset,
                 result_status=record.result_status,
+                duplicate_of_id=record.duplicate_of_id,
                 backend_received_at=record.backend_received_at,
                 backend_processed_at=record.backend_processed_at,
             )
@@ -105,8 +116,37 @@ class SqlAlchemyProcessingRepository:
         )
         return result.scalar_one_or_none() is not None
 
-    def store_event(self, record: ProcessedKafkaRecord, event: ParsedLog) -> bool:
+    def store_duplicate(self, record: ProcessedKafkaRecord) -> bool:
+        return self._claim(record)
+
+    def _claim_delivery(self, record: ProcessedKafkaRecord,
+                        identity: AgentDeliveryIdentity) -> bool:
+        inserted = self.session.execute(
+            insert(AgentDelivery).values(
+                agent_id=identity.agent_id,
+                source_id=identity.source_id,
+                delivery_id=identity.delivery_id,
+                processed_record_id=record.id,
+                result_status=record.result_status,
+            ).on_conflict_do_nothing().returning(AgentDelivery.delivery_id)
+        ).scalar_one_or_none()
+        if inserted is not None:
+            return True
+        prior = self.find_delivery(identity)
+        if prior is None:
+            raise RuntimeError("delivery identity conflict without durable result")
+        self.session.execute(
+            update(ProcessedKafkaRecord).where(ProcessedKafkaRecord.id == record.id).values(
+                duplicate_of_id=prior[0], result_status=prior[1],
+            )
+        )
+        return False
+
+    def store_event(self, record: ProcessedKafkaRecord, event: ParsedLog,
+                    delivery: AgentDeliveryIdentity | None = None) -> bool:
         if not self._claim(record):
+            return False
+        if delivery is not None and not self._claim_delivery(record, delivery):
             return False
         event.processed_record_id = record.id
         self.session.add(event)
@@ -118,9 +158,12 @@ class SqlAlchemyProcessingRepository:
         return True
 
     def store_error(
-        self, record: ProcessedKafkaRecord, error: ProcessingError
+        self, record: ProcessedKafkaRecord, error: ProcessingError,
+        delivery: AgentDeliveryIdentity | None = None,
     ) -> bool:
         if not self._claim(record):
+            return False
+        if delivery is not None and not self._claim_delivery(record, delivery):
             return False
         error.processed_record_id = record.id
         self.session.add(error)

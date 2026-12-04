@@ -155,12 +155,33 @@ class ProcessedKafkaRecord(Base):
     kafka_partition: Mapped[int] = mapped_column(Integer, nullable=False)
     kafka_offset: Mapped[int] = mapped_column(BigInteger, nullable=False)
     result_status: Mapped[str] = mapped_column(Text, nullable=False)
+    duplicate_of_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("logs.processed_kafka_records.id", ondelete="RESTRICT")
+    )
     backend_received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
     backend_processed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
+
+
+class AgentDelivery(Base):
+    """One durable normalization outcome for a managed agent delivery ID."""
+
+    __tablename__ = "agent_deliveries"
+    __table_args__ = (
+        Index("ix_agent_deliveries_source", "source_id"),
+        {"schema": "logs"},
+    )
+    agent_id: Mapped[UUID] = mapped_column(primary_key=True)
+    source_id: Mapped[UUID] = mapped_column(primary_key=True)
+    delivery_id: Mapped[UUID] = mapped_column(primary_key=True)
+    processed_record_id: Mapped[UUID] = mapped_column(
+        ForeignKey("logs.processed_kafka_records.id", ondelete="RESTRICT"),
+        nullable=False, unique=True,
+    )
+    result_status: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 class KafkaOperationalEvent(Base):

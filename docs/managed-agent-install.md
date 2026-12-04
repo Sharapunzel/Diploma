@@ -1,8 +1,8 @@
-# Управляемый агент TASK-51: установка и границы
+# Управляемый агент: установка и границы
 
-## Итоговый HTTPS-пакет 0.1.2
+## HTTPS-пакет 0.1.5 для TASK-52
 
-Агент 0.1.2 содержит штатный Fluent Bit 5.2.1 и отправляет журналы на один
+Агент 0.1.5 содержит штатный Fluent Bit 5.2.1 и отправляет журналы на один
 HTTPS origin через `/api/v1/agent-ingest/batches`. Команды используют отдельный
 маршрут `/api/v1/agent-control` и отдельный секрет. Локальный Secure Forward
 приёмник выдаёт ACK только после полного положительного ответа тестового
@@ -10,15 +10,15 @@ HTTPS-сервера, который ждёт Kafka delivery callback по вс�
 не получает Kafka bootstrap, topic, сертификат или credentials. Контракт —
 [managed-agent-contract.md](managed-agent-contract.md).
 
-| ОС | Итоговый файл 0.1.2 |
+| ОС | Файл 0.1.5 |
 | --- | --- |
-| Ubuntu 24.04 | `diploma-managed-agent_0.1.2+ubuntu2404_amd64.deb` |
-| Ubuntu 26.04 | `diploma-managed-agent_0.1.2+ubuntu2604_amd64.deb` |
-| Debian 13 | `diploma-managed-agent_0.1.2+debian13_amd64.deb` |
-| Rocky Linux 9.5 и 10.3 | один `diploma-managed-agent-0.1.2-1.x86_64.rpm` |
-| Windows 11 x64 | `diploma-managed-agent_0.1.2_windows11_x64.msi` |
+| Ubuntu 24.04 | `diploma-managed-agent_0.1.5+ubuntu2404_amd64.deb` |
+| Ubuntu 26.04 | `diploma-managed-agent_0.1.5+ubuntu2604_amd64.deb` |
+| Debian 13 | `diploma-managed-agent_0.1.5+debian13_amd64.deb` |
+| Rocky Linux 9.5 и 10.3 | один `diploma-managed-agent-0.1.5-1.x86_64.rpm` |
+| Windows 11 x64 | `diploma-managed-agent_0.1.5_windows11_x64.msi` |
 
-Сверьте SHA-256 по `dist/managed-agent/SHA256SUMS-0.1.2.txt` до установки.
+Сверьте SHA-256 по `dist/managed-agent/SHA256SUMS-0.1.5.txt` до установки.
 Linux: `sudo dpkg -i <файл.deb>` либо `sudo rpm -Uvh <файл.rpm>`, затем
 `systemctl status diploma-managed-agent`. Windows: установите MSI с правами
 администратора, затем проверьте службу `DiplomaManagedAgent`. Путь состояния
@@ -34,11 +34,7 @@ Windows от имени администратора:
 отказ доверия или несовпадение имени не обходятся. Регистрация хранит разные
 `control.secret` и `ingest.secret` с ограниченным доступом.
 
-При обновлении старого прямого Kafka-агента контрольный канал доступен по
-прежнему секрету, но доставка остановлена до выдачи нового ingest-секрета
-командой `replace_credentials` и явного возобновления источника. Прежний
-`receiver/kafka.json` удаляется. Новым источникам Kafka topic не задаётся;
-такая команда отвергается.
+Агенту Kafka topic не задаётся; такая команда отвергается.
 
 При перевыпуске доступа выдавайте `ingest_secret` и `control_secret`
 **разными** командами `replace_credentials` с последовательными редакциями.
@@ -65,7 +61,7 @@ Windows от имени администратора:
 до чтения, хвост может быть потерян. `stop_source` завершается после полного
 подтверждения и осушения очереди, иначе возвращает `waiting`. При частичном
 успехе или потере ответа физические Kafka-дубли возможны; повтор сохраняет
-`delivery_id`. Серверное устранение второго ECS-события относится к TASK-52.
+`delivery_id`. Серверное устранение второго ECS-события выполняет долговечный consumer.
 Намеренный откат позиции — новый импорт с предупреждением о возможных дублях.
 
 Для `file` и `glob` настроены `Buffer_Max_Size 2M`, `Skip_Long_Lines On` и

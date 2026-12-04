@@ -1,0 +1,23 @@
+"""Persistence contract for server-owned managed Kafka topics."""
+
+from __future__ import annotations
+
+from contextlib import AbstractContextManager
+from typing import Protocol
+from uuid import UUID
+
+from ...models import KafkaConnection, ManagedAgent, ManagedTopic, Source
+
+
+class ManagedTopicUnit(Protocol):
+    def next_topic(self, after: UUID | None) -> ManagedTopic | None: ...
+    def topic(self, topic_id: UUID, *, lock: bool = False) -> ManagedTopic | None: ...
+    def agent(self, agent_id: UUID, *, lock: bool = False) -> ManagedAgent | None: ...
+    def connection(self, connection_id: UUID,
+                   *, lock: bool = False) -> KafkaConnection | None: ...
+    def source(self, source_id: UUID, *, lock: bool = False) -> Source | None: ...
+    def commit(self) -> None: ...
+
+
+class ManagedTopicStore(Protocol):
+    def open(self) -> AbstractContextManager[ManagedTopicUnit]: ...

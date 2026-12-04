@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 
 from ...core.errors import DomainError
 from ...kafka import KafkaConnectionConfig, KafkaMetadataClient, KafkaMetadataError
+from ...managed_identity import INTERNAL_CONNECTION_ID, INTERNAL_CONNECTION_NAME
 from ...models import KafkaConnection, Source
 from ...repositories.protocols import UnitOfWork
 from ...repositories.protocols.administration import NormalizerRepository
@@ -80,6 +81,8 @@ class KafkaConnectionServiceImpl:
         return connection
 
     def create(self, data: KafkaConnectionCreate) -> KafkaConnection:
+        if data.id == INTERNAL_CONNECTION_ID or data.name == INTERNAL_CONNECTION_NAME:
+            fail("managed_connection_reserved", "Managed Kafka connection is server-owned", 409)
         connection = KafkaConnection(
             id=data.id,
             name=data.name,
@@ -104,6 +107,9 @@ class KafkaConnectionServiceImpl:
         connection = self.repository.find_by_id_for_update(connection_id)
         if connection is None:
             fail("connection_not_found", "Kafka connection not found")
+        if (connection.id == INTERNAL_CONNECTION_ID or connection.name == INTERNAL_CONNECTION_NAME
+                or data.name == INTERNAL_CONNECTION_NAME):
+            fail("managed_connection_reserved", "Managed Kafka connection is server-owned", 409)
         values = data.model_dump(exclude_unset=True)
         changing_config = any(key in values for key in ("bootstrap_servers", "security_protocol"))
         if changing_config and self.repository.has_agent_assignments(connection.id):
@@ -128,6 +134,8 @@ class KafkaConnectionServiceImpl:
 
     def delete(self, connection_id: UUID) -> None:
         connection = self.get(connection_id)
+        if connection.id == INTERNAL_CONNECTION_ID or connection.name == INTERNAL_CONNECTION_NAME:
+            fail("managed_connection_reserved", "Managed Kafka connection is server-owned", 409)
         if self.repository.has_agent_assignments(connection.id):
             fail("agent_assignment_exists", "Revoke assigned agents before deleting the Kafka connection", 409)
         try:
@@ -198,7 +206,17 @@ class SourceServiceImpl:
         connection = self.connections.find_by_id(connection_id)
         if connection is None:
             fail("connection_not_found", "Kafka connection not found")
+        if connection.id == INTERNAL_CONNECTION_ID or connection.name == INTERNAL_CONNECTION_NAME:
+            fail("managed_connection_reserved", "Managed Kafka connection is server-owned", 409)
         return connection
+
+    def _reject_managed(self, source_id: UUID) -> None:
+        input_id = self.sources.managed_input_id(source_id)
+        if input_id is not None:
+            fail("managed_source_lifecycle_required",
+                 "Use the managed input lifecycle route for this source", 409,
+                 {"input_id": str(input_id),
+                  "path": f"/api/v1/managed-agents/inputs/{input_id}"})
 
     def _check_topic(self, connection: KafkaConnection, topic_name: str):
         config = KafkaConnectionConfig(tuple(connection.bootstrap_servers), connection.security_protocol)
@@ -268,6 +286,8 @@ class SourceServiceImpl:
         if source.is_archived:
             fail("source_archived", "Archived source cannot be changed", 409)
         values = data.model_dump(exclude_unset=True)
+        if any(key in values for key in ("connection_id", "topic_name")):
+            self._reject_managed(source_id)
         if any(key in values for key in ("connection_id", "topic_name")) and self.sources.has_agent_assignment(source.id):
             fail("agent_assignment_exists", "Remove the agent topic assignment before changing its source connection or topic", 409)
         if source.is_enabled and any(key in values for key in ("connection_id", "topic_name")):
@@ -335,6 +355,7 @@ class SourceServiceImpl:
 
     def delete(self, source_id: UUID) -> None:
         source = self.get(source_id)
+        self._reject_managed(source_id)
         if self.sources.has_agent_assignment(source.id):
             fail("agent_assignment_exists", "Remove the agent topic assignment before deleting the source", 409)
         try:
@@ -350,12 +371,16 @@ class SourceServiceImpl:
         source = self.sources.find_by_id_for_update(source_id)
         if source is None or source.source_type != "kafka":
             fail("source_not_found", "Source not found")
+        self._reject_managed(source_id)
         if source.is_archived:
             fail("source_archived", "Archived source cannot be changed", 409)
         if source.is_enabled:
             fail("source_enabled", "Enabled source normalizer cannot change", 409)
-        if data.normalizer_id is not None and self.normalizers.find_by_id(data.normalizer_id) is None:
-            fail("normalizer_not_found", "Normalizer not found")
+        if data.normalizer_id is not None:
+            if self.normalizers.find_by_id_for_update(data.normalizer_id) is None:
+                fail("normalizer_not_found", "Normalizer not found")
+            if self.sources.normalizer_in_use(data.normalizer_id, source_id):
+                fail("normalizer_in_use", "Normalizer already belongs to a source", 409)
         try:
             self.sources.update(source, {"normalizer_id": data.normalizer_id}, current_time())
             self.uow.commit()
@@ -366,6 +391,7 @@ class SourceServiceImpl:
 
     def enable(self, source_id: UUID) -> Source:
         source = self.get(source_id)
+        self._reject_managed(source_id)
         if source.is_archived:
             fail("source_archived", "Archived source cannot be enabled", 409)
         if source.normalizer_id is None:
@@ -421,6 +447,7 @@ class SourceServiceImpl:
         source = self.sources.find_by_id_for_update(source_id)
         if source is None or source.source_type != "kafka":
             fail("source_not_found", "Source not found")
+        self._reject_managed(source_id)
         try:
             self.sources.update(source, {"is_enabled": False}, current_time())
             self.uow.commit()
