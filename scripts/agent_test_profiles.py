@@ -38,6 +38,19 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
 ROOT = Path(__file__).resolve().parents[1]
+BROKER_ONLY_BACKEND_TESTS = frozenset({
+    "test_kafka_integration.py",
+    "test_window_kafka_evidence.py",
+    "test_agent_recovery.py",
+    "test_managed_topic_fix52_4.py",
+})
+
+
+def backend_db_test_nodes() -> list[str]:
+    """Select broker-independent backend tests for the PostgreSQL-only profile."""
+    return sorted(str(path.relative_to(ROOT / "backend")) for path in
+                  (ROOT / "backend/tests").glob("test_*.py")
+                  if path.name not in BROKER_ONLY_BACKEND_TESTS)
 COMPOSE = ["docker", "compose", "-f", str(ROOT / "docker-compose.yml")]
 NPM = "npm.cmd" if os.name == "nt" else "npm"
 INGEST_MATRIX_CASES = ("single10", "single30", "triple10", "mixed") * 2
@@ -2053,6 +2066,9 @@ def main() -> None:
     parser.add_argument("--managed-agent-package-target",
         choices=("ubuntu2404", "ubuntu2604", "debian13"), default="ubuntu2404",
         help="Target OS for the managed Linux package probe")
+    parser.add_argument("--managed-ingest-performance",
+        choices=("matrix", "single", "triple", "mixed", "single-archive-control"),
+        help="Measure the installed 0.1.5 agent through Nginx HTTPS and durable ECS")
     parser.add_argument("--managed-forward-remaining-case", choices=("all", "crash", "dual", "speed", "threshold", "secure", "rotation", "drain"),
         default="all", help="Select a remaining Forward gate case for a focused retry")
     parser.add_argument("--ingest-run-dir", help=argparse.SUPPRESS)
@@ -2088,6 +2104,10 @@ def main() -> None:
         parser.error("Choose only one managed prototype")
     if args.managed_forward_remaining_case != "all" and not args.managed_forward_remaining_gate:
         parser.error("--managed-forward-remaining-case requires --managed-forward-remaining-gate")
+    if args.managed_ingest_performance and (args.profile != "managed-development" or managed_probe
+            or args.ingest_baseline or args.archive_only or args.archive_performance
+            or args.pytest):
+        parser.error("--managed-ingest-performance requires managed-development alone")
     if args.detector_only and args.profile not in {"smoke-development", "smoke-production"}:
         parser.error("--detector-only requires a smoke profile")
     if args.wal and (args.profile != "backend-db" or args.rcf):
@@ -2180,6 +2200,7 @@ def main() -> None:
         if args.browser_only:
             env, compose, project = prepare(run, args.profile, include_oidc="auth.spec.ts" in selected_browsers)
         elif (args.aggregate_only or args.aggregate_performance or args.ingest_baseline
+              or args.managed_ingest_performance
               or args.archive_performance or args.managed_agent_tls_probe):
             env, compose, project = prepare(run, args.profile, include_oidc=False)
         else:
@@ -2204,6 +2225,34 @@ def main() -> None:
                                     "archive-storage-pair"} or args.archive_performance:
             env["INGEST_ARCHIVE_COMPARE"] = "1"
             compose += ["--profile", "archive"]
+        if args.managed_ingest_performance:
+            compose += ["--profile", "archive"]
+            overlay = run / "managed-performance-proxy.yml"
+            proxy_conf = run / "managed-performance-nginx.conf"
+            nginx_text = (ROOT / "nginx" / "dev.conf").read_text(encoding="utf-8")
+            marker = "    location = /api/v1/agent-ingest/batches {"
+            if nginx_text.count(marker) != 1:
+                raise RuntimeError("managed ingest Nginx location changed")
+            prefix, ingest_location = nginx_text.split(marker, 1)
+            if ingest_location.count("        access_log off;", 1) < 1:
+                raise RuntimeError("managed ingest Nginx access setting changed")
+            ingest_location = ingest_location.replace(
+                "        access_log off;",
+                "        access_log /var/log/nginx/task53_ingest.log task53;", 1)
+            proxy_conf.write_text(
+                "log_format task53 '$request_length $request_time "
+                "$upstream_response_time $status $body_bytes_sent';\n"
+                + prefix + marker + ingest_location,
+                encoding="utf-8",
+            )
+            overlay.write_text(
+                "services:\n  frontend:\n    image: nginx:1.30.5-alpine\n"
+                "    build: !reset null\n    command: [sleep, infinity]\n"
+                "    volumes: !reset []\n  proxy:\n    volumes:\n"
+                f"      - {json.dumps(proxy_conf.resolve().as_posix() + ':/etc/nginx/conf.d/default.conf:ro')}\n",
+                encoding="utf-8",
+            )
+            compose += ["-f", str(overlay)]
         if args.ingest_baseline == "archive-storage-pair":
             env["INGEST_ARCHIVE_STORAGE"] = "1"
         if args.ingest_baseline == "archive-diagnostic":
@@ -2267,9 +2316,7 @@ def main() -> None:
             else:
                 # The DB profile runs all broker-independent tests through the
                 # same disposable database runner as kafka-integration.
-                selected = sorted(str(p.relative_to(ROOT / "backend")) for p in
-                    (ROOT / "backend/tests").glob("test_*.py") if p.name not in {
-                        "test_kafka_integration.py", "test_window_kafka_evidence.py", "test_agent_recovery.py"})
+                selected = backend_db_test_nodes()
                 command([sys.executable, "scripts/run_tests.py", "--temporary", "--pytest", *selected],
                         env=env, cwd=ROOT / "backend")
             migration_env = {**env, "DATABASE_URL": env["TEST_DATABASE_URL"]}
@@ -2279,13 +2326,23 @@ def main() -> None:
         elif args.profile in {"managed-development", "managed-production"}:
             services = ["postgres", "kafka", "kafka-acls", "migrate", "api",
                         "provisioner", "agent-ingest", "proxy"]
+            if args.managed_ingest_performance:
+                command([*compose, "build", "archive-worker"], env=env)
             command([*compose, "up", "--build", "-d", "--wait", *services], env=env)
-            from managed_https_scenarios import run_managed_https_smoke
-            from managed_installed_https_scenarios import run_installed_https_smoke
-            run_managed_https_smoke(compose, env, project, run,
-                                    production=args.profile == "managed-production")
-            run_installed_https_smoke(env, project, run,
-                                      production=args.profile == "managed-production")
+            if args.managed_ingest_performance:
+                verify_kafka_metadata(compose, env)
+                verify_api_metadata(compose, env)
+                from managed_ingest_performance import run_managed_performance
+                run_managed_performance(compose, project, env, run, before,
+                                        services, args.managed_ingest_performance,
+                                        command)
+            else:
+                from managed_https_scenarios import run_managed_https_smoke
+                from managed_installed_https_scenarios import run_installed_https_smoke
+                run_managed_https_smoke(compose, env, project, run,
+                                        production=args.profile == "managed-production")
+                run_installed_https_smoke(env, project, run,
+                                          production=args.profile == "managed-production")
         elif args.profile == "kafka-integration":
             command([*compose, "up", "-d", "--no-build" if managed_probe else "--build",
                      "--wait", "postgres", "kafka", "kafka-acls"], env=env)

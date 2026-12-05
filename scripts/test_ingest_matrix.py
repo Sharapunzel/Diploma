@@ -6,6 +6,8 @@ import json
 import sys
 import time
 from collections import Counter
+from itertools import pairwise
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
@@ -13,10 +15,88 @@ import pytest
 
 from scripts import agent_test_profiles as profiles
 from scripts import ingest_baseline
+from scripts import managed_ingest_performance as managed_performance
 
 PROJECT = "diploma_t21_matrix_test"
 VOLUMES = {f"{PROJECT}_{name}" for name in ("postgres_data", "kafka_data", "frontend_node_modules")}
 DETACHED_NAME = "task46-detached-" + "0" * 32
+
+
+def test_backend_db_excludes_tests_that_need_a_real_broker():
+    nodes = {Path(node).name for node in profiles.backend_db_test_nodes()}
+    assert nodes.isdisjoint(profiles.BROKER_ONLY_BACKEND_TESTS)
+    assert "test_managed_topic_fix52_4.py" in profiles.BROKER_ONLY_BACKEND_TESTS
+    assert "test_auth_foundation.py" in nodes
+
+
+def test_managed_archive_control_uses_four_scheduled_boundaries():
+    assert managed_performance._control_targets(123.25) == (
+        153.25, 193.25, 233.25, 273.25)
+
+
+def test_managed_archive_control_rates_use_actual_counter_clocks(monkeypatch):
+    monkeypatch.setattr(managed_performance, "_tail_rows", lambda _path, offset: offset)
+    item = SimpleNamespace(name="source-0", path="synthetic.log")
+    def boundary(at, submitted, tail, complete, high, committed):
+        return {"input_seconds": at, "ecs_seconds": at + 0.1,
+                "tail_seconds": at + 0.2, "kafka_seconds": at + 0.3,
+                "input_submitted": {"source-0": submitted},
+                "tail_cursor_bytes": {"source-0": tail},
+                "complete": {"source-0": complete},
+                "kafka": {"source-0": {"partitions": [
+                    {"low": 0, "high": high, "committed_next": committed}]}}}
+    first = boundary(30, 12000, 12000, 1000, 13000, 1000)
+    last = boundary(70, 28000, 26200, 4988, 29000, 4988)
+    result = managed_performance._control_segment(first, last, item)
+    assert result["seconds"] == {"input": 40, "ecs": 40, "tail": 40, "kafka": 40}
+    assert result["input_rate"] == 400
+    assert result["tail_rate"] == 355
+    assert result["complete_delta"] == 3988
+    assert result["complete_rate"] == 99.7
+    assert result["complete_rate"] < 100
+    assert result["kafka_backlog_end"] == 24012
+    with pytest.raises(RuntimeError, match="not 40 seconds"):
+        managed_performance._control_segment(first, boundary(73, 28000, 26200,
+                                                              4988, 29000, 4988), item)
+
+
+def test_managed_archive_control_report_keeps_subthreshold_value(monkeypatch):
+    monkeypatch.setattr(managed_performance, "_tail_rows", lambda _path, offset: offset)
+    boundaries = []
+    for index in range(4):
+        at = 30 + 40 * index
+        count = 1000 + 3988 * index
+        high = 13000 + 16000 * index
+        boundaries.append({
+            "scheduled_seconds": at, "entered_seconds": at,
+            "completed_seconds": at + 0.4, "input_seconds": at,
+            "ecs_seconds": at + 0.1, "tail_seconds": at + 0.2,
+            "kafka_seconds": at + 0.3, "ecs_query_seconds": 0.02,
+            "input_submitted": {"source-0": 12000 + 16000 * index},
+            "tail_cursor_bytes": {"source-0": 12000 + 14200 * index},
+            "complete": {"source-0": count},
+            "kafka": {"source-0": {"partitions": [
+                {"low": 0, "high": high, "committed_next": count}]}}})
+    item = SimpleNamespace(name="source-0", path="synthetic.log")
+    parts = [managed_performance._control_segment(a, b, item)
+             for a, b in pairwise(boundaries)]
+    result = {
+        "control_boundaries": boundaries, "control_segments": parts,
+        "control_input_path": "synthetic.log",
+        "input_written": {"source-0": 60000},
+        "after_drain": {"database": {"sources": {"source-0": {
+            "events": {"complete": 60000},
+            "archive": {"released_complete": 60000}}}}},
+        "api_latency": {"source-0": {"observed": 20, "sample_size": 20}},
+        "integrity": {"source-0": {"physical_kafka_duplicates": 0}},
+        "feed_finished_seconds": 151.1, "drain_seconds": 300.0,
+    }
+    images = {name: "sha256:test" for name in
+              ("api", "agent-ingest", "kafka", "postgres", "archive-worker", "proxy")}
+    report = managed_performance._control_report([result, result], "debhash",
+                                                  "sha256:agent", images, "codehash")
+    assert report.count("3988 / 99.700000") == 6
+    assert "**Итог порога:** минимум 100 ECS/с не подтверждён" in report
 
 
 def test_throughput_cases_offer_sufficient_input_and_independent_sources():

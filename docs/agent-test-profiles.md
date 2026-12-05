@@ -583,7 +583,7 @@ frontend/oidc-idp. Это не минимальный запуск одних wo
 
 Временный BuildKit builder и шаги сборки Kafka используют сеть хоста только при сборке образов, чтобы разрешение имён пакетных репозиториев совпадало с обычным Docker-контейнером. Сервисы Compose продолжают работать в изолированной сети проекта; builder удаляется вместе со стендом.
 
-`frontend` запускает typecheck, lint, format:check, тесты и сборку. `backend-db` поднимает тестовую PostgreSQL и по умолчанию выполняет полный набор без трёх файлов, требующих брокер: `test_kafka_integration.py`, `test_agent_recovery.py`, `test_window_kafka_evidence.py`. Используется штатный `backend/scripts/run_tests.py --temporary`; `--pytest` выбирает профильные тесты. Эти три файла проверяются в `kafka-integration`, который поднимает PostgreSQL и Kafka с SCRAM/ACL, сверяет metadata внешнего и внутреннего listener и без `--pytest` запускает весь backend-набор через тот же runner. Для адреса и credentials тестов скрипт задаёт `KAFKA_TEST_BOOTSTRAP_SERVERS`, `KAFKA_TEST_SECURITY_PROTOCOL`, `KAFKA_TEST_READER_PASSWORD_FILE`, `KAFKA_TEST_ADMIN_PASSWORD_FILE`, `KAFKA_TEST_DEV_ALLOWED_BOOTSTRAP_SERVERS` и `TEST_DATABASE_URL`.
+`frontend` запускает typecheck, lint, format:check, тесты и сборку. `backend-db` поднимает тестовую PostgreSQL и по умолчанию выполняет полный набор без четырёх файлов, требующих брокер: `test_kafka_integration.py`, `test_agent_recovery.py`, `test_window_kafka_evidence.py`, `test_managed_topic_fix52_4.py`. Используется штатный `backend/scripts/run_tests.py --temporary`; `--pytest` выбирает профильные тесты. Эти четыре файла проверяются в `kafka-integration`, который поднимает PostgreSQL и Kafka с SCRAM/ACL, сверяет metadata внешнего и внутреннего listener и без `--pytest` запускает весь backend-набор через тот же runner. Для адреса и credentials тестов скрипт задаёт `KAFKA_TEST_BOOTSTRAP_SERVERS`, `KAFKA_TEST_SECURITY_PROTOCOL`, `KAFKA_TEST_READER_PASSWORD_FILE`, `KAFKA_TEST_ADMIN_PASSWORD_FILE`, `KAFKA_TEST_DEV_ALLOWED_BOOTSTRAP_SERVERS` и `TEST_DATABASE_URL`.
 
 `--aggregate-only` в существующих `smoke-development`, `smoke-production` и
 `end-to-end` выбирает серверный event-time сценарий без браузера. Несовместимые
@@ -846,3 +846,43 @@ host bindings через `docker inspect`. Development выполняет OIDC �
 production запускает временный браузерный контейнер в сетевом пространстве proxy.
 
 Для production OIDC smoke профиль запускает временный контейнер из `mcr.microsoft.com/playwright:v1.63.0-noble`, где Chromium 153.0.8010.12 соответствует Playwright 1.63.0 из зафиксированного `package-lock.json`. Внутри устанавливаются `libnss3-tools` для тестового CA и `socat` для доступа Chromium к proxy; по минимальному lock-файлу ставится Playwright. Контейнер запускается в сетевом пространстве proxy и удаляется после сценария. Образ удаляется при очистке, если профиль скачал его; при запуске с уже установленным образом он считается исходным ресурсом машины. Тестовый CA монтируется только в контейнер, добавляется в его системный trust store и проверяется Chromium без TLS-исключений. Development OIDC smoke использует локальный Chrome и loopback-порт синтетического IdP. Результаты находятся в каталоге текущего прогона; доверие хоста не меняется.
+
+## TASK-53: установленный агент и HTTPS-производительность
+
+Полная исходная матрица запускается так:
+
+```powershell
+python -B scripts/agent_test_profiles.py managed-development --managed-ingest-performance matrix
+```
+
+Для диагностики одного типа нагрузки вместо `matrix` можно указать `single`,
+`triple` или `mixed`: каждый селектор всё равно выполняет пару без архива и с
+архивом. Контур устанавливает DEB агента 0.1.5 в Ubuntu 24.04, проводит запись
+через Tail, локальный приёмник и Nginx HTTPS, затем сверяет Kafka, долговечные
+ECS и API «Событий». Архивный worker включается только в соответствующем
+случае. Между случаями создаются свежие тестовые БД, топики и состояние агента;
+после прогона собственные Docker-ресурсы и временные файлы удаляются.
+
+Матрица содержит два независимых одиночных повтора, три источника и смешанный
+поток с большим файлом, каждый с архивом и без него. Вывод
+`MANAGED_INGEST_RESULT` содержит данные случая, а итоговый
+`MANAGED_INGEST_MATRIX` — скорости трёх последовательных участков. Подробный
+отчёт создаётся только во временном каталоге запуска и удаляется вместе с ним;
+постоянные результаты исходных восьми случаев записаны в
+[план ответвления](../harness/branches/branch1/plan1.md). При повторном замере
+новые цифры и причинный вывод нужно сверить заново.
+Во время измерения frontend заменён тестовым контейнером для разрешения DNS
+Nginx: пользовательский интерфейс не участвует в маршруте приёма.
+
+Короткая проверка FIX-TASK-53-1 запускает только два независимых одиночных
+архивных случая на одном варианте измерителя:
+
+```powershell
+python -B scripts/agent_test_profiles.py managed-development --managed-ingest-performance single-archive-control
+```
+
+Границы снимаются на 30, 70, 110 и 150 секундах отдельным потоком, пока
+генератор продолжает подавать записи. Во временный отчёт записываются фактические
+монотонные метки каждого счётчика, длительности, вход Tail, долговечные
+`complete` ECS и позиции Kafka. Для запаса по входу генератор задаёт 400
+строк/с; проверяемый факт — чтение Tail не ниже 350/с на каждом участке.
