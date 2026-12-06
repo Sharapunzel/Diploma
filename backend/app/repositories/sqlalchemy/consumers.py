@@ -31,6 +31,13 @@ class SqlAlchemyConsumerStateRepository:
             InputProbe.source_identity == source_id,
             InputProbe.is_active.is_(True)).limit(1)) is not None
 
+    def needs_coverage_checkpoint(self, source_id: UUID) -> bool:
+        from ...models import ManagedInput
+
+        return (self.has_active_input_probe(source_id) or self.session.scalar(
+            select(ManagedInput.id).where(ManagedInput.source_id == source_id).limit(1)
+        ) is not None)
+
     def save_checkpoint(self, source_id: UUID, topic_id: str, partitions: dict, worker_instance: UUID) -> bool:
         source = self.session.scalar(select(Source).where(Source.id == source_id).with_for_update(read=True))
         if (source is None or not source.is_enabled or source.is_archived

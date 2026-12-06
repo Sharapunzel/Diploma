@@ -36,6 +36,7 @@ from ...repositories.protocols.managed_agents import (
     ManagedAgentRepository,
     ManagedConnectionConflict,
 )
+from ...telemetry_values import public_number, public_path
 from .connections import executable_rule
 
 UNIT = re.compile(r"[A-Za-z0-9_.@:-]+\.(?:service|scope|socket|timer)\Z")
@@ -48,6 +49,32 @@ def _digest(secret: str) -> str:
 
 def _fail(code: str, status: int = 409) -> None:
     raise DomainError(code, code.replace("_", " "), status)
+
+
+def _validate_report_observations(value: object) -> None:
+    if value is None:
+        return
+    if not isinstance(value, dict):
+        _fail("report_observations_invalid", 422)
+    sources = value.get("sources", [])
+    if not isinstance(sources, list) or len(sources) > 1024:
+        _fail("report_observations_invalid", 422)
+    for observed in sources:
+        if not isinstance(observed, dict) or any(
+                name in observed and type(observed[name]) is not str
+                for name in ("source_id", "status")):
+            _fail("report_observations_invalid", 422)
+        candidate = observed.get("initial_history")
+        if candidate is None:
+            continue
+        if not isinstance(candidate, dict) or any(
+                name in candidate and type(candidate[name]) is not str
+                for name in ("applicability", "state", "reason")):
+            _fail("report_observations_invalid", 422)
+        files = candidate.get("files")
+        if files is not None and (not isinstance(files, list) or len(files) > 32 or
+                                  any(not isinstance(row, dict) for row in files)):
+            _fail("report_observations_invalid", 422)
 
 
 def validate_input_settings(settings: dict, os_kind: str) -> dict:
@@ -296,7 +323,8 @@ class ManagedAgentService:
         command = ManagedCommand(id=uuid4(), agent_id=agent.id,
                                  input_id=entry.id if entry else None,
                                  revision=agent.desired_revision + 1,
-                                 kind=kind, payload=payload, state="pending")
+                                 kind=kind, payload=payload, state="pending",
+                                 updated_at=datetime.now(UTC))
         agent.desired_revision = command.revision
         self.repository.add(command)
         return command
@@ -503,10 +531,17 @@ class ManagedAgentService:
                         for entry in entries)
         if need_stop:
             if pending_stop is None:
-                self._command(agent, "stop_all_sources", {"revoke_after_stop": revoke},
+                self._command(agent, "stop_all_sources", {
+                    "revoke_after_stop": revoke,
+                    "affected_input_ids": [str(entry.id) for entry in entries]},
                               queue_after_pending=True)
-            elif revoke:
-                pending_stop.payload = {**pending_stop.payload, "revoke_after_stop": True}
+            else:
+                affected = set(pending_stop.payload.get("affected_input_ids", []))
+                affected.update(str(entry.id) for entry in entries)
+                pending_stop.payload = {**pending_stop.payload,
+                                        "revoke_after_stop": revoke or
+                                        pending_stop.payload.get("revoke_after_stop", False),
+                                        "affected_input_ids": sorted(affected)}
             for entry in entries:
                 if entry.state in {"active", "activating", "provisioning", "resuming"}:
                     entry.state = "stopping"
@@ -586,14 +621,16 @@ class ManagedAgentService:
         }}
 
     def report(self, agent: ManagedAgent, body: dict) -> dict:
+        first_activation_in_report = None
         seq = body.get("report_seq")
         if type(seq) is not int or seq <= 0:
             _fail("report_sequence_invalid", 422)
+        _validate_report_observations(body.get("observations"))
         if seq <= agent.report_seq:
             return {"protocol_version": "agent_control_v1", "report_seq": seq}
-        self._finalize_enrollment(agent)
         if seq != agent.report_seq + 1:
             _fail("report_sequence_gap")
+        self._finalize_enrollment(agent)
         command_id = body.get("command_id")
         status = body.get("status")
         if status not in {"accepted", "waiting", "applied", "failed", "observation"}:
@@ -611,6 +648,8 @@ class ManagedAgentService:
                 else command.revision - 1):
             _fail("report_revision_invalid")
         if command is not None and status in {"accepted", "waiting", "applied", "failed"}:
+            if command.state != status:
+                command.updated_at = datetime.now(UTC)
             command.state = status
             command.outcome = body.get("outcome") if isinstance(body.get("outcome"), dict) else {}
             if status in {"applied", "failed"}:
@@ -642,6 +681,8 @@ class ManagedAgentService:
                         entry.id, entry.draft_id, entry.sample_run_id))
                 elif command.kind == "activate_source":
                     if status == "applied":
+                        if entry.first_started_at is None:
+                            first_activation_in_report = entry.id
                         entry.first_started_at = datetime.now(UTC)
                         if entry.state != "stopping":
                             entry.state = "active"
@@ -658,6 +699,8 @@ class ManagedAgentService:
                 elif command.kind == "resume_source" and status in {"applied", "failed"}:
                     if entry.state != "stopping":
                         entry.state = "active" if status == "applied" else "paused"
+                    if status == "applied":
+                        entry.drain_boundary = None
                     if status == "failed":
                         source = self.repository.source(entry.source_id)
                         source.is_enabled = False
@@ -693,6 +736,7 @@ class ManagedAgentService:
                             and (command.kind != "replace_credentials" or
                                  prior.payload.get("kind") == command.payload.get("kind"))):
                         prior.state = "superseded"
+                        prior.updated_at = datetime.now(UTC)
                 self.repository.flush()
                 if not self.repository.commands(agent.id, states=("failed",)):
                     agent.applied_revision = command.revision
@@ -708,13 +752,99 @@ class ManagedAgentService:
                 entry = self.repository.input(observed_id)
                 if entry is None or entry.agent_id != agent.id:
                     continue
+                boundary = observed.get("read_boundary")
+                if isinstance(boundary, dict) and boundary.get("status") == "known":
+                    files = boundary.get("files")
+                    if (isinstance(files, list) and len(files) <= 64 and all(
+                            isinstance(item, dict)
+                            and public_path(item.get("path")) is not None
+                            and public_number(item.get("inode")) is not None
+                            and public_number(item.get("offset")) is not None
+                            for item in files)):
+                        files = [{"path": item["path"], "inode": item["inode"],
+                                  "offset": item["offset"]} for item in files]
+                        current = {(item.get("path"), item.get("inode")): item.get("offset")
+                                   for item in files}
+                        prior = entry.last_read_boundary or {}
+                        older = {(item.get("path"), item.get("inode")): item.get("offset")
+                                 for item in prior.get("files", []) if isinstance(item, dict)}
+                        if any(value > 0 and (key not in older or
+                                type(older[key]) is int and value > older[key])
+                               for key, value in current.items()):
+                            entry.last_read_progress_at = datetime.now(UTC)
+                        entry.last_read_boundary = {"status": "known", "files": files}
+                delivery = observed.get("https_kafka_boundary")
+                if isinstance(delivery, dict) and delivery.get("status") == "known":
+                    observed_at = delivery.get("last_progress_at")
+                    if (isinstance(observed_at, str) and len(observed_at) <= 64
+                            and observed_at != entry.last_delivery_observed_at):
+                        entry.last_delivery_observed_at = observed_at
+                        entry.last_delivery_received_at = datetime.now(UTC)
+                if entry.initial_history is None and isinstance(
+                        observed.get("initial_history"), dict):
+                    candidate = observed["initial_history"]
+                    files = candidate.get("files")
+                    if (candidate.get("applicability") == "not_applicable"
+                            and candidate.get("state") == "not_applicable"):
+                        entry.initial_history = {"applicability": "not_applicable",
+                                                 "state": "not_applicable"}
+                    elif (entry.first_started_at is not None
+                            and entry.id != first_activation_in_report):
+                        entry.initial_history = {"applicability": "applicable",
+                                                 "state": "unknown",
+                                                 "reason": "initial_snapshot_missing"}
+                    elif candidate.get("applicability") == "applicable":
+                        if (candidate.get("state") == "captured" and isinstance(files, list)
+                                and 0 < len(files) <= 32 and all(
+                                    isinstance(item, dict)
+                                    and public_path(item.get("path")) is not None
+                                    and public_number(item.get("inode")) not in (None, 0)
+                                    and public_number(item.get("device")) is not None
+                                    and public_number(item.get("size")) is not None
+                                    and public_number(item.get("record_count")) is not None
+                                    and item["record_count"] <= item["size"]
+                                    and isinstance(item.get("offsets_digest"), str)
+                                    and re.fullmatch(r"[0-9a-f]{64}",
+                                                     item["offsets_digest"]) is not None
+                                    and isinstance(item.get("content_digest"), str)
+                                    and re.fullmatch(r"[0-9a-f]{64}",
+                                                     item["content_digest"]) is not None
+                                    and (item.get("last_record_start") is None or
+                                         public_number(item.get("last_record_start")) is not None
+                                         and item["last_record_start"] < max(1, item["size"]))
+                                    for item in files)):
+                            files = [{key: item.get(key) for key in (
+                                "path", "inode", "device", "size", "last_record_start",
+                                "record_count", "offsets_digest", "content_digest")}
+                                     for item in files]
+                            entry.initial_history = {"applicability": "applicable",
+                                                     "state": "captured",
+                                                     "observed_at": candidate.get("observed_at"),
+                                                     "files": files}
+                        else:
+                            entry.initial_history = {"applicability": "applicable",
+                                                     "state": "unknown",
+                                                     "reason": candidate.get("reason")
+                                                     if type(candidate.get("reason")) is str and
+                                                     candidate.get("reason") in {
+                                                         "enumeration_timeout", "file_limit_exceeded",
+                                                         "no_matching_files", "file_identity_unavailable",
+                                                         "duplicate_match", "file_unavailable",
+                                                         "initial_bytes_limit",
+                                                         "file_changed_during_snapshot",
+                                                     } else "initial_snapshot_unconfirmed"}
                 warning = observed.get("tail_warning")
                 if isinstance(warning, dict) and warning.get("reason") == (
                         "Строка длиннее буфера Tail, часть журнала пропущена"):
                     entry.warning = warning["reason"]
-                if observed.get("status") in {"active", "draining"} and entry.source_id:
+                if type(observed.get("status")) is str and observed["status"] in {
+                        "active", "draining"} and entry.source_id:
                     entry.first_started_at = entry.first_started_at or datetime.now(UTC)
         agent.report_seq = seq
-        agent.last_seen_at = datetime.now(UTC)
+        received_at = datetime.now(UTC)
+        agent.last_report_at = received_at
+        agent.last_seen_at = received_at
+        if isinstance(body.get("observations"), dict):
+            agent.last_observations_received_at = received_at
         self.repository.commit()
         return {"protocol_version": "agent_control_v1", "report_seq": seq}

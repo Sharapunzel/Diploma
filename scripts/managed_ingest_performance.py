@@ -60,7 +60,8 @@ from app.services.implementations.managed_agents import ManagedAgentService
 CASES = (("single", False), ("single", True), ("triple", False),
          ("triple", True), ("mixed", False), ("mixed", True),
          ("single", False), ("single", True))
-SERVICES = ("api", "agent-ingest", "kafka", "postgres", "archive-worker")
+SERVICES = ("api", "agent-ingest", "kafka", "postgres", "archive-worker",
+            "ingest-telemetry-worker")
 BULK_ROWS = 100_000
 
 
@@ -76,7 +77,7 @@ def _installed_image(env: dict[str, str], project: str, run: Path) -> tuple[str,
     staged = _package(run)
     installer = f"{project}-agent-installer"
     image = f"{project}-installed-agent:task53"
-    package = staged / "diploma-managed-agent_0.1.5+ubuntu2404_amd64.deb"
+    package = staged / "diploma-managed-agent_0.1.6+ubuntu2404_amd64.deb"
     digest = hashlib.sha256(package.read_bytes()).hexdigest()
     if _docker(env, "ps", "-aq", "--filter", f"name=^{installer}$"):
         raise RuntimeError("installer container already exists")
@@ -93,11 +94,11 @@ def _installed_image(env: dict[str, str], project: str, run: Path) -> tuple[str,
                 "install -d /probe/bin && install -m 755 "
                 "/probe/packages/systemctl /probe/bin/systemctl && "
                 "PATH=/probe/bin:$PATH dpkg -i "
-                "/probe/packages/diploma-managed-agent_0.1.5+ubuntu2404_amd64.deb "
+                "/probe/packages/diploma-managed-agent_0.1.6+ubuntu2404_amd64.deb "
                 ">/tmp/dpkg.log 2>&1", timeout=360)
         version = _docker(env, "exec", installer,
                           "/opt/diploma-managed-agent/managed-agent", "version")
-        if "0.1.5" not in version:
+        if "0.1.6" not in version:
             raise RuntimeError("installed package version mismatch")
         _docker(env, "commit", "--change",
                 f"LABEL task53.project={project}", installer, image, timeout=120)
@@ -719,7 +720,7 @@ def _report(results: list[dict], digest: str, image_id: str,
         "## Условия и воспроизведение",
         "",
         "- Команда: `python -B scripts/agent_test_profiles.py managed-development --managed-ingest-performance matrix`.",
-        "- Установленный DEB агента 0.1.5, Ubuntu 24.04 (контейнер), один агент на случай; ресурсные цифры контейнера не характеризуют все VM.",
+        "- Установленный DEB агента 0.1.6, Ubuntu 24.04 (контейнер), один агент на случай; ресурсные цифры контейнера не характеризуют все VM.",
         f"- SHA-256 DEB: `{digest}`; ID установленного образа: `{image_id}`.",
         f"- Git HEAD: `{revision}`; SHA-256 отпечатка исходных файлов: `{fingerprint}`.",
         "- Серверные образы (ID): " + ", ".join(
@@ -794,8 +795,8 @@ def _report(results: list[dict], digest: str, image_id: str,
         "",
         "## Ресурсы агента и сервера",
         "",
-        "| Случай | Агент CPU сред./пик % ядра | Fluent Bit CPU сред./пик % ядра | Агент RAM начало/конец/пик MiB | Fluent Bit RAM начало/конец/пик MiB | Очередь конец/пик MiB | API CPU сред./пик % | Приёмник CPU сред./пик % | Kafka CPU сред./пик % | PostgreSQL CPU сред./пик % | Архив CPU сред./пик % |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Случай | Агент CPU сред./пик % ядра | Fluent Bit CPU сред./пик % ядра | Агент RAM начало/конец/пик MiB | Fluent Bit RAM начало/конец/пик MiB | Очередь конец/пик MiB | API CPU сред./пик % | Приёмник CPU сред./пик % | Kafka CPU сред./пик % | PostgreSQL CPU сред./пик % | Архив CPU сред./пик % | Телеметрия CPU сред./пик % |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     def cpu(summary: dict) -> str:
         return f"{number(summary.get('cpu_percent_of_one_core_mean'))}/{number(summary.get('cpu_percent_of_one_core_peak'))}"
@@ -815,7 +816,8 @@ def _report(results: list[dict], digest: str, image_id: str,
             f"{number(queue[-1]/2**20 if queue else None)}/"
             f"{number(max(queue)/2**20 if queue else None)} | "
             + " | ".join(server_cpu(server.get(service, {})) for service in
-                         ("api", "agent-ingest", "kafka", "postgres", "archive-worker"))
+                         ("api", "agent-ingest", "kafka", "postgres", "archive-worker",
+                          "ingest-telemetry-worker"))
             + " |")
     lines += [
         "",
@@ -878,7 +880,8 @@ def _report(results: list[dict], digest: str, image_id: str,
 
 
 def _control_report(results: list[dict], digest: str, image_id: str,
-                    server_images: dict[str, str], fingerprint: str) -> str:
+                    server_images: dict[str, str], fingerprint: str,
+                    selector: str = "single-archive-control") -> str:
     def positions(boundary: dict) -> tuple[int, int]:
         parts = boundary["kafka"]["source-0"]["partitions"]
         return (sum(part["high"] - part["low"] for part in parts),
@@ -886,18 +889,18 @@ def _control_report(results: list[dict], digest: str, image_id: str,
                     for part in parts))
 
     lines = [
-        "## FIX-TASK-53-1 · Проверка точных одиночных интервалов с архивом",
+        "## Точные одиночные интервалы с архивом и телеметрией",
         "",
-        ("Это отдельный опыт на исправленном измерителе; исходные восемь случаев "
-         "сохранены в плане ответвления без пересчёта. Команда: `python -B scripts/agent_test_profiles.py "
-        "managed-development --managed-ingest-performance single-archive-control`."),
-        (f"Установленный DEB 0.1.5 в Ubuntu 24.04, SHA-256 `{digest}`, образ `{image_id}`. "
+        ("Команда: `python -B scripts/agent_test_profiles.py managed-development "
+         f"--managed-ingest-performance {selector}`."),
+        (f"Установленный DEB 0.1.6 в Ubuntu 24.04, SHA-256 `{digest}`, образ `{image_id}`. "
         f"Отпечаток кода измерителя и сервера SHA-256 `{fingerprint}`. "
         "Один агент, один источник, 400 строк/с в генераторе, три раздела Kafka, "
-        "те же серверные лимиты и архивный worker в обоих независимых прогонах."),
+        "те же серверные лимиты, сборщик телеметрии и архивный worker."),
         "Серверные образы (ID): " + ", ".join(
             f"{name} `{server_images[name]}`" for name in
-            ("api", "agent-ingest", "kafka", "postgres", "archive-worker", "proxy")) + ".",
+            ("api", "agent-ingest", "kafka", "postgres", "archive-worker",
+             "ingest-telemetry-worker", "proxy")) + ".",
         "",
         ("Границы запускаются отдельным потоком на 30, 70, 110 и 150 секундах "
         "монотонного времени хоста. Сначала читается счётчик уникальных "
@@ -968,7 +971,7 @@ def _control_report(results: list[dict], digest: str, image_id: str,
              for part in result["control_segments"]]
     lines += [
         "",
-        ("**Итог порога:** все шесть корректно измеренных участков ≥100 ECS/с."
+        (f"**Итог порога:** все {len(passed)} корректно измеренных участка ≥100 ECS/с."
          if all(passed) else
          "**Итог порога:** минимум 100 ECS/с не подтверждён на всех участках; "
          "значения ниже порога приведены без округления в таблице."),
@@ -1222,7 +1225,7 @@ def _case(compose: list[str], project: str, env: dict, run: Path, image: str,
             rates_main = _interval_rates(boundaries[0], boundaries[-1], inputs)
         result = {
             "case": name, "archive_enabled": archived,
-            "package_sha256": digest, "package_version": "0.1.5",
+            "package_sha256": digest, "package_version": "0.1.6",
             "agent_os": "Ubuntu 24.04 container", "input_rates": rates,
             "host_background": host_background,
             "agent_idle": _process_summary(
@@ -1307,10 +1310,13 @@ def run_managed_performance(compose: list[str], project: str, env: dict, run: Pa
             server_images[service] = _docker(
                 env, "image", "inspect", "--format", "{{.Id}}",
                 f"{project}-archive-worker")
+    control_mode = selector in ("single-archive-control", "single-archive-telemetry")
     if selector == "matrix":
         cases = CASES
     elif selector == "single-archive-control":
         cases = (("single", True), ("single", True))
+    elif selector == "single-archive-telemetry":
+        cases = (("single", True),)
     else:
         cases = ((selector, False), (selector, True))
     results = []
@@ -1326,17 +1332,27 @@ def run_managed_performance(compose: list[str], project: str, env: dict, run: Pa
         current_image_id = _docker(env, "image", "inspect", "--format", "{{.Id}}", image)
         if current_image_id != image_id:
             raise RuntimeError("installed package image changed during matrix")
-        if selector == "single-archive-control":
+        if control_mode:
             for service in ("api", "agent-ingest", "kafka", "postgres",
-                            "archive-worker", "proxy"):
+                            "archive-worker", "ingest-telemetry-worker", "proxy"):
                 cid = command([*compose, "ps", "-q", service], env=env,
                               capture=True).strip()
                 if not cid or _docker(env, "inspect", "--format", "{{.Image}}",
                                       cid) != server_images[service]:
                     raise RuntimeError(f"server image changed for {service}")
         result = _case(compose, project, env, run, image, digest, name, archived,
-                       command, precise_boundaries=selector == "single-archive-control")
-        if selector == "single-archive-control":
+                       command, precise_boundaries=control_mode)
+        telemetry_log = subprocess.run(
+            ["docker", "logs", "--tail", "200",
+             f"{project}-ingest-telemetry-worker-1"], env=env,
+            capture_output=True, text=True, check=False, timeout=15)
+        profiles = [line.split("telemetry_pass_profile", 1)[1].strip()
+                    for line in (telemetry_log.stdout + telemetry_log.stderr).splitlines()
+                    if "telemetry_pass_profile" in line]
+        print("TELEMETRY_WORKER_PROFILE " + json.dumps({
+            "case": len(results) + 1, "samples": profiles[-20:]},
+            separators=(",", ":")), flush=True)
+        if control_mode:
             expected = result["input_written"]["source-0"]
             source = result["after_drain"]["database"]["sources"]["source-0"]
             api = result["api_latency"]["source-0"]
@@ -1356,9 +1372,9 @@ def run_managed_performance(compose: list[str], project: str, env: dict, run: Pa
         report_path.write_text(
             _report(results, digest, image_id, server_images, revision, fingerprint),
             encoding="utf-8", newline="\n")
-    elif selector == "single-archive-control":
+    elif control_mode:
         report_path.write_text(
-            _control_report(results, digest, image_id, server_images, fingerprint),
+            _control_report(results, digest, image_id, server_images, fingerprint, selector),
             encoding="utf-8", newline="\n")
     print("MANAGED_INGEST_MATRIX " + json.dumps({"package_sha256": digest,
           "agent_image_id": image_id, "code_sha256": fingerprint,

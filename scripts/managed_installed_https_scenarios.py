@@ -54,8 +54,8 @@ def _wait(label: str, condition, *, seconds: int = 120) -> None:
 
 def _package(run: Path) -> Path:
     source = ROOT / "dist" / "managed-agent"
-    name = "diploma-managed-agent_0.1.5+ubuntu2404_amd64.deb"
-    manifest = source / "SHA256SUMS-0.1.5.txt"
+    name = "diploma-managed-agent_0.1.6+ubuntu2404_amd64.deb"
+    manifest = source / "SHA256SUMS-0.1.6.txt"
     checks = {name: digest for digest, name in (
         line.split("  ", 1) for line in manifest.read_text(
             encoding="utf-8").splitlines() if line.strip()
@@ -110,15 +110,15 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
              "install -d /probe/bin && install -d -m 700 /probe/state && "
              "install -m 755 /probe/packages/systemctl /probe/bin/systemctl && "
              "PATH=/probe/bin:$PATH dpkg -i "
-             "/probe/packages/diploma-managed-agent_0.1.5+ubuntu2404_amd64.deb "
+             "/probe/packages/diploma-managed-agent_0.1.6+ubuntu2404_amd64.deb "
              ">/tmp/dpkg.log 2>&1 && "
              "printf 'ok installed HTTPS Tail\\n' > /tmp/managed-agent.log",
              timeout=300)
         version = _run("docker", "exec", name,
                        "/opt/diploma-managed-agent/managed-agent", "version")
-        if "0.1.5" not in version:
+        if "0.1.6" not in version:
             raise RuntimeError("installed agent version mismatch")
-        print("Installed 0.1.5 DEB and bundled Fluent Bit", flush=True)
+        print("Installed 0.1.6 DEB and bundled Fluent Bit", flush=True)
         _run("docker", "exec", "-d", name, "sh", "-c",
              "socat TCP-LISTEN:443,bind=127.0.0.1,fork,reuseaddr "
              f"TCP:proxy:{proxy_port} >/tmp/relay.log 2>&1")
@@ -231,7 +231,7 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
                 return session.get(ManagedInput, input_id).state == "paused"
 
         _wait("installed package stop and Kafka drain", paused)
-        print("Installed 0.1.5 DEB: HTTPS Nginx enrollment, Tail sample, work ECS, drain passed",
+        print("Installed 0.1.6 DEB: HTTPS Nginx enrollment, Tail sample, work ECS, drain passed",
               flush=True)
     except Exception:
         if container_started:

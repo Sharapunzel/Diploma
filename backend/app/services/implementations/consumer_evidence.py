@@ -12,7 +12,7 @@ class ConsumerEvidenceService:
         self.uow = uow
 
     def has_active_probe(self, source_id: UUID) -> bool:
-        return self.repository.has_active_input_probe(source_id)
+        return self.repository.needs_coverage_checkpoint(source_id)
 
     def record_checkpoint(self, source_id: UUID, topic_id: str, partitions: dict, worker_instance: UUID) -> bool:
         try:

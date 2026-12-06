@@ -1,6 +1,24 @@
 name: diploma
 
 services:
+  ingest-telemetry-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.ingest_telemetry_worker"]
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-diploma_user}:${POSTGRES_PASSWORD:-diploma_password}@postgres:5432/${POSTGRES_DB:-diploma_db}
+      ARCHIVE_ROOT: /var/lib/diploma/archive
+    volumes:
+      - archive_data:/var/lib/diploma/archive:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks: [internal]
+
   archive-worker:
     profiles: [archive]
     build:

@@ -20,7 +20,8 @@ from sqlalchemy.dialects.postgresql import ARRAY, INET, JSONB
 from sqlalchemy.orm import Session, load_only
 
 from ...ecs import ValidatedEcsFilter
-from ...models import ParsedLog
+from ...models import EventArchiveEvent, ParsedLog
+from .telemetry import increment_storage_tally
 
 
 def _nested_json_path(field_name: str, value):
@@ -289,6 +290,12 @@ class SqlAlchemyParsedLogRepository:
 
     def delete(self, log: ParsedLog) -> None:
         self.session.delete(log)
+        if log.source_identity is not None:
+            archived = self.session.scalar(select(EventArchiveEvent.event_id).where(
+                EventArchiveEvent.event_id == log.id).limit(1)) is not None
+            increment_storage_tally(self.session, log.source_identity,
+                                    **({"released_hot": 1} if archived else
+                                       {"deleted_events": 1, "deleted_hot": 1}))
 
     def delete_many(
         self, source_id: UUID | None, processed_from: datetime | None,
@@ -307,5 +314,19 @@ class SqlAlchemyParsedLogRepository:
 
             event_time = _timestamp_expression()
             statement = statement.where(event_time >= timestamp_from, event_time < timestamp_to)
-        result = self.session.execute(statement)
-        return result.rowcount or 0
+        removed = statement.returning(ParsedLog.id, ParsedLog.source_identity).cte(
+            "removed_hot_logs")
+        counts = self.session.execute(select(
+            removed.c.source_identity,
+            func.count().label("removed"),
+            func.count(EventArchiveEvent.event_id).label("archived"),
+        ).select_from(removed.outerjoin(EventArchiveEvent,
+            EventArchiveEvent.event_id == removed.c.id)).group_by(
+            removed.c.source_identity)).all()
+        for identity, removed_count, archived_count in counts:
+            if identity is not None:
+                increment_storage_tally(self.session, identity,
+                    deleted_events=removed_count - archived_count,
+                    deleted_hot=removed_count - archived_count,
+                    released_hot=archived_count)
+        return sum(removed_count for _, removed_count, _ in counts)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MAX_BODY = 4 * 1024 * 1024
 MAX_RECORDS = 128
@@ -17,6 +17,8 @@ class IngestRecord(BaseModel):
     timestamp: str
     log: str | None = None
     payload_too_large: bool | None = None
+    origin_path: str | None = Field(default=None, max_length=1024)
+    origin_offset: int | None = Field(default=None, ge=0, le=2**63 - 1)
 
     @model_validator(mode="after")
     def bounded(self):
@@ -27,6 +29,11 @@ class IngestRecord(BaseModel):
                 raise ValueError("marker cannot contain a log")
         elif self.payload_too_large is not None or self.log is None or len(self.log.encode("utf-8")) > MAX_LOG:
             raise ValueError("invalid log or marker")
+        if (self.origin_path is None) != (self.origin_offset is None):
+            raise ValueError("incomplete Tail coordinates")
+        if self.origin_path is not None and (not self.origin_path or
+                any(ord(char) < 32 for char in self.origin_path)):
+            raise ValueError("invalid Tail path")
         return self
 
 

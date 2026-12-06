@@ -18,7 +18,7 @@ Rocky Linux 9.5/10.3 x86_64: тем же изолированным Buildx build
 `managed_agent/packaging/Dockerfile.rpm` с контекстом `.` и
 `--target package --output type=local,dest=<каталог артефактов>`.
 Скрипт `build_rpm.py` создаёт один файл
-`diploma-managed-agent-0.1.5-1.x86_64.rpm` для обеих систем. Сборочный smoke
+`diploma-managed-agent-0.1.6-1.x86_64.rpm` для обеих систем. Сборочный smoke
 идёт на glibc 2.34; встроенная в wheel `libgcc_s.so.1` исключена из
 PyInstaller bundle, чтобы использовать системную библиотеку Rocky 9.5.
 Проверять один и тот же SHA-256 файла при установке в обе VM.
@@ -29,7 +29,7 @@ Windows 11 x64: установить закреплённые Python завис�
 `fluent-bit-5.2.1-win64.zip`, затем запустить `build_msi.py --agent-dir
 <PyInstaller/dist/managed-agent> --fluent-zip <ZIP> --wix <WiX 6.0.2>
 --work .test_runs/runs/<run-id>/wix --output
-dist/managed-agent/diploma-managed-agent_0.1.5_windows11_x64.msi`.
+dist/managed-agent/diploma-managed-agent_0.1.6_windows11_x64.msi`.
 Если официальный ZIP временно недоступен, сборщик принимает только ранее
 проверенный MSI с закреплённым SHA-256 через `--prior-msi` и извлечённые из
 него EXE/DLL через `--fluent-extracted`. Бинарники должны совпасть с
@@ -40,6 +40,7 @@ WiX `msi validate` проверяет таблицы MSI. Рабочий кат�
 Перед выпуском выполнить матрицу установки и обновления на всех целевых ОС.
 Текущий контракт и ограничения установки — в `docs/managed-agent-install.md`
 и `docs/managed-agent-contract.md`; результаты принятой TASK-51 закреплены
-в `harness/branches/branch1/plan1.md`. Выпуск 0.1.5 включает HTTPS-путь
-TASK-52 и исправляет освобождение Windows cursor DB после разовой пробы Tail;
+в `harness/branches/branch1/plan1.md`. Выпуск 0.1.6 добавляет служебные
+координаты Tail и снимок исходной части для TASK-54; выпуск 0.1.5 включает
+HTTPS-путь TASK-52 и исправляет освобождение Windows cursor DB после разовой пробы Tail;
 файлы 0.1.2 и 0.1.3 сохраняются отдельно для проверки обновления.

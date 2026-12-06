@@ -17,9 +17,8 @@ except ModuleNotFoundError:
     sys.modules["msgpack"] = types.ModuleType("msgpack")
 
 from managed_agent.fluent_config import SourceSpec
-from managed_agent.runtime import AgentRuntime, TAIL_SKIP_WARNING
+from managed_agent.runtime import TAIL_SKIP_WARNING, AgentRuntime
 from managed_agent.state import State
-
 
 OLD_INGEST = "synthetic-ingest-secret-before-rotation-0001"
 OLD_CONTROL = "synthetic-control-secret-before-rotation-0001"
@@ -50,6 +49,7 @@ def runtime(state: State, root: Path) -> AgentRuntime:
     agent.windows = False
     agent.fluent_user = None
     agent.processes = {}
+    agent.process_started_monotonic = {}
     agent.process_logs = {}
     agent.process_log_offsets = {}
     agent.delivery_lock = threading.Lock()

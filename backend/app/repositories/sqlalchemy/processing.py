@@ -1,3 +1,4 @@
+import hashlib
 from uuid import UUID, uuid4
 
 from sqlalchemy import select, update
@@ -128,6 +129,10 @@ class SqlAlchemyProcessingRepository:
                 delivery_id=identity.delivery_id,
                 processed_record_id=record.id,
                 result_status=record.result_status,
+                origin_path=identity.origin_path,
+                origin_path_hash=hashlib.sha256(identity.origin_path.encode("utf-8")).hexdigest()
+                if identity.origin_path else None,
+                origin_offset=identity.origin_offset,
             ).on_conflict_do_nothing().returning(AgentDelivery.delivery_id)
         ).scalar_one_or_none()
         if inserted is not None:

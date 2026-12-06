@@ -51,6 +51,9 @@ class ManagedAgent(Base):
     applied_settings: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False,
                                                               server_default=text("'{}'::jsonb"))
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_report_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_observations_received_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True))
     observations: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False,
                                                          server_default=text("'{}'::jsonb"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),
@@ -82,6 +85,12 @@ class ManagedInput(Base):
     state: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'draft'"))
     warning: Mapped[str | None] = mapped_column(Text)
     drain_warning: Mapped[str | None] = mapped_column(Text)
+    initial_history: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    drain_boundary: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    last_read_boundary: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    last_read_progress_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_delivery_observed_at: Mapped[str | None] = mapped_column(Text)
+    last_delivery_received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),
                                                  nullable=False, server_default=text("CURRENT_TIMESTAMP"))
 
@@ -106,6 +115,7 @@ class ManagedCommand(Base):
     outcome: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),
                                                  nullable=False, server_default=text("CURRENT_TIMESTAMP"))
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ManagedTopic(Base):

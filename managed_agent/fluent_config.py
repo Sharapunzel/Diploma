@@ -80,6 +80,9 @@ def render(spec: SourceSpec, *, state_dir: Path, ca_file: Path,
                         f"    Read_from_Head {'On' if spec.read_from_head else 'Off'}\n"
                         f"    Refresh_Interval {spec.refresh_interval}\n"
                         f"    Rotate_Wait {spec.rotate_wait}\n")
+        # Service metadata for proving progress through the original file
+        # boundary. Neither value is added to the source log or ECS payload.
+        input_config += "    Path_Key __diploma_path\n    Offset_Key __diploma_offset\n"
         input_config += (f"    Buffer_Max_Size {TAIL_BUFFER_MAX_SIZE_BYTES // (1024 * 1024)}M\n"
                          "    Skip_Long_Lines On\n"
                          "    Truncate_Long_Lines Off\n")

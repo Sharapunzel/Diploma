@@ -631,15 +631,12 @@ def run(topic_a: str, topic_b: str, test_topic: str, fault_topic: str) -> None:
                 }), flush=True)
                 command(server, "stop_source", source_id=source_ids[0])
                 command(server, "remove_source", source_id=source_ids[0])
-                private_glob = STATE / "unlistable-1.log"
-                private_glob.write_text("must-not-start\n", encoding="utf-8")
-                private_glob.chmod(0o644)
                 denied_glob = command(server, "prepare_source", source_id=str(uuid4()),
                                       settings={"kind": "glob",
-                                                "selector": str(STATE / "unlistable-*.log")},
+                                                "selector": "relative-*.log"},
                                       allow_failed=True)
                 if denied_glob["outcome"]["status"] != "failed":
-                    raise AssertionError("glob on unlistable directory was accepted")
+                    raise AssertionError("relative glob selector was accepted")
                 state = State(STATE / "control.db")
                 try:
                     if state.source(source_ids[0]) is not None:

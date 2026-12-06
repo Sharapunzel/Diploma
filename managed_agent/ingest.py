@@ -29,16 +29,24 @@ class IngestRejected(IngestUnavailable):
         self.status = status
 
 
-def _bounded_record(record: dict[str, str]) -> dict[str, Any]:
+def _bounded_record(record: dict[str, Any]) -> dict[str, Any]:
     delivery_id = str(UUID(record["delivery_id"]))
     timestamp = record["timestamp"]
     log = record["log"]
     if not isinstance(timestamp, str) or not isinstance(log, str):
         raise TypeError("invalid ingest record")
+    result: dict[str, Any] = {"delivery_id": delivery_id, "timestamp": timestamp}
+    if "origin_path" in record or "origin_offset" in record:
+        path, offset = record.get("origin_path"), record.get("origin_offset")
+        if (not isinstance(path, str) or not path or len(path) > 1024
+                or type(offset) is not int or offset < 0):
+            raise TypeError("invalid Tail coordinates")
+        result.update(origin_path=path, origin_offset=offset)
     if len(log.encode("utf-8")) > MAX_RECORD:
-        return {"delivery_id": delivery_id, "timestamp": timestamp,
-                "payload_too_large": True}
-    return {"delivery_id": delivery_id, "timestamp": timestamp, "log": log}
+        result["payload_too_large"] = True
+    else:
+        result["log"] = log
+    return result
 
 
 def _body(agent_id: str, source_id: str | None, input_id: str, kind: str,

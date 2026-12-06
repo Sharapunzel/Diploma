@@ -29,6 +29,7 @@ from cryptography.hazmat.primitives import hashes
 from .control import PROTOCOL, ControlClient, ControlError, _client
 from .fluent_config import SourceSpec, render
 from .forward import ForwardReceiver
+from .history import initial_files, verify_initial_files
 from .identity import (
     ensure_local_identity,
     identity_generation,
@@ -55,10 +56,21 @@ def _utc() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _queue_bytes(directory: Path) -> int:
+def _queue_bytes(directory: Path) -> int | dict[str, str]:
     storage = directory / "storage"
-    return sum(path.stat().st_size for path in storage.rglob("*") if path.is_file()) \
-        if storage.exists() else 0
+    if not storage.exists():
+        return 0
+    started = time.monotonic()
+    total = 0
+    for index, path in enumerate(storage.rglob("*")):
+        if index >= 4096 or time.monotonic() - started > 2:
+            return {"status": "unknown", "reason": "queue_measurement_limit"}
+        try:
+            if path.is_file():
+                total += path.stat().st_size
+        except OSError:
+            return {"status": "unknown", "reason": "queue_measurement_unavailable"}
+    return total
 
 
 def _file_cursor(directory: Path) -> dict[str, Any]:
@@ -68,7 +80,9 @@ def _file_cursor(directory: Path) -> dict[str, Any]:
     try:
         with closing(sqlite3.connect(f"file:{cursor.as_posix()}?mode=ro", uri=True,
                                     timeout=1)) as db:
-            rows = db.execute("SELECT name,inode,offset FROM in_tail_files").fetchall()
+            rows = db.execute("SELECT name,inode,offset FROM in_tail_files LIMIT 65").fetchall()
+        if len(rows) > 64:
+            return {"status": "unknown", "reason": "cursor_file_limit"}
         return {"status": "known", "files": [
             {"path": row[0], "inode": row[1], "offset": row[2]} for row in rows]}
     except (sqlite3.Error, OSError):
@@ -129,6 +143,7 @@ class AgentRuntime:
         self.fluent_user = fluent_user
         self.child_identity: Any | None = None
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
+        self.process_started_monotonic: dict[str, float] = {}
         self.process_logs: dict[str, Any] = {}
         self.process_log_offsets: dict[str, int] = {}
         self.pending_ingest_faults: queue.SimpleQueue[tuple[str, int]] = queue.SimpleQueue()
@@ -142,6 +157,7 @@ class AgentRuntime:
         self.access_pending: dict[str, tuple[threading.Thread, dict[str, Any]]] = {}
         self.access_lock = threading.Lock()
         self.stop_event = threading.Event()
+        self.started_monotonic = time.monotonic()
         self.fluent_root = state_dir / "fluent"
         private_directory(self.fluent_root)
         if self.windows:
@@ -278,13 +294,20 @@ class AgentRuntime:
                 return spec.source_id
         return None
 
-    def _on_confirmed(self, tag: str, count: int) -> None:
+    def _on_confirmed(self, tag: str, records: list[dict[str, Any]]) -> None:
         with self.delivery_lock:
             old = self.delivery_progress.get(tag, {})
+            files = dict(old.get("files", {}))
+            for record in records:
+                path, offset = record.get("origin_path"), record.get("origin_offset")
+                if isinstance(path, str) and type(offset) is int and (
+                        path in files or len(files) < 64):
+                    files[path] = max(files.get(path, 0), offset)
             self.delivery_progress[tag] = {
                 "confirmed_records_since_start":
-                    int(old.get("confirmed_records_since_start", 0)) + count,
+                    int(old.get("confirmed_records_since_start", 0)) + len(records),
                 "last_delivery_at": _utc(),
+                "files": files,
             }
 
     def _start_receiver(self) -> None:
@@ -420,6 +443,11 @@ class AgentRuntime:
             self._stop_source_process(spec.source_id)
         if self.receiver is None:
             raise RuntimeError("HTTPS receiver is not configured")
+        history_key = f"initial_history:{spec.source_id}"
+        first_attempt = not drain and self.state.get(f"first_started:{spec.source_id}") is None
+        captured_now = first_attempt and self.state.get(history_key) is None
+        if captured_now:
+            self.state.set(history_key, json.dumps(initial_files(spec), ensure_ascii=False))
         config = self._render_source(spec, drain=drain)
         log_path = self._source_dir(spec.source_id) / "fluent-bit.log"
         handle = log_path.open("ab", buffering=0)
@@ -441,6 +469,7 @@ class AgentRuntime:
             raise
         self.process_logs[spec.source_id] = handle
         self.processes[spec.source_id] = process
+        self.process_started_monotonic[spec.source_id] = time.monotonic()
         offset_key = f"tail_diag_offset:{spec.source_id}"
         saved_offset = self.state.get(offset_key)
         if saved_offset is None:
@@ -463,6 +492,11 @@ class AgentRuntime:
                         if code is not None:
                             raise SourceStartError(
                                 f"Fluent Bit exited during startup ({code})")
+                        if captured_now:
+                            saved = json.loads(self.state.get(history_key) or "{}")
+                            if saved.get("state") == "prepared":
+                                saved["state"] = "captured"
+                                self.state.set(history_key, json.dumps(saved, ensure_ascii=False))
                         return
                 time.sleep(0.1)
             raise SourceStartError("Fluent Bit startup not confirmed")
@@ -552,6 +586,7 @@ class AgentRuntime:
         if process is not None and self.windows:
             process.close()
         self.processes.pop(source_id, None)
+        self.process_started_monotonic.pop(source_id, None)
         self.process_log_offsets.pop(source_id, None)
         handle = self.process_logs.pop(source_id, None)
         if handle is not None:
@@ -1049,6 +1084,7 @@ class AgentRuntime:
                     read_state = {"status": "unavailable", "reason": access["reason"]}
             with self.delivery_lock:
                 delivery = self.delivery_progress.get(spec.tag)
+            history = json.loads(self.state.get(f"initial_history:{spec.source_id}") or "null")
             rows.append({"source_id": spec.source_id, "kind": spec.kind,
                          "selector": spec.selector,
                          "status": status, "revision": revision,
@@ -1065,6 +1101,10 @@ class AgentRuntime:
                          "source_file_present": file_present,
                          "source_access": access,
                          "process_running": bool(process and process.poll() is None),
+                         "process_uptime_seconds": int(
+                             time.monotonic() - self.process_started_monotonic[spec.source_id])
+                         if process and process.poll() is None and
+                            spec.source_id in self.process_started_monotonic else None,
                          "read_state": read_state,
                          "rotation_risk": ((read_state["status"] == "paused" or
                                             status in {"paused", "draining"} or
@@ -1075,16 +1115,23 @@ class AgentRuntime:
                                            if spec.kind in {"file", "glob"}
                                            else {"status": "unknown",
                                                  "reason": "cursor observation unavailable"}),
+                         "initial_history": history,
+                         "initial_files_status": verify_initial_files(history)
+                         if isinstance(history, dict) and history.get("state") == "captured"
+                         else {"state": "unknown", "reason": "initial_snapshot_unconfirmed"},
                          "https_kafka_boundary": ({"status": "known",
                                              "confirmed_records_since_start":
                                              delivery["confirmed_records_since_start"],
                                              "last_progress_at": delivery["last_delivery_at"],
+                                             "files": delivery["files"],
                                              "note": "HTTPS 200 confirms Kafka, not ECS"}
                                             if delivery else {"status": "unknown",
                                                               "reason": "no callback since start"}),
                          "delivery_progress": delivery if delivery else {
                              "status": "unknown", "reason": "no confirmed packets since start"}})
         return {"service": "running", "receiver": "running" if self.receiver else "unconfigured",
+                "observed_at": _utc(),
+                "uptime_seconds": int(time.monotonic() - self.started_monotonic),
                 "sources": rows}
 
     def serve(self, *, poll_interval: float = 5) -> None:

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import threading
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 from uuid import uuid4
@@ -15,7 +16,7 @@ except ModuleNotFoundError:
     sys.modules["msgpack"] = types.ModuleType("msgpack")
 
 from managed_agent.fluent_config import SourceSpec
-from managed_agent.runtime import AgentRuntime, TAIL_SKIP_WARNING
+from managed_agent.runtime import TAIL_SKIP_WARNING, AgentRuntime
 from managed_agent.state import State
 
 
@@ -29,6 +30,8 @@ def runtime_with_source(state: State, root: Path, source: SourceSpec) -> AgentRu
     runtime.state = state
     runtime.fluent_root = root / "fluent"
     runtime.processes = {source.source_id: RunningChild()}
+    runtime.process_started_monotonic = {source.source_id: time.monotonic()}
+    runtime.started_monotonic = time.monotonic()
     runtime.process_log_offsets = {
         source.source_id: int(state.get(f"tail_diag_offset:{source.source_id}", "0"))}
     runtime.delivery_lock = threading.Lock()

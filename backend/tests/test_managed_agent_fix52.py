@@ -22,7 +22,6 @@ from app.managed_identity import (
     INTERNAL_CONNECTION_NAME,
 )
 from app.models import (
-    AgentDelivery,
     KafkaConnection,
     KafkaOperationalEvent,
     ManagedAgent,
@@ -129,19 +128,26 @@ def test_failed_report_keeps_applied_revision_until_same_command_recovers(
         first = session.scalar(select(ManagedCommand).where(
             ManagedCommand.agent_id == agent_id))
         report = {"report_seq": 1, "command_id": str(first.id),
-                  "status": "failed", "revision": 1,
+                  "status": "waiting", "revision": 0,
                   "outcome": {"reason": "synthetic TLS refusal"}}
+        service.report(service.authenticate(agent_id, secret["control_secret"]), report)
+        transition_at = first.updated_at
+        service.report(service.authenticate(agent_id, secret["control_secret"]), {
+            **report, "report_seq": 2,
+        })
+        assert first.updated_at == transition_at
+        report = {**report, "report_seq": 3, "status": "failed", "revision": 1}
         service.report(service.authenticate(agent_id, secret["control_secret"]), report)
         assert (agent.desired_revision, agent.terminal_revision,
                 agent.applied_revision) == (1, 1, 0)
         assert service.report(service.authenticate(
-            agent_id, secret["control_secret"]), report)["report_seq"] == 1
+            agent_id, secret["control_secret"]), report)["report_seq"] == 3
         assert first.outcome["reason"] == "synthetic TLS refusal"
         service.update_endpoint(agent_id, "https://second.example", None)
         second = session.scalar(select(ManagedCommand).where(
             ManagedCommand.agent_id == agent_id, ManagedCommand.revision == 2))
         service.report(service.authenticate(agent_id, secret["control_secret"]), {
-            "report_seq": 2, "command_id": str(second.id),
+            "report_seq": 4, "command_id": str(second.id),
             "status": "applied", "revision": 2, "outcome": {},
         })
         assert (agent.desired_revision, agent.terminal_revision,
@@ -276,16 +282,24 @@ def test_managed_migration_rejects_nonempty_downgrade_and_allows_empty_cycle(
         service = ManagedAgentService(SqlAlchemyManagedAgentRepository(session))
         created = service.create_agent("synthetic edge", "linux")
         agent_id = UUID(created["agent_id"])
+        before_revision = _revision(session)
+        topic_ids = set(session.scalars(select(ManagedTopic.id).where(
+            ManagedTopic.agent_id == agent_id)))
+        assert topic_ids
         failure = _migration(url, "downgrade", "0033_agent_delivery", succeeds=False)
         assert "downgrade would discard managed_topics" in failure
         session.expire_all()
-        assert _revision(session) == "0038_managed_ingest_uncertain"
+        assert _revision(session) == before_revision
         assert session.get(ManagedAgent, agent_id) is not None
+        assert set(session.scalars(select(ManagedTopic.id).where(
+            ManagedTopic.agent_id == agent_id))) == topic_ids
         session.execute(text("DELETE FROM app.managed_topics"))
         session.execute(text("DELETE FROM app.managed_agents"))
         session.commit()
     _migration(url, "downgrade", "0033_agent_delivery")
     _migration(url, "upgrade", "head")
+    with database.session_factory() as session:
+        assert _revision(session) == before_revision
 
 
 @pytest.mark.parametrize("pending_hash,queued_command", [
@@ -300,29 +314,39 @@ def test_rotation_migration_keeps_pending_secret_or_command(
         agent = session.get(ManagedAgent, agent_id)
         if pending_hash:
             agent.pending_control_secret_hash = "synthetic-hash"
+        command_id = uuid4() if queued_command else None
         if queued_command:
-            session.add(ManagedCommand(id=uuid4(), agent_id=agent_id, revision=1,
+            session.add(ManagedCommand(id=command_id, agent_id=agent_id, revision=1,
                                        kind="replace_credentials",
                                        payload={"kind": "control_secret"},
                                        state="pending"))
         session.commit()
+        before_revision = _revision(session)
         failure = _migration(url, "downgrade", "0034_managed_agents", succeeds=False)
         assert "downgrade would discard" in failure
         session.expire_all()
-        assert _revision(session) == "0038_managed_ingest_uncertain"
+        assert _revision(session) == before_revision
         assert session.get(ManagedAgent, agent_id) is not None
+        if pending_hash:
+            assert agent.pending_control_secret_hash == "synthetic-hash"
+        if command_id is not None:
+            assert session.get(ManagedCommand, command_id).state == "pending"
         if queued_command:
             session.execute(text("DELETE FROM app.managed_commands"))
         agent.pending_control_secret_hash = None
         session.commit()
     _migration(url, "downgrade", "0034_managed_agents")
     _migration(url, "upgrade", "head")
+    with database.session_factory() as session:
+        assert _revision(session) == before_revision
 
 
 def test_delivery_migration_keeps_receipts_and_duplicate_links(
     isolated_migration_database,
 ):
     url, database = isolated_migration_database
+    with database.session_factory() as session:
+        before_revision = _revision(session)
     _migration(url, "downgrade", "0033_agent_delivery")
     with database.session_factory() as session:
         received = datetime.now(UTC)
@@ -333,18 +357,31 @@ def test_delivery_migration_keeps_receipts_and_duplicate_links(
             backend_received_at=received, backend_processed_at=received)
         session.add(first)
         session.flush()
-        session.add(AgentDelivery(agent_id=uuid4(), source_id=uuid4(),
-                                  delivery_id=uuid4(), processed_record_id=first_id,
-                                  result_status="complete"))
+        receipt = {"agent_id": uuid4(), "source_id": uuid4(),
+                   "delivery_id": uuid4(), "processed_record_id": first_id,
+                   "result_status": "complete"}
+        session.execute(text("""
+            INSERT INTO logs.agent_deliveries
+                (agent_id, source_id, delivery_id, processed_record_id, result_status)
+            VALUES (:agent_id, :source_id, :delivery_id, :processed_record_id,
+                    :result_status)
+        """), receipt)
         session.commit()
         failure = _migration(url, "downgrade", "0032_event_archive_coordinates",
                              succeeds=False)
         assert "managed delivery receipts" in failure
         session.expire_all()
         assert _revision(session) == "0033_agent_delivery"
+        assert session.scalar(text("""
+            SELECT count(*) FROM logs.agent_deliveries
+            WHERE agent_id = :agent_id AND source_id = :source_id
+                AND delivery_id = :delivery_id
+                AND processed_record_id = :processed_record_id
+        """), receipt) == 1
         session.execute(text("DELETE FROM logs.agent_deliveries"))
+        second_id = uuid4()
         second = ProcessedKafkaRecord(
-            id=uuid4(), connection_identity=first.connection_identity,
+            id=second_id, connection_identity=first.connection_identity,
             kafka_topic="synthetic", kafka_partition=0, kafka_offset=1,
             result_status="complete", duplicate_of_id=first_id,
             backend_received_at=received, backend_processed_at=received)
@@ -355,10 +392,16 @@ def test_delivery_migration_keeps_receipts_and_duplicate_links(
         assert "duplicate Kafka links" in failure
         session.expire_all()
         assert _revision(session) == "0033_agent_delivery"
+        assert session.scalar(text("""
+            SELECT count(*) FROM logs.processed_kafka_records
+            WHERE id = :second_id AND duplicate_of_id = :first_id
+        """), {"second_id": second_id, "first_id": first_id}) == 1
         second.duplicate_of_id = None
         session.commit()
     _migration(url, "downgrade", "0032_event_archive_coordinates")
     _migration(url, "upgrade", "head")
+    with database.session_factory() as session:
+        assert _revision(session) == before_revision
 
 
 def test_retention_gap_drain_has_visible_terminal_outcome(

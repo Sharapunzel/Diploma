@@ -70,7 +70,7 @@ def build(*, agent_dir: Path, fluent_zip: Path | None,
             or sha256(fluent_bin / "fluent-bit.dll") != FLUENT_DLL_SHA256):
         raise ValueError("pinned Fluent Bit 5.2.1 binary checksum mismatch")
     manifest = {
-        "agent_version": "0.1.5", "fluent_bit_version": "5.2.1",
+        "agent_version": "0.1.6", "fluent_bit_version": "5.2.1",
         "fluent_bit_commit": FLUENT_COMMIT,
         "fluent_bit_origin": "https://packages.fluentbit.io/windows/fluent-bit-5.2.1-win64.zip",
         "fluent_bit_archive_sha256": FLUENT_ZIP_SHA256,

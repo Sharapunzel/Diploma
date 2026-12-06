@@ -24,10 +24,12 @@ class ManagedDrainService:
         self.cursor: UUID | None = None
 
     @staticmethod
-    def _finish(unit: ManagedDrainUnit, entry, agent, source, any_gap: bool) -> None:
+    def _finish(unit: ManagedDrainUnit, entry, agent, source, any_gap: bool,
+                boundary: dict) -> None:
         source.is_enabled = False
         entry.state = "paused_with_gap" if any_gap else "paused"
         entry.drain_warning = "retention_gap_confirmed" if any_gap else None
+        entry.drain_boundary = boundary
         if (agent.revoke_pending and not unit.has_unfinished(agent.id)
                 and not unit.has_pending_stop(agent.id)):
             agent.revoked_at = datetime.now(UTC)
@@ -72,7 +74,9 @@ class ManagedDrainService:
                                 and not unit.has_work_evidence(entry.id, source.id))
                 if never_opened:
                     source = unit.lock_source(source.id)
-                    self._finish(unit, entry, agent, source, False)
+                    self._finish(unit, entry, agent, source, False,
+                                 {"topic_identity": None, "partitions": {},
+                                  "observed_at": datetime.now(UTC).isoformat()})
                     return True
                 entry.drain_warning = "topic_identity_unavailable"
                 unit.commit()
@@ -128,7 +132,12 @@ class ManagedDrainService:
                     unit.commit()
                     return False
                 source = unit.lock_source(source_id)
-                self._finish(unit, entry, agent, source, any_gap)
+                self._finish(unit, entry, agent, source, any_gap,
+                             {"topic_identity": topic_identity,
+                              "partitions": {str(partition): high
+                                             for partition, (_low, high)
+                                             in watermarks.items()},
+                              "observed_at": datetime.now(UTC).isoformat()})
                 return True
             except Exception as error:  # noqa: BLE001 -- preserve unknown drain state.
                 LOG.warning("managed_drain_retry", extra={

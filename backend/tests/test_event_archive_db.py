@@ -40,6 +40,7 @@ from app.models import (
     ParsedLog,
     ProcessedKafkaRecord,
     Source,
+    SourceStorageTally,
 )
 from app.repositories.sqlalchemy import SqlAlchemyUnitOfWork
 from app.repositories.sqlalchemy.aggregates import SqlAlchemyAggregateRepository
@@ -362,12 +363,19 @@ def test_hot_archive_mixed_roundtrip_release_and_exact_delete(context):
         before = events.search(source_id, request)
         assert len(before.items) == 2
         assert copy_all(archive, source_id) == 3
+        session.expire_all()
+        tally = session.get(SourceStorageTally, source_id)
+        assert tally.copied_events == 3
+        assert tally.released_hot == 0
+        assert tally.logical_bytes > 0 and tally.archive_file_bytes > 0
         mixed = events.search(source_id, request)
         assert [events.ids.decode(item.id) for item in mixed.items] == [
             events.ids.decode(item.id) for item in before.items
         ]
         assert events.get(source_id, events.ids.encode(first)).details.raw == "first"
         assert archive.release_hot(source_id) == 3
+        session.expire_all()
+        assert session.get(SourceStorageTally, source_id).released_hot == 3
         archived = events.search(source_id, request)
         assert [events.ids.decode(item.id) for item in archived.items] == [
             events.ids.decode(item.id) for item in before.items
@@ -379,6 +387,10 @@ def test_hot_archive_mixed_roundtrip_release_and_exact_delete(context):
         assert preview.event_count == 2 and preview.archive_only_count == 2
         result = deletion.confirm(uuid4(), "delete-day", preview)
         assert result.status == "completed" and result.selected_count == 2
+        session.expire_all()
+        tally = session.get(SourceStorageTally, source_id)
+        assert tally.copied_events == 1 and tally.deleted_events == 2
+        assert tally.released_hot == 3 and tally.deleted_hot == 0
         assert events.search(source_id, request).items == []
         with pytest.raises(DomainError) as deleted:
             events.get(source_id, events.ids.encode(first))
@@ -1057,6 +1069,9 @@ def test_hot_only_deletion_rejects_same_count_and_bytes_with_other_id(context):
         try:
             assert archive.repository.tombstone_single(source_id, first)
             session.commit()
+            session.expire_all()
+            tally = session.get(SourceStorageTally, source_id)
+            assert (tally.deleted_events, tally.deleted_hot) == (1, 1)
         finally:
             archive.repository.unlock(source_id)
         second = write_event(context, stamp)
@@ -1093,6 +1108,8 @@ def test_two_copy_workers_serialize_the_same_source(context):
         assert EventArchiveServiceImpl(second, ArchiveFileStore(root)).archive_next_page(source_id) == 1
         assert second.locator(source_id, event_id) is not None
         assert len(list(root.rglob("*.eca"))) == 1
+        second_session.expire_all()
+        assert second_session.get(SourceStorageTally, source_id).copied_events == 1
     finally:
         first_session.close()
         second_session.close()
@@ -1339,9 +1356,16 @@ def test_bulk_delete_rejects_copied_and_archive_only_events_across_sources(conte
             timestamp_from=stamp + timedelta(days=1),
             timestamp_to=stamp + timedelta(days=2),
         )).deleted_count == 1
+        session.expire_all()
+        tally = session.get(SourceStorageTally, source_id)
+        assert (tally.copied_events, tally.released_hot, tally.deleted_events,
+                tally.deleted_hot) == (1, 1, 1, 1)
         assert session.get(ParsedLog, same_source_hot) is None
         assert events.get(source_id, events.ids.encode(copied))
         assert bulk.delete_many(ParsedLogBulkDeleteRequest(source_id=other_source)).deleted_count == 1
+        session.expire_all()
+        other_tally = session.get(SourceStorageTally, other_source)
+        assert (other_tally.deleted_events, other_tally.deleted_hot) == (1, 1)
         assert session.get(ParsedLog, hot) is None
     finally:
         session.close()

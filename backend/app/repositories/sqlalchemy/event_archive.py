@@ -37,6 +37,7 @@ from ...models import (
     Source,
 )
 from .events import _filter_clause, _timestamp_expression
+from .telemetry import increment_storage_tally
 
 
 class SqlAlchemyEventArchiveRepository:
@@ -214,8 +215,16 @@ class SqlAlchemyEventArchiveRepository:
             fluent_bit_collected_at=current_rows[event_id].fluent_bit_collected_at,
             event_time_reason=current_rows[event_id].event_time_reason,
         ) for event_id, ordinal, event_time, created_at, size in part.locators)
+        self._increment_storage(part.source_identity, copied_events=part.event_count,
+                                logical_bytes=part.uncompressed_bytes,
+                                archive_file_bytes=part.file_bytes,
+                                active_file_bytes=part.file_bytes,
+                                last_copied_at=now)
         self.session.commit()
         return True
+
+    def _increment_storage(self, source_identity: UUID, **changes) -> None:
+        increment_storage_tally(self.session, source_identity, **changes)
 
     def bump_generation(self, source_identity: UUID) -> None:
         row = self.session.get(EventArchiveEpoch, source_identity, with_for_update=True)
@@ -227,6 +236,11 @@ class SqlAlchemyEventArchiveRepository:
 
     def report_failure(self, event_id: UUID, reason: str) -> None:
         self.session.merge(EventArchiveFailure(event_id=event_id, reason=reason))
+        source_id = self.session.scalar(select(ParsedLog.source_identity).where(
+            ParsedLog.id == event_id))
+        if source_id is not None:
+            self._increment_storage(source_id, last_error_reason=reason,
+                                    last_error_at=self.session.scalar(select(func.clock_timestamp())))
         self.session.commit()
 
     def generation(self, source_identity: UUID) -> int:
@@ -384,6 +398,7 @@ class SqlAlchemyEventArchiveRepository:
                                                 source_identity=source_identity,
                                                 event_time=event_time))
         self.session.delete(hot)
+        self._increment_storage(source_identity, deleted_events=1, deleted_hot=1)
         self.bump_generation(source_identity)
         return True
 
@@ -726,6 +741,7 @@ class SqlAlchemyEventArchiveRepository:
         if blocker is not None:
             raise ValueError("aggregate_calculation_active")
         now = self.session.scalar(select(func.clock_timestamp()))
+        copied_delta = logical_delta = active_bytes_delta = physical_bytes_delta = 0
         for old_part, replacement in replacements:
             old = self.session.scalar(select(EventArchivePart).where(
                 EventArchivePart.id == old_part.id,
@@ -767,6 +783,14 @@ class SqlAlchemyEventArchiveRepository:
                     locator.serialized_bytes = size
             old.retired_at = now
             old.retired_by_operation_id = operation_id
+            copied_delta -= old.event_count
+            logical_delta -= old.uncompressed_bytes
+            active_bytes_delta -= old.file_bytes
+            if replacement:
+                copied_delta += replacement.event_count
+                logical_delta += replacement.uncompressed_bytes
+                active_bytes_delta += replacement.file_bytes
+                physical_bytes_delta += replacement.file_bytes
         selected_query = select(EventArchiveDeletionMember.event_id).where(
             EventArchiveDeletionMember.operation_id == operation_id)
         self.session.execute(delete(EventArchiveEvent).where(
@@ -781,6 +805,12 @@ class SqlAlchemyEventArchiveRepository:
         operation.status = "completed"
         operation.deleted_hot_count = removed_hot
         operation.finished_at = now
+        self._increment_storage(operation.source_identity,
+                                copied_events=copied_delta,
+                                logical_bytes=logical_delta,
+                                active_file_bytes=active_bytes_delta,
+                                archive_file_bytes=physical_bytes_delta,
+                                deleted_events=len(selected), deleted_hot=removed_hot)
         self.bump_generation(operation.source_identity)
         self.session.commit()
         return removed_hot
@@ -799,6 +829,7 @@ class SqlAlchemyEventArchiveRepository:
         operation = self.session.get(EventArchiveDeletion, part.retired_by_operation_id)
         if operation:
             operation.freed_file_bytes += part.file_bytes
+        self._increment_storage(part.source_identity, archive_file_bytes=-part.file_bytes)
         part.retired_by_operation_id = None
         self.session.commit()
 
@@ -841,5 +872,7 @@ class SqlAlchemyEventArchiveRepository:
         removed = self.session.execute(delete(ParsedLog).where(
             ParsedLog.id.in_(event_ids), ParsedLog.source_identity == source_identity
         )).rowcount
+        if removed:
+            self._increment_storage(source_identity, released_hot=removed)
         self.session.commit()
         return removed

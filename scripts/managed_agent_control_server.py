@@ -156,8 +156,9 @@ class Handler(BaseHTTPRequestHandler):
                     value = {"timestamp": record["timestamp"], "log": record["log"]}
                 else:
                     raise ValueError("invalid ingest record shape")
-                headers = {"delivery_id": delivery_id.encode(),
-                           "source_id": source_id.encode()}
+                headers = {"delivery_id": delivery_id.encode()}
+                if source_id is not None:
+                    headers["source_id"] = source_id.encode()
                 if oversized:
                     headers["payload_too_large"] = b"true"
                 if kind == "sample":

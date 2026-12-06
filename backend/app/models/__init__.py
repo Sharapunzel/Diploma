@@ -69,6 +69,12 @@ from .managed_agent import (
     ManagedTopic,
 )
 from .oidc_provider import OidcProvider
+from .telemetry import (
+    SourceStorageTally,
+    SourceTelemetryHour,
+    SourceTelemetryMinute,
+    SourceTelemetryState,
+)
 
 __all__ = [
     "AgentDelivery",
@@ -129,6 +135,10 @@ __all__ = [
     "Role",
     "Source",
     "SourceInterruption",
+    "SourceStorageTally",
+    "SourceTelemetryHour",
+    "SourceTelemetryMinute",
+    "SourceTelemetryState",
     "User",
     "WorkingWindowPoint",
 ]

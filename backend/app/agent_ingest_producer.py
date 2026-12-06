@@ -95,6 +95,11 @@ class ConfluentDeliveryProducer:
                 ("diploma-source-id", str(source_id).encode("ascii")),
                 ("diploma-delivery-id", str(record["delivery_id"]).encode("ascii")),
             ]
+            if record.get("origin_path") is not None:
+                headers.extend([
+                    ("diploma-origin-path", record["origin_path"].encode("utf-8")),
+                    ("diploma-origin-offset", str(record["origin_offset"]).encode("ascii")),
+                ])
             if record.get("payload_too_large") is True:
                 headers.append(("diploma-payload-too-large", b"1"))
                 value = b""

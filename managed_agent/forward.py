@@ -135,10 +135,19 @@ def decode_packet(packet: Any) -> tuple[str, list[dict[str, str]], str]:
             raise ForwardProtocolError("invalid delivery ID") from exc
         log = body.get("log")
         if not isinstance(log, str):
-            log = json.dumps({k: v for k, v in body.items() if k != "delivery_id"},
+            log = json.dumps({k: v for k, v in body.items() if k not in (
+                "delivery_id", "__diploma_path", "__diploma_offset")},
                              ensure_ascii=False, sort_keys=True, default=str)
-        records.append({"timestamp": _timestamp(event[0]), "log": log,
-                        "delivery_id": delivery_id})
+        record = {"timestamp": _timestamp(event[0]), "log": log,
+                  "delivery_id": delivery_id}
+        path = body.get("__diploma_path")
+        offset = body.get("__diploma_offset")
+        if (isinstance(path, str) and path and len(path) <= 1024
+                and not any(ord(char) < 32 for char in path)
+                and type(offset) is int and 0 <= offset <= 2**63 - 1):
+            record["origin_path"] = path
+            record["origin_offset"] = offset
+        records.append(record)
     return tag, records, chunk
 
 
@@ -147,7 +156,7 @@ class ForwardReceiver:
                  shared_key: bytes,
                  source_for_tag: Callable[[str], str | None],
                  deliver: Callable[[str, list[dict[str, str]]], int],
-                 on_confirmed: Callable[[str, int], None] | None = None,
+                 on_confirmed: Callable[[str, list[dict[str, Any]]], None] | None = None,
                  on_rejected: Callable[[str, int], None] | None = None):
         if host not in ("127.0.0.1", "::1"):
             raise ValueError("receiver must bind only to loopback")
@@ -284,7 +293,7 @@ class ForwardReceiver:
                     return
                 connection.sendall(msgpack.packb({"ack": chunk}))
                 if self.on_confirmed is not None:
-                    self.on_confirmed(tag, len(records))
+                    self.on_confirmed(tag, records)
         except (OSError, ssl.SSLError, ForwardProtocolError, ValueError) as exc:
             LOG.warning("Forward connection ended: %s", type(exc).__name__)
         finally:

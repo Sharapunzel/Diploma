@@ -13,6 +13,7 @@ from sqlalchemy import (
     Integer,
     LargeBinary,
     Numeric,
+    String,
     Text,
     text,
 )
@@ -172,6 +173,8 @@ class AgentDelivery(Base):
     __tablename__ = "agent_deliveries"
     __table_args__ = (
         Index("ix_agent_deliveries_source", "source_id"),
+        Index("ix_agent_deliveries_source_origin", "source_id", "origin_path_hash",
+              "origin_offset"),
         {"schema": "logs"},
     )
     agent_id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -182,6 +185,9 @@ class AgentDelivery(Base):
         nullable=False, unique=True,
     )
     result_status: Mapped[str] = mapped_column(Text, nullable=False)
+    origin_path: Mapped[str | None] = mapped_column(Text)
+    origin_path_hash: Mapped[str | None] = mapped_column(String(64))
+    origin_offset: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class KafkaOperationalEvent(Base):

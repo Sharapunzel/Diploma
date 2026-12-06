@@ -22,6 +22,8 @@ class AgentDeliveryIdentity:
     agent_id: UUID
     source_id: UUID
     delivery_id: UUID
+    origin_path: str | None = None
+    origin_offset: int | None = None
 
 
 @dataclass(frozen=True)

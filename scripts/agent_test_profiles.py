@@ -2067,8 +2067,9 @@ def main() -> None:
         choices=("ubuntu2404", "ubuntu2604", "debian13"), default="ubuntu2404",
         help="Target OS for the managed Linux package probe")
     parser.add_argument("--managed-ingest-performance",
-        choices=("matrix", "single", "triple", "mixed", "single-archive-control"),
-        help="Measure the installed 0.1.5 agent through Nginx HTTPS and durable ECS")
+        choices=("matrix", "single", "triple", "mixed", "single-archive-control",
+                 "single-archive-telemetry"),
+        help="Measure the installed 0.1.6 agent through Nginx HTTPS and durable ECS")
     parser.add_argument("--managed-forward-remaining-case", choices=("all", "crash", "dual", "speed", "threshold", "secure", "rotation", "drain"),
         default="all", help="Select a remaining Forward gate case for a focused retry")
     parser.add_argument("--ingest-run-dir", help=argparse.SUPPRESS)
@@ -2325,7 +2326,7 @@ def main() -> None:
             command([sys.executable, "-m", "alembic", "check"], env=migration_env, cwd=ROOT / "backend")
         elif args.profile in {"managed-development", "managed-production"}:
             services = ["postgres", "kafka", "kafka-acls", "migrate", "api",
-                        "provisioner", "agent-ingest", "proxy"]
+                        "provisioner", "agent-ingest", "ingest-telemetry-worker", "proxy"]
             if args.managed_ingest_performance:
                 command([*compose, "build", "archive-worker"], env=env)
             command([*compose, "up", "--build", "-d", "--wait", *services], env=env)

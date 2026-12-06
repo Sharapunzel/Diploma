@@ -81,13 +81,31 @@ def _managed_metadata(message: KafkaMessage, source_id: UUID
     if not values:
         return None, message.rejected_size
     required = {"diploma-agent-id", "diploma-source-id", "diploma-delivery-id"}
-    if not required.issubset(values) or set(values) - required - {"diploma-payload-too-large"}:
+    optional = {"diploma-payload-too-large", "diploma-origin-path", "diploma-origin-offset"}
+    if not required.issubset(values) or set(values) - required - optional:
         raise ProcessingSystemError("invalid_agent_metadata")
     try:
+        path_bytes = values.get("diploma-origin-path")
+        offset_bytes = values.get("diploma-origin-offset")
+        path = None
+        offset = None
+        if path_bytes is not None and offset_bytes is not None:
+            try:
+                candidate_path = path_bytes.decode("utf-8")
+                candidate_offset = int(offset_bytes.decode("ascii"))
+            except (UnicodeDecodeError, ValueError):
+                pass
+            else:
+                if (candidate_path and len(candidate_path) <= 1024
+                        and not any(ord(char) < 32 for char in candidate_path)
+                        and 0 <= candidate_offset <= 2**63 - 1):
+                    path, offset = candidate_path, candidate_offset
         identity = AgentDeliveryIdentity(
             UUID((values["diploma-agent-id"] or b"").decode("ascii")),
             UUID((values["diploma-source-id"] or b"").decode("ascii")),
             UUID((values["diploma-delivery-id"] or b"").decode("ascii")),
+            path,
+            offset,
         )
     except (UnicodeDecodeError, ValueError) as error:
         raise ProcessingSystemError("invalid_agent_metadata") from error

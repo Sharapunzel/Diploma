@@ -39,7 +39,7 @@ def stage_probe_product(project_root: Path, staging: Path) -> None:
 
 def checked_package(package_dir: Path, target: str) -> Path:
     """Select the final package by exact name and verify its release manifest."""
-    versions = ("0.1.5", "0.1.4", "0.1.3", "0.1.2")
+    versions = ("0.1.6", "0.1.5", "0.1.4", "0.1.3", "0.1.2")
     matches = [version for version in versions if
                (package_dir / f"SHA256SUMS-{version}.txt").is_file() and
                (package_dir / f"diploma-managed-agent_{version}+{target}_amd64.deb").is_file()]
