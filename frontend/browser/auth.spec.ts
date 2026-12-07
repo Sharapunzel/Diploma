@@ -414,20 +414,21 @@ test("mobile navigation, account layout and viewport bounds", async ({
       "events.read",
       "aggregates.read",
       "detectors.read",
+      "findings.read",
       "users.read",
       "settings.read",
     ]),
   );
   const expectedLinks = [
     { label: "Главная", path: "/" },
-    { label: "Подключения", path: "/connections" },
     { label: "Источники", path: "/sources" },
+    { label: "Внешние источники", path: "/external-sources" },
     { label: "Агенты", path: "/agents" },
     { label: "Нормализаторы", path: "/normalizers" },
-    { label: "Диагностика", path: "/diagnostics" },
     { label: "События", path: "/events" },
     { label: "Агрегаты", path: "/aggregates" },
     { label: "Детекторы", path: "/detectors" },
+    { label: "Находки", path: "/findings" },
     { label: "Администрирование", path: "/administration" },
   ];
   const verifyLinks = async (nav: Locator) => {
@@ -451,7 +452,7 @@ test("mobile navigation, account layout and viewport bounds", async ({
         .map((title) => title.textContent?.trim()),
     );
   expect(desktopGroupHeadings).toEqual([
-    "Обработка данных",
+    "Получение данных",
     "Анализ данных",
     "Аномалии",
     "Управление",
@@ -666,7 +667,7 @@ test("mobile navigation, account layout and viewport bounds", async ({
             items.map((item) => item.getAttribute("aria-label")),
           ),
       ).toEqual([
-        "Обработка данных",
+        "Получение данных",
         "Анализ данных",
         "Аномалии",
         "Управление",
@@ -742,7 +743,7 @@ test("mobile navigation, account layout and viewport bounds", async ({
           .map((title) => title.textContent?.trim()),
       );
     expect(mobileGroupHeadings).toEqual([
-      "Обработка данных",
+      "Получение данных",
       "Анализ данных",
       "Аномалии",
       "Управление",

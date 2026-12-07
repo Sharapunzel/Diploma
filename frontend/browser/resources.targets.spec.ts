@@ -1,4 +1,4 @@
-﻿import { expect, test } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 
 import { targetLabel } from "../src/app/api/resources";
 
@@ -46,6 +46,69 @@ const pageData = (items: unknown[]) => ({
   total: items.length,
   limit: 50,
   offset: 0,
+});
+
+test("later index page wins and closing inspection invalidates pending discovery", async ({
+  page,
+}) => {
+  let releaseOlder!: () => void;
+  const olderGate = new Promise<void>((resolve) => {
+    releaseOlder = resolve;
+  });
+  let olderStarted!: () => void;
+  const olderRequest = new Promise<void>((resolve) => {
+    olderStarted = resolve;
+  });
+  let delayed = true;
+  await page.route("**/api/v1/**", async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname.replace("/api/v1", "");
+    if (path === "/auth/session") return route.fulfill({ json: session });
+    if (path === "/external-connections")
+      return route.fulfill({ json: pageData([connection]) });
+    if (path === "/external-sources")
+      return route.fulfill({ json: pageData([]) });
+    if (path.endsWith("/indices") || path.endsWith("/data-streams")) {
+      const offset = Number(url.searchParams.get("offset") || "0");
+      if (path.endsWith("/indices") && offset === 50 && delayed) {
+        olderStarted();
+        await olderGate;
+      }
+      return route.fulfill({
+        json: {
+          items: [
+            path.endsWith("/indices")
+              ? `index-page-${offset}`
+              : `stream-page-${offset}`,
+          ],
+          total: 150,
+          offset,
+          limit: 50,
+        },
+      });
+    }
+    return route.fulfill({ json: pageData([]) });
+  });
+  try {
+    await page.goto("/external-connections");
+    await page.getByRole("button", { name: "Индексы и потоки" }).click();
+    const dialog = page.getByRole("dialog", {
+      name: `Доступные цели: ${connection.name}`,
+    });
+    await expect(dialog.getByText("index-page-0")).toBeVisible();
+    const pages = dialog.locator(".ant-pagination").first();
+    await pages.locator(".ant-pagination-item-2").click();
+    await olderRequest;
+    await pages.locator(".ant-pagination-item-3").click();
+    await expect(dialog.getByText("index-page-100")).toBeVisible();
+    releaseOlder();
+    delayed = false;
+    await expect(dialog.getByText("index-page-50")).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Закрыть" }).click();
+    await expect(dialog).toHaveCount(0);
+  } finally {
+    releaseOlder();
+  }
 });
 test("external target form creates all four target contracts", async ({
   page,
@@ -96,33 +159,29 @@ test("external target form creates all four target contracts", async ({
     });
   });
 
-  await page.goto("/sources");
-  await page.getByRole("tab").nth(1).click();
+  await page.goto("/external-sources");
   for (const [index, target] of targets.entries()) {
-    await page.locator("section").last().getByRole("button").first().click();
-    const dialog = page.getByRole("dialog");
-    await dialog.getByRole("textbox").first().fill(`target-${target.type}`);
-    await dialog.locator(".ant-select-selector").nth(0).click({ force: true });
+    await page.getByRole("button", { name: "Добавить источник" }).click();
+    const dialog = page.getByRole("dialog", { name: "Новый внешний источник" });
+    await dialog
+      .getByRole("textbox", { name: "Название" })
+      .fill(`target-${target.type}`);
+    await dialog.getByRole("combobox", { name: "Подключение" }).click();
     await page.getByText(connection.name).last().click();
     if (index > 0) {
       await dialog
-        .getByText(targetLabel.index, { exact: true })
-        .click({ force: true });
+        .locator("#targetType")
+        .locator("xpath=ancestor::div[contains(@class,'ant-select-selector')]")
+        .click();
       await page
         .getByText(targetLabel[target.type], { exact: true })
         .last()
-        .click({ force: true });
+        .click();
     }
-    if (target.type.endsWith("pattern"))
-      await dialog.locator(".ant-input").last().fill(target.value);
-    else {
-      await dialog
-        .locator(".ant-select-selector")
-        .nth(2)
-        .click({ force: true });
-      await page.getByText(target.value, { exact: true }).last().click();
-    }
-    await dialog.getByRole("button").last().click();
+    await dialog
+      .getByRole("textbox", { name: "Индекс, маска или поток" })
+      .fill(target.value);
+    await dialog.getByRole("button", { name: "Сохранить" }).click();
     await expect.poll(() => created.length).toBe(index + 1);
     expect(created[index]).toEqual({
       name: `target-${target.type}`,
@@ -161,97 +220,89 @@ test("duplicate external target conflict stays in the form and does not show suc
             : pageData([]);
     return route.fulfill({ json: body });
   });
-  await page.goto("/sources");
-  await page.getByRole("tab").nth(1).click();
-  await page.locator("section").last().getByRole("button").first().click();
-  const dialog = page.getByRole("dialog");
-  await dialog.getByRole("textbox").first().fill("Duplicate target");
-  await dialog.locator(".ant-select-selector").nth(0).click({ force: true });
+  await page.goto("/external-sources");
+  await page.getByRole("button", { name: "Добавить источник" }).click();
+  const dialog = page.getByRole("dialog", { name: "Новый внешний источник" });
+  await dialog
+    .getByRole("textbox", { name: "Название" })
+    .fill("Duplicate target");
+  await dialog.getByRole("combobox", { name: "Подключение" }).click();
   await page.getByText(connection.name).last().click();
-  await dialog.locator(".ant-select-selector").nth(2).click({ force: true });
-  await page.getByText("task15-index", { exact: true }).last().click();
-  await dialog.getByRole("button").last().click();
+  await dialog
+    .getByRole("textbox", { name: "Индекс, маска или поток" })
+    .fill("task15-index");
+  await dialog.getByRole("button", { name: "Сохранить" }).click();
   await expect.poll(() => creates).toBe(1);
   await expect(dialog).toBeVisible();
   await expect(page.getByRole("alert")).toBeVisible();
 });
 
-test("Kafka source can receive and later clear a normalizer through the UI", async ({
+test("switching an external target type requires a fresh target name", async ({
   page,
 }) => {
-  const normalizer = {
-    id: "00000000-0000-4000-8000-000000000131",
-    name: "Ready smoke rule",
-    version: 1,
-    rule_status: "ready",
-  };
-  const source: Record<string, unknown> = {
-    id: "00000000-0000-4000-8000-000000000132",
-    source_type: "kafka",
-    name: "Normalizer source",
-    connection_id: "00000000-0000-4000-8000-000000000133",
-    topic_name: "task15-topic",
-    normalizer_id: null,
+  const source = {
+    id: "00000000-0000-4000-8000-000000000221",
+    source_type: "external",
+    name: "Changing target",
+    external_connection_id: connection.id,
+    target_type: "index",
+    index_name: "old-index",
+    index_pattern: null,
+    data_stream_name: null,
+    data_stream_pattern: null,
     is_enabled: false,
     is_archived: false,
-    created_at: "2026-10-01T00:00:00Z",
-    updated_at: "2026-10-01T00:00:00Z",
   };
-  const assignments: unknown[] = [];
+  const payloads: unknown[] = [];
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
     const method = route.request().method();
-    if (method === "PUT" && path.endsWith("/normalizer")) {
-      const body = route.request().postDataJSON() as {
-        normalizer_id: string | null;
-      };
-      assignments.push(body);
-      source.normalizer_id = body.normalizer_id;
-      return route.fulfill({ json: source });
+    if (method === "PATCH" && path === `/external-sources/${source.id}`) {
+      const payload = route.request().postDataJSON();
+      payloads.push(payload);
+      return route.fulfill({ json: { ...source, ...payload } });
     }
     const body =
       path === "/auth/session"
         ? session
-        : path === "/sources"
-          ? pageData([source])
-          : path === "/kafka-connections"
-            ? pageData([
-                {
-                  id: source.connection_id,
-                  name: "Kafka fixture",
-                  bootstrap_servers: ["kafka:9092"],
-                  security_protocol: "PLAINTEXT",
-                },
-              ])
-            : path === "/normalizers"
-              ? pageData([normalizer])
-              : path === `/normalizers/${normalizer.id}`
-                ? normalizer
-                : pageData([]);
+        : path === "/external-connections"
+          ? pageData([connection])
+          : path === "/external-sources"
+            ? pageData([source])
+            : pageData([]);
     return route.fulfill({ json: body });
   });
-  await page.goto("/sources");
-  const row = page.getByRole("row").filter({ hasText: "Normalizer source" });
-  await row.getByRole("button").nth(1).click();
-  const dialog = page.getByRole("dialog");
-  await dialog.getByRole("combobox").click();
+  await page.goto("/external-sources");
   await page
-    .locator(".ant-select-dropdown:visible .ant-select-item-option")
-    .nth(1)
+    .getByRole("row")
+    .filter({ hasText: source.name })
+    .getByRole("button", { name: "Изменить" })
     .click();
-  await dialog.getByRole("button").last().click();
-  await expect.poll(() => assignments.length).toBe(1);
-  expect(assignments[0]).toEqual({ normalizer_id: normalizer.id });
-  await expect(dialog).toBeHidden();
-
-  await row.getByRole("button").nth(1).click();
-  const clearDialog = page.getByRole("dialog");
-  await clearDialog.locator(".ant-select-selector").click({ force: true });
-  await page
-    .locator(".ant-select-dropdown:visible .ant-select-item-option")
-    .first()
+  const dialog = page.getByRole("dialog", {
+    name: "Изменить внешний источник",
+  });
+  await expect(
+    dialog.getByRole("textbox", { name: "Индекс, маска или поток" }),
+  ).toHaveValue("old-index");
+  await dialog
+    .locator("#targetType")
+    .locator("xpath=ancestor::div[contains(@class,'ant-select-selector')]")
     .click();
-  await clearDialog.getByRole("button").last().click();
-  await expect.poll(() => assignments.length).toBe(2);
-  expect(assignments[1]).toEqual({ normalizer_id: null });
+  await page.getByText(targetLabel.data_stream, { exact: true }).last().click();
+  await expect(
+    dialog.getByRole("textbox", { name: "Индекс, маска или поток" }),
+  ).toBeEmpty();
+  await dialog.getByRole("button", { name: "Сохранить" }).click();
+  expect(payloads).toEqual([]);
+  await dialog
+    .getByRole("textbox", { name: "Индекс, маска или поток" })
+    .fill("new-stream");
+  await dialog.getByRole("button", { name: "Сохранить" }).click();
+  await expect.poll(() => payloads.length).toBe(1);
+  expect(payloads[0]).toEqual({
+    name: source.name,
+    external_connection_id: connection.id,
+    target_type: "data_stream",
+    data_stream_name: "new-stream",
+  });
 });

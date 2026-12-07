@@ -64,7 +64,8 @@ class ExternalServiceImpl:
     def create_connection(self, data: ExternalConnectionCreate):
         item = ExternalConnection(name=data.name, base_url=data.base_url,
                                   username=data.username,
-                                  encrypted_password=self._encrypt(data.password.get_secret_value()))
+                                  encrypted_password=self._encrypt(data.password.get_secret_value()),
+                                  ca_pending=data.ca_pending)
         try:
             self.repository.add(item)
             self._commit()
@@ -107,6 +108,7 @@ class ExternalServiceImpl:
         if item is None:
             failure("external_connection_not_found", "External connection not found", 404)
         item.ca_pem = pem
+        item.ca_pending = False
         item.updated_at = datetime.now(UTC)
         self.repository.disable_sources(identity)
         self._commit()
@@ -116,11 +118,13 @@ class ExternalServiceImpl:
         if item is None:
             failure("external_connection_not_found", "External connection not found", 404)
         item.ca_pem = None
+        item.ca_pending = False
         item.updated_at = datetime.now(UTC)
         self.repository.disable_sources(identity)
         self._commit()
 
     def _names(self, connection: ExternalConnection, data_streams: bool = False):
+        self._ready(connection)
         password = self._decrypt(connection.encrypted_password)
         try:
             method = self.adapter.data_streams if data_streams else self.adapter.indices
@@ -136,6 +140,11 @@ class ExternalServiceImpl:
             }
             code, message, status = kinds.get(error.kind, ("indexer_invalid_response", "Invalid indexer response", 502))
             failure(code, message, status)
+
+    @staticmethod
+    def _ready(connection: ExternalConnection):
+        if connection.ca_pending:
+            failure("external_ca_pending", "CA update must be completed before using connection", 409)
 
     def test(self, identity: UUID):
         self._names(self.connection(identity))
@@ -159,8 +168,10 @@ class ExternalServiceImpl:
         return item
 
     def create_source(self, data: ExternalSourceCreate):
-        if self.repository.connection(data.external_connection_id) is None:
+        connection = self.repository.connection(data.external_connection_id)
+        if connection is None:
             failure("external_connection_not_found", "External connection not found", 404)
+        self._ready(connection)
         item = Source(name=data.name, source_type="external", connection_id=None,
                       external_connection_id=data.external_connection_id,
                       topic_name=None, normalizer_id=None, kafka_topic_identity=None,
@@ -181,8 +192,11 @@ class ExternalServiceImpl:
         if item is None:
             failure("external_source_not_found", "External source not found", 404)
         values = data.model_dump(exclude_unset=True)
-        if "external_connection_id" in values and self.repository.connection(values["external_connection_id"]) is None:
-            failure("external_connection_not_found", "External connection not found", 404)
+        if "external_connection_id" in values:
+            connection = self.repository.connection(values["external_connection_id"])
+            if connection is None:
+                failure("external_connection_not_found", "External connection not found", 404)
+            self._ready(connection)
         if "target_type" in values:
             for key in TARGET_FIELDS:
                 values.setdefault(key, None)
@@ -205,6 +219,7 @@ class ExternalServiceImpl:
     def enable(self, identity: UUID):
         item = self.source(identity)
         connection = self.connection(item.external_connection_id)
+        self._ready(connection)
         snapshot = (item.external_connection_id, item.target_type, item.index_name,
                     item.index_pattern, item.data_stream_name, item.data_stream_pattern,
                     connection.base_url, connection.username, connection.encrypted_password,
@@ -223,6 +238,7 @@ class ExternalServiceImpl:
                 connection.base_url, connection.username, connection.encrypted_password,
                 connection.ca_pem):
             failure("external_configuration_changed", "External configuration changed during check", 409)
+        self._ready(connection)
         item.is_enabled = True
         item.updated_at = datetime.now(UTC)
         self._commit()

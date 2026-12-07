@@ -71,22 +71,35 @@ def _digest(*offsets):
 def _report(entry, *, seconds_old=0, read_offset=6, queue_bytes=0):
     now = datetime.now(UTC)
     agent = SimpleNamespace(
+        revoked_at=None,
         last_report_at=now - timedelta(seconds=seconds_old),
         last_observations_received_at=now - timedelta(seconds=seconds_old),
-        observations={"observed_at": now.isoformat(), "service": "running",
-                      "uptime_seconds": 10,
-                      "sources": [{"source_id": str(entry.id), "kind": "file",
-                                   "status": "active", "selector": "/var/log/a",
-                                   "process_running": True,
-                                   "queue_bytes": queue_bytes,
-                                   "read_boundary": {"status": "known", "files": [
-                                       {"path": "/var/log/a", "inode": 11,
-                                        "offset": read_offset}]},
-                                   "initial_files_status": {"state": "known"},
-                                   "https_kafka_boundary": {"status": "known",
-                                       "confirmed_records_since_start": 1,
-                                       "last_progress_at": now.isoformat(),
-                                       "files": {"/var/log/a": 6}}}]},
+        observations={
+            "observed_at": now.isoformat(),
+            "service": "running",
+            "uptime_seconds": 10,
+            "sources": [
+                {
+                    "source_id": str(entry.id),
+                    "kind": "file",
+                    "status": "active",
+                    "selector": "/var/log/a",
+                    "process_running": True,
+                    "queue_bytes": queue_bytes,
+                    "read_boundary": {
+                        "status": "known",
+                        "files": [{"path": "/var/log/a", "inode": 11, "offset": read_offset}],
+                    },
+                    "initial_files_status": {"state": "known"},
+                    "https_kafka_boundary": {
+                        "status": "known",
+                        "confirmed_records_since_start": 1,
+                        "last_progress_at": now.isoformat(),
+                        "files": {"/var/log/a": 6},
+                    },
+                }
+            ],
+        },
     )
     return _agent_observation(agent, entry, now)
 
@@ -1538,21 +1551,25 @@ def test_upgrade_marks_existing_managed_source_storage_baseline_unknown(
 
 
 def test_observation_time_upgrade_does_not_backfill_and_downgrade_preserves_evidence(
-        isolated_migration_database):
+    isolated_migration_database,
+):
     url, database = isolated_migration_database
     old = datetime.now(UTC) - timedelta(minutes=1)
     with database.session_factory() as session:
-        _service_instance, agent_id, _secrets, _entry, source, _normalizer = (
-            _bound_source(session))
+        _service_instance, agent_id, _secrets, _entry, source, _normalizer = _bound_source(session)
         assert session.get(ManagedAgent, agent_id).last_observations_received_at is None
+        initial_revision = _revision(session)
     _migration(url, "downgrade", "0039_ingest_telemetry_origin")
     with database.session_factory() as session:
-        session.execute(text("""
+        session.execute(
+            text("""
             UPDATE app.managed_agents
             SET last_report_at = :old,
                 observations = jsonb_build_object('service', 'running')
             WHERE id = :agent_id
-        """), {"old": old, "agent_id": agent_id})
+        """),
+            {"old": old, "agent_id": agent_id},
+        )
         session.commit()
     _migration(url, "upgrade", "head")
     with database.session_factory() as session:
@@ -1564,13 +1581,14 @@ def test_observation_time_upgrade_does_not_backfill_and_downgrade_preserves_evid
         assert read.source(source.id)["agent"]["state"] == "unknown"
         assert read.agent_summary()["unknown"] == 1
         service = ManagedAgentService(SqlAlchemyManagedAgentRepository(session))
-        service.report(agent, {"report_seq": 1, "status": "observation",
-                               "observations": {"service": "running"}})
+        service.report(
+            agent,
+            {"report_seq": 1, "status": "observation", "observations": {"service": "running"}},
+        )
         assert agent.last_observations_received_at is not None
         received = agent.last_observations_received_at
-    refused = _migration(url, "downgrade", "0039_ingest_telemetry_origin",
-                         succeeds=False)
+    refused = _migration(url, "downgrade", "0039_ingest_telemetry_origin", succeeds=False)
     assert "agent observation receive times must be preserved" in refused
     with database.session_factory() as session:
-        assert _revision(session) == "0040_agent_observation_time"
+        assert _revision(session) == initial_revision
         assert session.get(ManagedAgent, agent_id).last_observations_received_at == received

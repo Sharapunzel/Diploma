@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import secrets
 import shutil
 import subprocess
 import sys
@@ -11,13 +12,17 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid4
 
+import httpx
 from sqlalchemy import func, select
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend"))
 
+from app.cli import ADMIN_ROLE_ID
+from app.core.security import hash_password
 from app.db import Database
 from app.models import (
+    EventArchiveEvent,
     ManagedAgent,
     ManagedInput,
     ManagedSample,
@@ -25,7 +30,9 @@ from app.models import (
     Normalizer,
     ParsedLog,
 )
+from app.repositories.sqlalchemy import SqlAlchemyUserRepository
 from app.repositories.sqlalchemy.managed_agents import SqlAlchemyManagedAgentRepository
+from app.services.implementations.events import LocalEventIdCodec
 from app.services.implementations.managed_agents import ManagedAgentService
 
 
@@ -85,8 +92,70 @@ def _rule() -> dict:
     }]}
 
 
+def _archive_and_read_same_event(database: Database, env: dict[str, str],
+                                 run: Path, compose: list[str], command,
+                                 source_id: UUID, event_id: UUID,
+                                 expected_raw: str, expected_metadata: dict) -> None:
+    username = f"task55-{uuid4().hex[:12]}"
+    password = secrets.token_urlsafe(24)
+    with database.session_factory() as session:
+        SqlAlchemyUserRepository(session).create_local(
+            username, hash_password(password), "TASK-55 archive reader", ADMIN_ROLE_ID)
+        session.commit()
+    origin = "https://localhost:" + env["DEV_HTTPS_BIND"].split(":")[1]
+    root = f"/api/v1/events/sources/{source_id}"
+    codec = LocalEventIdCodec(env["OIDC_STATE_SECRET"])
+    with httpx.Client(base_url=origin, verify=str(run / "ca.pem"),
+                      trust_env=False, timeout=20) as client:
+        login = client.post("/api/v1/auth/local/login", json={
+            "username": username, "password": password})
+        login.raise_for_status()
+        csrf = login.json()["csrf_token"]
+
+        def read_event(opaque: str | None = None) -> tuple[str, dict]:
+            listing = client.post(root + "/search", json={},
+                                  headers={"X-CSRF-Token": csrf})
+            listing.raise_for_status()
+            ids = [row["id"] for row in listing.json()["items"]]
+            if len(ids) != 1 or codec.decode(ids[0]) != event_id:
+                raise RuntimeError("Archive API changed the installed event listing")
+            card_token = opaque or ids[0]
+            card = client.get(root + "/events/" + card_token)
+            card.raise_for_status()
+            body = card.json()
+            metadata = body["details"]["metadata"]
+            if (body["id"] != card_token or body["source_id"] != str(source_id)
+                    or body["details"]["raw"] != expected_raw
+                    or any(metadata.get(key) != value
+                           for key, value in expected_metadata.items())):
+                raise RuntimeError("Archive API changed installed event content or provenance")
+            return ids[0], body
+
+        opaque, before = read_event()
+        command([*compose, "--profile", "archive", "up", "-d", "--no-build",
+                 "--wait", "archive-worker"], env=env)
+
+        def released() -> bool:
+            with database.session_factory() as session:
+                archived = session.scalar(select(EventArchiveEvent).where(
+                    EventArchiveEvent.source_identity == source_id,
+                    EventArchiveEvent.event_id == event_id))
+                return archived is not None and session.get(ParsedLog, event_id) is None
+
+        _wait("installed event archive and hot release", released, seconds=120)
+        command([*compose, "--profile", "archive", "stop", "archive-worker"], env=env)
+        new_token, after = read_event(opaque)
+        if after != before or codec.decode(new_token) != event_id:
+            raise RuntimeError("Installed event changed after archive release")
+    print(f"Installed archive E2E: source={source_id} event={event_id} "
+          "same API card after release", flush=True)
+
+
 def run_installed_https_smoke(env: dict[str, str], project: str,
-                              run: Path, *, production: bool) -> None:
+                              run: Path, *, production: bool, archive: bool = False,
+                              compose: list[str] | None = None, command=None) -> None:
+    if archive and (production or compose is None or command is None):
+        raise ValueError("Archive E2E requires the isolated managed development Compose")
     staged = _package(run)
     name = f"{project}-installed-https"
     # A test-local TCP relay preserves the public hostname in TLS and Host while
@@ -221,6 +290,29 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
 
         _wait("installed package HTTPS to ECS", durable, seconds=180)
         with database.session_factory() as session:
+            logs = list(session.scalars(select(ParsedLog).where(
+                ParsedLog.source_id == source_id)))
+            if len(logs) != 1 or logs[0].raw != "ok installed HTTPS Tail":
+                raise RuntimeError("Installed ECS cohort is not exactly one durable event")
+            event = logs[0]
+            event_id = event.id
+            if (not isinstance(event_id, UUID) or event.source_id != source_id
+                    or event.normalizer_id != normalizer_id
+                    or event.connection_id is None or event.processed_record_id is None
+                    or event.kafka_partition < 0 or event.kafka_offset < 0):
+                raise RuntimeError("Installed ECS event lost UUID or Kafka provenance")
+            expected_metadata = {
+                "connection_id": str(event.connection_id),
+                "normalizer_id": str(event.normalizer_id),
+                "source_name": event.source_name,
+                "connection_name": event.connection_name,
+                "normalizer_name": event.normalizer_name,
+                "normalizer_version": event.normalizer_version,
+                "normalization_status": event.normalization_status,
+                "kafka_topic": event.kafka_topic,
+                "kafka_partition": event.kafka_partition,
+                "kafka_offset": event.kafka_offset,
+            }
             agent = session.get(ManagedAgent, agent_id)
             if not agent.last_seen_at or not agent.observations:
                 raise RuntimeError("installed agent did not report observations")
@@ -231,6 +323,10 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
                 return session.get(ManagedInput, input_id).state == "paused"
 
         _wait("installed package stop and Kafka drain", paused)
+        if archive:
+            _archive_and_read_same_event(
+                database, env, run, compose, command, source_id, event_id,
+                "ok installed HTTPS Tail", expected_metadata)
         print("Installed 0.1.6 DEB: HTTPS Nginx enrollment, Tail sample, work ECS, drain passed",
               flush=True)
     except Exception:

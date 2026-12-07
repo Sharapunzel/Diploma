@@ -422,6 +422,7 @@ def build_source_service(
         client,
         app_settings.kafka_metadata_timeout_seconds,
         lifecycle,
+        AgentLifecycleServiceImpl(session, client, app_settings),
     )
 
 

@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiClient } from "./client";
 import { NormalizersApi } from "./normalizers";
-import { emptyRule } from "../../pages/normalizers/rules";
+import { emptyRule } from "../../features/normalizers/rules";
 
 afterEach(() => vi.unstubAllGlobals());
 

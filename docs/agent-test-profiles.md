@@ -79,6 +79,22 @@ MSI прошёл повторный VM-прогон 20/20. На Windows неве
 | Запуск, повторный запуск, HTTP(S), сессия, OIDC и TLS | `python -B scripts/agent_test_profiles.py smoke-development` и `python -B scripts/agent_test_profiles.py smoke-production` |
 | Управляемый HTTPS агент, Kafka и ECS | `python -B scripts/agent_test_profiles.py managed-development` и `python -B scripts/agent_test_profiles.py managed-production` |
 
+Короткий итоговый путь TASK-55 запускается отдельно:
+
+```powershell
+python -B scripts/agent_test_profiles.py managed-development --managed-archive-e2e
+```
+
+Он устанавливает проверенный DEB 0.1.6 в собственном контейнере Ubuntu,
+создаёт один Tail-вход и проводит его запись через HTTPS, Kafka и долговечное ECS.
+После остановки входа профиль включает штатный архивный worker, ждёт записи
+архива и освобождения горячей строки, затем читает то же событие через HTTPS API.
+Сверяются UUID, сырой текст, координаты Kafka и имена происхождения до и
+после release; прежний непрозрачный API-токен остаётся читаемым, а новый токен
+поиска расшифровывается в тот же UUID. Профиль не запускает матрицу скорости,
+VM или второй синтетический агент; Compose-проект, пакетная копия, секреты,
+временные файлы и созданные Docker-ресурсы удаляются после прогона.
+
 Не повторяйте обычный полный `backend-db` после полного `kafka-integration`: его тесты уже выполнены. Проверки Alembic сохраняются в `backend-db --rcf`. Отдельный `backend-db --wal` не требуется, если прошли оба smoke: они уже выполняют тот же WAL bootstrap-сценарий. Он не заменяет общий `check_pgoutput_gate.py`. Исторический исследовательский `check_commit_timestamp_retention.py` не является обязательной ежедневной регрессией.
 
 Профиль `frontend` не запускает Playwright. Стандартный браузерный набор выбирается веткой существующих smoke-профилей:
@@ -90,7 +106,9 @@ python -B scripts/agent_test_profiles.py smoke-production --browser-only
 python -B scripts/agent_test_profiles.py smoke-production --browser-only --browser-spec detectors.live.spec.ts
 ```
 
-Development содержит **19 specs**: полный `auth.spec.ts`, `events.spec.ts`, `resources.spec.ts`, `resources.confirm.spec.ts`, `resources.policy.spec.ts`, `resources.targets.spec.ts`, `normalizers.spec.ts`, `normalizers.ai.spec.ts`, `normalizers.blocks.spec.ts`, `normalizers.feedback.spec.ts`, `normalizers.fix.spec.ts`, `normalizers.source_debug.spec.ts`, `normalizers.tree.spec.ts`, `aggregates.live.spec.ts`, `aggregates.ui.spec.ts`, `detectors.ui.spec.ts`, `detectors.live.spec.ts`, `findings.ui.spec.ts` и `findings.live.spec.ts`. Семейства `resources.*` и `normalizers.*` включаются автоматически. Production содержит **4 specs**: `detectors.live.spec.ts`, `aggregates.live.spec.ts`, `findings.live.spec.ts` и `proxy.session.spec.ts`. Другие специальные live-пути не включаются discovery всего каталога.
+Development содержит **20 specs**: `auth.spec.ts`, `events.spec.ts`, `resources.spec.ts`, `resources.confirm.spec.ts`, `resources.targets.spec.ts`, `ingest.ui.spec.ts`, `normalizers.spec.ts`, `normalizers.ai.spec.ts`, `normalizers.blocks.spec.ts`, `normalizers.feedback.spec.ts`, `normalizers.fix.spec.ts`, `normalizers.source_debug.spec.ts`, `normalizers.templates.spec.ts`, `normalizers.tree.spec.ts`, `aggregates.live.spec.ts`, `aggregates.ui.spec.ts`, `detectors.ui.spec.ts`, `detectors.live.spec.ts`, `findings.ui.spec.ts` и `findings.live.spec.ts`. Семейства `resources.*` и `normalizers.*` включаются автоматически. Старый `resources.policy.spec.ts` проверял удалённое управление Kafka через `/sources`; жизненный цикл, архивные ограничения и несовместимое legacy-правило действующего Kafka API проверяют `backend/tests/test_auth_foundation.py::test_kafka_connections_topics_and_source_lifecycle`, `test_archived_topic_generation_requires_explicit_new_source` и `test_normalizer_legacy_activation_rejected`. Production содержит **5 specs**: `detectors.live.spec.ts`, `aggregates.live.spec.ts`, `findings.live.spec.ts`, `proxy.session.spec.ts` и `events.spec.ts`. Другие специальные live-пути не включаются discovery всего каталога.
+
+Специальные `agents.live.spec.ts` и `home.live.spec.ts` выполняет профиль `end-to-end`: создание старого Kafka-транспорта идёт через поддерживаемый API, а браузер проверяет действующие страницы агентов, собственных источников, событий и навигацию главной. `external.live.spec.ts` выполняет `external-end-to-end` через страницы `/external-connections` и `/external-sources`.
 
 `--browser-spec` принимает одно или несколько точных имён только своего набора и только вместе с `--browser-only`. Другой профиль, неизвестное имя, дубликаты и сочетания с `--detector-only`, `--aggregate-only`, `--rcf`, `--wal`, `--pytest` отклоняются до создания каталога и Docker-ресурсов. Обычные smoke-команды сохраняют прежние проверки. Браузерная ветка не выполняет общий aggregate/detector runtime smoke, WAL gate, lifecycle up/down/up, TLS-агента или внешний E2E.
 

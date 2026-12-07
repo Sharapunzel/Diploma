@@ -1,10 +1,34 @@
-import { AppstoreOutlined, HomeOutlined } from "@ant-design/icons";
+import {
+  ApiOutlined,
+  AppstoreOutlined,
+  BranchesOutlined,
+  CloudOutlined,
+  DatabaseOutlined,
+  HomeOutlined,
+} from "@ant-design/icons";
 import { Menu, type MenuProps } from "antd";
 import { observer } from "mobx-react-lite";
 import { Link, useLocation } from "react-router-dom";
 import { availableNavigationGroups } from "../../app/routes/permissions";
 import { useStores } from "../../app/providers/StoresProvider";
 import styles from "./Navigation.module.css";
+
+const iconForPage = (path: string) => {
+  switch (path) {
+    case "/":
+      return <HomeOutlined />;
+    case "/sources":
+      return <DatabaseOutlined />;
+    case "/external-sources":
+      return <CloudOutlined />;
+    case "/agents":
+      return <ApiOutlined />;
+    case "/normalizers":
+      return <BranchesOutlined />;
+    default:
+      return <AppstoreOutlined />;
+  }
+};
 
 export const Navigation = observer(
   ({
@@ -18,11 +42,13 @@ export const Navigation = observer(
     const location = useLocation();
     const selectedPath = location.pathname.startsWith("/agents/")
       ? "/agents"
-      : location.pathname.startsWith("/aggregates/")
-        ? "/aggregates"
-        : location.pathname.startsWith("/normalizers/")
-          ? "/normalizers"
-          : location.pathname;
+      : location.pathname.startsWith("/sources/")
+        ? "/sources"
+        : location.pathname.startsWith("/aggregates/")
+          ? "/aggregates"
+          : location.pathname.startsWith("/normalizers/")
+            ? "/normalizers"
+            : location.pathname;
     const groups = availableNavigationGroups((permission) =>
       session.has(permission),
     );
@@ -52,7 +78,7 @@ export const Navigation = observer(
                   title={page.label}
                   to={page.path}
                 >
-                  {page.path === "/" ? <HomeOutlined /> : <AppstoreOutlined />}
+                  {iconForPage(page.path)}
                 </Link>
               ))}
             </div>
@@ -75,7 +101,7 @@ export const Navigation = observer(
           </Link>
         ),
         title: page.label,
-        icon: page.path === "/" ? <HomeOutlined /> : <AppstoreOutlined />,
+        icon: iconForPage(page.path),
       }));
       if (group.pages[0]?.path === "/") {
         links.push(...children);

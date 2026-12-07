@@ -19,81 +19,76 @@ test("searches and filters live Wazuh-shaped events through production HTTPS", a
   await page.getByRole("button", { name: "Войти", exact: true }).click();
   await expect(page).toHaveURL(/\/$/);
 
-  await page.goto("/connections");
-  await page.getByRole("tab", { name: "Внешние подключения" }).click();
+  await page.goto("/external-connections");
   await page.getByRole("button", { name: "Добавить подключение" }).click();
   const connectionDialog = page.getByRole("dialog", {
     name: "Новое подключение",
   });
-  await connectionDialog.getByLabel("Имя").fill("Task 29 UI indexer");
-  await connectionDialog
-    .getByLabel("HTTPS URL индексера")
-    .fill("https://indexer:9200");
+  await connectionDialog.getByLabel("Название").fill("Task 29 UI indexer");
+  await connectionDialog.getByLabel("HTTPS адрес").fill("https://indexer:9200");
   await connectionDialog
     .getByLabel("Пользователь")
     .fill("diploma_task12_reader");
   await connectionDialog.getByLabel("Пароль").fill(readerPassword!);
+  await connectionDialog
+    .locator('input[type="file"]')
+    .setInputFiles("/tmp/indexer-ca.pem");
   await connectionDialog.getByRole("button", { name: "Сохранить" }).click();
-  await expect(connectionDialog).toBeHidden();
+  try {
+    await expect(connectionDialog).toBeHidden();
+  } catch {
+    throw new Error(
+      `External connection form stayed open: ${JSON.stringify({
+        dialog: await connectionDialog.innerText(),
+        alerts: await page.locator('[role="alert"]').allTextContents(),
+        validation: await connectionDialog
+          .locator(".ant-form-item-explain-error")
+          .allTextContents(),
+      })}`,
+    );
+  }
   const connection = page.getByRole("row").filter({
     hasText: "Task 29 UI indexer",
   });
   await expect(connection).toBeVisible();
-  await connection.getByRole("button", { name: "CA", exact: true }).click();
-  const caDialog = page.getByRole("dialog", {
-    name: "CA для Task 29 UI indexer",
-  });
-  await caDialog
-    .locator('input[type="file"]')
-    .setInputFiles("/tmp/indexer-ca.pem");
-  await caDialog.getByRole("button", { name: "Загрузить CA" }).click();
-  await expect(caDialog).toBeHidden();
   await connection.getByRole("button", { name: "Проверить" }).click();
-  await expect(page.getByText(/проверка успешна/)).toBeVisible();
+  await expect(
+    page.getByText("Соединение «Task 29 UI indexer» доступно."),
+  ).toBeVisible();
+  await connection.getByRole("button", { name: "Индексы и потоки" }).click();
+  const targets = page.getByRole("dialog", {
+    name: "Доступные цели: Task 29 UI indexer",
+  });
+  await expect(targets.getByText("wazuh-findings-v5-security")).toBeVisible();
+  await targets.getByRole("button", { name: "Закрыть" }).click();
 
-  await page.goto("/sources");
-  await page.getByRole("tab", { name: "Внешние источники" }).click();
+  await page.goto("/external-sources");
   await page.getByRole("button", { name: "Добавить источник" }).click();
-  const sourceDialog = page.getByRole("dialog", { name: "Новый источник" });
-  await sourceDialog.locator("#name").fill("Task 29 UI findings");
+  const sourceDialog = page.getByRole("dialog", {
+    name: "Новый внешний источник",
+  });
+  await sourceDialog
+    .getByRole("textbox", { name: "Название" })
+    .fill("Task 29 UI findings");
   await sourceDialog.getByRole("combobox", { name: "Подключение" }).click();
   await page.getByText("Task 29 UI indexer", { exact: true }).last().click();
-  await expect(sourceDialog.getByTitle("Task 29 UI indexer")).toBeVisible();
-  const discovered = page.waitForResponse(
-    (response) =>
-      response.url().includes("/data-streams") &&
-      response.request().method() === "GET",
-  );
   await sourceDialog
-    .locator("#target_type")
+    .locator("#targetType")
     .locator("xpath=ancestor::div[contains(@class,'ant-select-selector')]")
     .click();
   await page.getByText("Поток данных", { exact: true }).last().click();
-  const response = await discovered;
-  expect(response.ok()).toBeTruthy();
-  expect((await response.json()).items).toContain("wazuh-findings-v5-security");
-  const target = sourceDialog.getByRole("combobox", {
-    name: "Обнаруженное имя",
-  });
-  await expect(target).toBeEnabled();
-  await target
-    .locator("xpath=ancestor::div[contains(@class,'ant-select-selector')]")
-    .click();
-  await expect(target).toHaveAttribute("aria-expanded", "true");
-  await target.fill("wazuh-findings-v5-security");
-  await target.press("ArrowDown");
-  await expect(target).toHaveAttribute("aria-expanded", "true");
-  await target.press("Enter");
-  await expect(
-    sourceDialog.getByTitle("wazuh-findings-v5-security"),
-  ).toBeVisible();
+  await sourceDialog
+    .getByRole("textbox", { name: "Индекс, маска или поток" })
+    .fill("wazuh-findings-v5-security");
   await sourceDialog.getByRole("button", { name: "Сохранить" }).click();
   await expect(sourceDialog).toBeHidden();
   const source = page
     .getByRole("row")
     .filter({ hasText: "Task 29 UI findings" });
   await expect(source).toBeVisible();
-  await source.getByRole("button", { name: "Включить" }).click();
+  await source
+    .getByRole("button", { name: "Проверить цель и включить" })
+    .click();
   await expect(source).toContainText("Включён");
 
   await page.goto("/events");

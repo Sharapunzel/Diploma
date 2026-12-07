@@ -20,6 +20,7 @@ export type ExternalConnection = {
   username: string;
   has_password: boolean;
   has_ca: boolean;
+  ca_pending: boolean;
   created_at: string;
   updated_at: string;
 };
@@ -27,7 +28,15 @@ export type KafkaSource = {
   id: string;
   source_type: "kafka";
   name: string;
-  connection_id: string;
+  connection_id: string | null;
+  origin_connection_name?: string | null;
+  removal_state?: "revoking" | "draining" | "archived" | null;
+  removal_warning?: string | null;
+  removal_unknown_checked_at: string | null;
+  removal_risk_accepted: boolean;
+  removal_risk_accepted_by_user_id: string | null;
+  removal_risk_accepted_at: string | null;
+  removal_risk_reason: string | null;
   topic_name: string;
   normalizer_id: string | null;
   is_enabled: boolean;
@@ -83,6 +92,7 @@ export type ExternalConnectionInput = {
   base_url: string;
   username: string;
   password: string;
+  ca_pending?: boolean;
 };
 export type ExternalConnectionPatch = Partial<ExternalConnectionInput>;
 export type KafkaSourceInput = {
@@ -209,6 +219,42 @@ export class ResourcesApi {
   kafkaSource(id: string, signal?: AbortSignal) {
     return this.api.request<KafkaSource>(`/sources/${id}`, { signal });
   }
+  legacySourceLinks(ids: string[], signal?: AbortSignal) {
+    const query = ids
+      .map((id) => `source_id=${encodeURIComponent(id)}`)
+      .join("&");
+    return this.api.request<
+      { source_id: string; assigned: boolean; managed: boolean }[]
+    >(`/sources/legacy-links?${query}`, { signal });
+  }
+  deleteLegacySource(id: string) {
+    return this.api.request<KafkaSource>(`/sources/${id}`, {
+      method: "DELETE",
+    });
+  }
+  acceptLegacyUnprovenRemoval(id: string, observedCheckedAt: string) {
+    return this.api.request<KafkaSource>(
+      `/sources/${id}/accept-unproven-removal`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          observed_removal_unknown_checked_at: observedCheckedAt,
+        }),
+      },
+    );
+  }
+  setLegacySourceNormalizer(id: string, normalizerId: string) {
+    return this.api.request<KafkaSource>(`/sources/${id}/normalizer`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ normalizer_id: normalizerId }),
+    });
+  }
+  confirmLegacySourceTopic(id: string) {
+    return this.api.request<KafkaSource>(`/sources/${id}/enable`, {
+      method: "POST",
+    });
+  }
   externalSource(id: string, signal?: AbortSignal) {
     return this.api.request<ExternalSource>(`/external-sources/${id}`, {
       signal,
@@ -246,9 +292,14 @@ export class ResourcesApi {
       { signal },
     );
   }
-  normalizers(offset = 0, q = "", signal?: AbortSignal) {
+  normalizers(
+    offset = 0,
+    q = "",
+    signal?: AbortSignal,
+    availableForSource?: string,
+  ) {
     return this.api.request<Page<Normalizer>>(
-      `/normalizers?limit=50&offset=${offset}&q=${encodeURIComponent(q)}`,
+      `/normalizers?limit=50&offset=${offset}&q=${encodeURIComponent(q)}${availableForSource ? `&available_for_source=${encodeURIComponent(availableForSource)}` : ""}`,
       { signal },
     );
   }

@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import type { NormalizersApi, RuleV1 } from "../../app/api/normalizers";
 import { ApiError } from "../../app/api/client";
-import { SourceDebugPanel } from "./SourceDebugPanel";
+import { SourceDebugPanel } from "../../widgets/normalizers/SourceDebugPanel";
 
 afterEach(() => {
   cleanup();
@@ -67,7 +67,9 @@ it("checks a selected Kafka record using its original timestamp", async () => {
       onSessionChange={() => {}}
     />,
   );
-  fireEvent.mouseDown(screen.getByRole("combobox", { name: "Kafka-источник" }));
+  fireEvent.mouseDown(
+    screen.getByRole("combobox", { name: "Собственный источник" }),
+  );
   fireEvent.click(await screen.findByText("Synthetic Kafka"));
   await screen.findByText(/Доступно записей: 2/);
   fireEvent.mouseDown(screen.getByRole("combobox", { name: "Запись снимка" }));
@@ -145,7 +147,9 @@ it("clears an old preview error only after confirming a new run", async () => {
       onSessionChange={() => {}}
     />,
   );
-  fireEvent.mouseDown(screen.getByRole("combobox", { name: "Kafka-источник" }));
+  fireEvent.mouseDown(
+    screen.getByRole("combobox", { name: "Собственный источник" }),
+  );
   fireEvent.click(await screen.findByText("Synthetic Kafka"));
   await screen.findByText(/Доступно записей: 1/);
   fireEvent.click(screen.getByRole("button", { name: "Тест" }));
@@ -202,7 +206,9 @@ it("holds the draft and waits five seconds between automatic checks", async () =
       onSessionChange={() => {}}
     />,
   );
-  fireEvent.mouseDown(screen.getByRole("combobox", { name: "Kafka-источник" }));
+  fireEvent.mouseDown(
+    screen.getByRole("combobox", { name: "Собственный источник" }),
+  );
   fireEvent.click(await screen.findByText("Synthetic Kafka"));
   await screen.findByText(/Доступно записей: 4/);
   vi.useFakeTimers();
@@ -295,7 +301,9 @@ it("finishes at the end of the snapshot and paginates accumulated failures", asy
       onSessionChange={() => {}}
     />,
   );
-  fireEvent.mouseDown(screen.getByRole("combobox", { name: "Kafka-источник" }));
+  fireEvent.mouseDown(
+    screen.getByRole("combobox", { name: "Собственный источник" }),
+  );
   fireEvent.click(await screen.findByText("Synthetic Kafka"));
   await screen.findByText(/Доступно записей: 12/);
   vi.useFakeTimers();

@@ -3,6 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response
 
+from ....core.errors import DomainError
 from ....dependencies import (
     get_mapping_admin,
     get_normalizer_admin,
@@ -22,6 +23,9 @@ from ....schemas.administration import (
     NormalizerDTO,
     NormalizerPage,
     NormalizerPatch,
+    NormalizerTemplateCreate,
+    NormalizerTemplateDTO,
+    NormalizerTemplatePage,
     PasswordUpdate,
     RoleDTO,
     RolePatch,
@@ -197,10 +201,51 @@ def update_setting(key: str, data: SettingUpdate,
 @router.get("/normalizers", response_model=NormalizerPage, responses=ERRORS)
 def list_normalizers(limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
                      q: str | None = None,
+                     available_for_source: UUID | None = None,
                      service: NormalizerAdministrationService = Depends(get_normalizer_admin),
-                     _: object = Depends(require_permission("normalizers.read"))):
-    items, total = service.list(q, limit, offset)
+                     principal: object = Depends(require_permission("normalizers.read"))):
+    if available_for_source is not None and "sources.read" not in principal[2].permissions:
+        raise DomainError("permission_denied", "Permission denied", 403)
+    items, total = service.list(q, limit, offset, available_for_source)
     return NormalizerPage(items=items, total=total, limit=limit, offset=offset)
+
+
+@router.get("/normalizer-templates", response_model=NormalizerTemplatePage, responses=ERRORS)
+def list_normalizer_templates(
+    limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
+    service: NormalizerAdministrationService = Depends(get_normalizer_admin),
+    _: object = Depends(require_permission("normalizers.read")),
+):
+    items, total = service.list_templates(limit, offset)
+    return NormalizerTemplatePage(items=items, total=total, limit=limit, offset=offset)
+
+
+@router.post("/normalizer-templates", response_model=NormalizerTemplateDTO, status_code=201, responses=ERRORS)
+def create_normalizer_template(
+    data: NormalizerTemplateCreate,
+    principal=Depends(require_permission("normalizers.write")),
+    service: NormalizerAdministrationService = Depends(get_normalizer_admin),
+):
+    return service.create_template(data, principal[1].id)
+
+
+@router.get("/normalizer-templates/{template_id}", response_model=NormalizerTemplateDTO, responses=ERRORS)
+def get_normalizer_template(
+    template_id: UUID,
+    service: NormalizerAdministrationService = Depends(get_normalizer_admin),
+    _: object = Depends(require_permission("normalizers.read")),
+):
+    return service.get_template(template_id)
+
+
+@router.delete("/normalizer-templates/{template_id}", status_code=204, responses=ERRORS)
+def delete_normalizer_template(
+    template_id: UUID,
+    _: object = Depends(require_permission("normalizers.write")),
+    service: NormalizerAdministrationService = Depends(get_normalizer_admin),
+):
+    service.delete_template(template_id)
+    return Response(status_code=204)
 
 
 @router.get("/normalizers/block-types", responses=ERRORS)

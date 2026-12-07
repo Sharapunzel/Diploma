@@ -638,7 +638,7 @@ def oidc_compose_overlay(run: Path, env: dict[str, str], project: str) -> Path:
         raise RuntimeError("Unable to resolve the pinned synthetic IdP dependencies")
     (context / "Dockerfile").write_text(
         "FROM python:3.12-slim\n"
-        f"RUN python -m pip install --no-cache-dir cryptography=={versions[0]} joserfc=={versions[1]}\n"
+        f"RUN python -m pip install --timeout 120 --retries 10 --no-cache-dir cryptography=={versions[0]} joserfc=={versions[1]}\n"
         "WORKDIR /app\nCOPY oidc_proxy_stub.py ./oidc_proxy_stub.py\n"
         "CMD [\"python\", \"/app/oidc_proxy_stub.py\"]\n",
         encoding="utf-8",
@@ -792,7 +792,8 @@ def prepare(run: Path, profile: str, *, include_oidc=True) -> tuple[dict[str, st
            "KAFKA_HOST_PORT": str(kafka_port), "KAFKA_EXTERNAL_PORT": str(kafka_port),
            "PROXY_BIND": f"127.0.0.1:{proxy_port}:8080",
            "PUBLIC_ORIGIN": f"http://localhost:{proxy_port}",
-           "COMPOSE_SUBNET": subnet, "PROXY_IP": subnet.replace("0/24", "10"),
+           "COMPOSE_SUBNET": subnet, "COMPOSE_IP_RANGE": subnet.replace(".0/24", ".128/25"),
+           "PROXY_IP": subnet.replace(".0/24", ".10"),
            "TEMP": str(run), "TMP": str(run), "TMPDIR": str(run),
            "PYTHONDONTWRITEBYTECODE": "1", "PIP_CACHE_DIR": str(run / "pip-cache"),
            "npm_config_cache": str(run / "npm-cache"),
@@ -854,7 +855,7 @@ def prepare(run: Path, profile: str, *, include_oidc=True) -> tuple[dict[str, st
     ), encoding="utf-8")
     compose = [*COMPOSE, "-f", str(ROOT / ("docker-compose.prod.yml" if production else "docker-compose.dev.yml"))]
     compose += ["-f", str(limits), "-p", project]
-    if profile == "managed-production":
+    if profile in {"managed-production", "external-end-to-end"}:
         # Host-side assertions inspect the disposable database. Production
         # itself keeps PostgreSQL private; only this profile binds loopback.
         probe_ports = run / "managed-db-port.yml"
@@ -935,6 +936,21 @@ def check_config(compose: list[str], project: str, env: dict[str, str], run: Pat
                 raise RuntimeError(f"Unknown Compose volume for {name}")
 
 
+def host_kafka_metadata(options: dict[str, str]):
+    """Allow Docker's published listener to become reachable after container health."""
+    transient = {KafkaError._TRANSPORT, KafkaError._ALL_BROKERS_DOWN, KafkaError._TIMED_OUT}
+    for attempt in range(5):
+        try:
+            return AdminClient(options).list_topics(timeout=15)
+        except KafkaException as exc:
+            error = exc.args[0] if exc.args else None
+            if (not isinstance(error, KafkaError) or error.code() not in transient
+                    or attempt == 4):
+                raise
+            time.sleep(2)
+    raise AssertionError("Kafka metadata retry ended without a result")
+
+
 def verify_kafka_metadata(compose: list[str], env: dict[str, str]) -> None:
     """Check the advertised external and internal listeners before live tests."""
     host = env["KAFKA_TEST_BOOTSTRAP_SERVERS"]
@@ -947,7 +963,7 @@ def verify_kafka_metadata(compose: list[str], env: dict[str, str]) -> None:
     }
     if env.get("KAFKA_TEST_CA_FILE"):
         options["ssl.ca.location"] = env["KAFKA_TEST_CA_FILE"]
-    external = AdminClient(options).list_topics(timeout=15)
+    external = host_kafka_metadata(options)
     if not external.cluster_id or not external.brokers:
         raise RuntimeError("External Kafka metadata has no cluster ID or brokers")
     advertised = {(broker.host, broker.port) for broker in external.brokers.values()}
@@ -962,6 +978,46 @@ def verify_kafka_metadata(compose: list[str], env: dict[str, str]) -> None:
     if external.cluster_id not in internal:
         raise RuntimeError("Internal and external Kafka listeners disagree on cluster ID")
     print(f"Kafka metadata verified: cluster={external.cluster_id}, external={host}, internal=kafka:9092", flush=True)
+
+
+def private_kafka_topics(compose: list[str], env: dict[str, str]) -> set[str]:
+    """List production topics through the isolated Kafka network."""
+    output = command(
+        [*compose, "exec", "-T", "kafka", "/opt/kafka/bin/kafka-topics.sh",
+         "--bootstrap-server", "kafka:9092", "--command-config",
+         "/tmp/diploma-kafka-admin.properties", "--list"],
+        env=env, capture=True,
+    )
+    return set(output.splitlines())
+
+
+def verify_private_kafka_metadata(compose: list[str], env: dict[str, str]) -> None:
+    """Confirm production Kafka is private and API can reach its internal listener."""
+    container = command([*compose, "ps", "-q", "kafka"], env=env, capture=True).strip()
+    if not container:
+        raise RuntimeError("Private Kafka container is unavailable")
+    details = json.loads(command(["docker", "inspect", container], env=env, capture=True))[0]
+    if details["HostConfig"]["PortBindings"]:
+        raise RuntimeError("Production Kafka unexpectedly publishes a host port")
+    cluster = command(
+        [*compose, "exec", "-T", "kafka", "/opt/kafka/bin/kafka-cluster.sh",
+         "cluster-id", "--bootstrap-server", "kafka:9092", "--command-config",
+         "/tmp/diploma-kafka-admin.properties"],
+        env=env, capture=True,
+    )
+    script = (
+        "import os,pathlib; from confluent_kafka.admin import AdminClient; "
+        "c={'bootstrap.servers':'kafka:9092','security.protocol':os.environ['KAFKA_SECURITY_PROTOCOL'],"
+        "'sasl.mechanisms':'SCRAM-SHA-512','sasl.username':os.environ['KAFKA_RUNTIME_USERNAME'],"
+        "'sasl.password':pathlib.Path(os.environ['KAFKA_RUNTIME_PASSWORD_FILE']).read_text().strip()}; "
+        "m=AdminClient(c).list_topics(timeout=15); print(m.cluster_id)"
+    )
+    api_cluster = command([*compose, "exec", "-T", "api", "python", "-c", script],
+                          env=env, capture=True).strip()
+    if not api_cluster or api_cluster not in cluster:
+        raise RuntimeError("Production API and private Kafka disagree on cluster ID")
+    private_kafka_topics(compose, env)
+    print(f"Private Kafka metadata verified: cluster={api_cluster}, no published port", flush=True)
 
 
 def verify_api_metadata(compose: list[str], env: dict[str, str]) -> None:
@@ -984,7 +1040,7 @@ def verify_api_metadata(compose: list[str], env: dict[str, str]) -> None:
     }
     if env.get("KAFKA_TEST_CA_FILE"):
         options["ssl.ca.location"] = env["KAFKA_TEST_CA_FILE"]
-    external = AdminClient(options).list_topics(timeout=15)
+    external = host_kafka_metadata(options)
     if internal != external.cluster_id:
         raise RuntimeError("API and external Kafka clients disagree on cluster ID")
     print(f"API metadata verified: cluster={internal}, internal=kafka:9092", flush=True)
@@ -1018,7 +1074,7 @@ def verify_agent_metadata(compose: list[str], project: str, env: dict[str, str])
     }
     if env.get("KAFKA_TEST_CA_FILE"):
         host_options["ssl.ca.location"] = env["KAFKA_TEST_CA_FILE"]
-    if agent_cluster != AdminClient(host_options).list_topics(timeout=15).cluster_id:
+    if agent_cluster != host_kafka_metadata(host_options).cluster_id:
         raise RuntimeError("Test agent and host Kafka cluster IDs disagree")
     print(f"Test agent metadata verified: cluster={agent_cluster}, external={env['KAFKA_TEST_BOOTSTRAP_SERVERS']}", flush=True)
 
@@ -1052,6 +1108,7 @@ def smoke_http(env: dict[str, str], production: bool) -> None:
         if status != 200 or "text/html" not in headers.get("Content-Type", "") or b"/assets/" not in html:
             raise RuntimeError("Production login route did not serve React HTML")
         for path in ("/", "/agents", "/events", "/administration", "/normalizers/new",
+                     "/external-connections", "/external-sources", "/sources",
                      "/findings", "/detectors", "/detectors/new", "/detectors/00000000-0000-4000-8000-000000000001"):
             route_status, route_headers, _ = response(path)
             if route_status != 200 or "text/html" not in route_headers.get("Content-Type", ""):
@@ -1409,7 +1466,7 @@ def systemd_filter_smoke(env: dict[str, str], run: Path) -> None:
 
 def end_to_end(compose: list[str], project: str, env: dict[str, str], run: Path,
                archive_only: bool = False, services: list[str] | None = None) -> None:
-    """Use the real UI, Fluent Bit, Kafka and PostgreSQL on the same isolated Compose network."""
+    """Use current UI, the legacy Kafka API, Fluent Bit and PostgreSQL in isolated Compose."""
     password = secrets.token_urlsafe(24)
     topic = "task21-" + uuid4().hex[:12]
     profile_env = {**env, "TASK21_ADMIN_PASSWORD": password, "TASK21_TOPIC": topic,
@@ -1474,11 +1531,11 @@ def end_to_end(compose: list[str], project: str, env: dict[str, str], run: Path,
             env=profile_env, cwd=ROOT / "frontend")
     agent = json.loads((run / "agent.json").read_text(encoding="utf-8"))
     if agent["topic"] != topic:
-        raise RuntimeError("UI agent topic differs from the isolated test topic")
+        raise RuntimeError("Agent topic differs from the isolated test topic")
     rendered = (run / "fluent-bit.conf").read_text(encoding="utf-8")
     expected = f"Brokers {env['KAFKA_PUBLIC_HOST']}:{env['KAFKA_HOST_PORT']}"
     if expected not in rendered:
-        raise RuntimeError("UI configuration does not use the advertised external listener")
+        raise RuntimeError("Agent configuration does not use the advertised external listener")
     (run / "input.log").write_text("task21 smoke event\n", encoding="utf-8")
     (run / "input-2.log").write_text("", encoding="utf-8")
     state_dir = run / "fluent-bit-state"
@@ -1855,14 +1912,7 @@ def external_end_to_end(compose: list[str], project: str, env: dict[str, str], r
              "tests/test_auth_foundation.py::test_external_live_wazuh_smoke"],
             env=test_env, cwd=ROOT / "backend", timeout=600)
 
-    kafka_options = {
-        "bootstrap.servers": env["KAFKA_TEST_BOOTSTRAP_SERVERS"],
-        "security.protocol": env["KAFKA_TEST_SECURITY_PROTOCOL"],
-        "sasl.mechanisms": "SCRAM-SHA-512", "sasl.username": "diploma-kafka-admin",
-        "sasl.password": Path(env["KAFKA_TEST_ADMIN_PASSWORD_FILE"]).read_text(encoding="utf-8").strip(),
-        "ssl.ca.location": env["KAFKA_TEST_CA_FILE"],
-    }
-    topics_before = set(AdminClient(kafka_options).list_topics(timeout=15).topics)
+    topics_before = private_kafka_topics(compose, env)
 
     password = secrets.token_urlsafe(24)
     create = (
@@ -1954,7 +2004,7 @@ def external_end_to_end(compose: list[str], project: str, env: dict[str, str], r
                 "RETURNING id"
             ), {"connection_id": local_connection, "normalizer_id": local_normalizer}).scalar_one()
             timestamp = datetime(2026, 6, 15, 12, 0, tzinfo=UTC)
-            connection.execute(sql_text(
+            local_event = connection.execute(sql_text(
                 "INSERT INTO logs.parsed_logs "
                 "(source_id, connection_id, normalizer_id, normalizer_version, normalizer_name, "
                 "source_name, connection_name, kafka_topic, kafka_partition, kafka_offset, "
@@ -1963,13 +2013,17 @@ def external_end_to_end(compose: list[str], project: str, env: dict[str, str], r
                 "(:source_id, :connection_id, :normalizer_id, 1, "
                 "'Task 29 fixture normalizer', 'Task 29 local event', 'Task 29 local fixture', "
                 "'task29-local-fixture', 0, 0, :dedup, :timestamp, :timestamp, :timestamp, "
-                "'task29 local smoke event', CAST(:ecs AS jsonb))"
+                "'task29 local smoke event', CAST(:ecs AS jsonb)) RETURNING id"
             ), {"source_id": local_source, "connection_id": local_connection,
                 "normalizer_id": local_normalizer, "dedup": str(uuid4()),
                 "timestamp": timestamp,
                 "ecs": json.dumps({"@timestamp": timestamp.isoformat(),
                                    "message": "task29 local smoke event",
-                                   "event": {"kind": "event"}})})
+                                   "event": {"kind": "event"}})}).scalar_one()
+            connection.execute(sql_text(
+                "INSERT INTO logs.availability_markers (source_identity, kind, event_id) "
+                "VALUES (:source_id, 'event', :event_id)"
+            ), {"source_id": local_source, "event_id": local_event})
     finally:
         engine.dispose()
     local_search = request(f"/events/sources/{local_source}/search", "POST", {
@@ -2024,7 +2078,7 @@ def external_end_to_end(compose: list[str], project: str, env: dict[str, str], r
     finally:
         subprocess.run(["docker", "rm", "-f", browser_container], env=env,
                        cwd=ROOT, check=False, capture_output=True, timeout=30)
-    topics_after = set(AdminClient(kafka_options).list_topics(timeout=15).topics)
+    topics_after = private_kafka_topics(compose, env)
     if topics_after != topics_before:
         raise RuntimeError("External path changed Kafka topics")
     print("Production HTTPS API read filtered Wazuh-shaped documents without PostgreSQL copies", flush=True)
@@ -2034,6 +2088,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=["frontend", "backend-db", "kafka-integration", "end-to-end", "smoke-development", "smoke-production", "external-end-to-end", "managed-development", "managed-production"])
     parser.add_argument("--pytest", nargs="*", help="Specific backend test nodes for a focused retry")
+    parser.add_argument("--managed-archive-e2e", action="store_true",
+                        help="One installed managed agent event through HTTPS, archive release, and API read")
     parser.add_argument("--check-only", action="store_true", help="Resolve and validate Compose without starting containers")
     parser.add_argument("--aggregate-only", action="store_true", help="Run the aggregate end-to-end scenario without unrelated UI scenarios")
     parser.add_argument("--aggregate-performance", action="store_true", help="Measure controlled aggregate load using the same isolated smoke services")
@@ -2107,8 +2163,14 @@ def main() -> None:
         parser.error("--managed-forward-remaining-case requires --managed-forward-remaining-gate")
     if args.managed_ingest_performance and (args.profile != "managed-development" or managed_probe
             or args.ingest_baseline or args.archive_only or args.archive_performance
-            or args.pytest):
+            or args.managed_archive_e2e or args.pytest):
         parser.error("--managed-ingest-performance requires managed-development alone")
+    if args.managed_archive_e2e and (args.profile != "managed-development" or managed_probe
+            or args.managed_ingest_performance or args.ingest_baseline or args.archive_only
+            or args.archive_performance or args.aggregate_only or args.aggregate_performance
+            or args.detector_only or args.browser_only or args.browser_spec or args.rcf
+            or args.wal or args.pytest):
+        parser.error("--managed-archive-e2e requires managed-development alone")
     if args.detector_only and args.profile not in {"smoke-development", "smoke-production"}:
         parser.error("--detector-only requires a smoke profile")
     if args.wal and (args.profile != "backend-db" or args.rcf):
@@ -2206,6 +2268,8 @@ def main() -> None:
             env, compose, project = prepare(run, args.profile, include_oidc=False)
         else:
             env, compose, project = prepare(run, args.profile)
+        if args.managed_archive_e2e:
+            env["OIDC_STATE_SECRET"] = secrets.token_urlsafe(40)
         if args.aggregate_performance or args.browser_only and "detectors.live.spec.ts" in selected_browsers:
             from aggregate_performance import controlled_clock_overlay
             clock_overlay, clock_file = controlled_clock_overlay(run)
@@ -2251,6 +2315,15 @@ def main() -> None:
                 "    build: !reset null\n    command: [sleep, infinity]\n"
                 "    volumes: !reset []\n  proxy:\n    volumes:\n"
                 f"      - {json.dumps(proxy_conf.resolve().as_posix() + ':/etc/nginx/conf.d/default.conf:ro')}\n",
+                encoding="utf-8",
+            )
+            compose += ["-f", str(overlay)]
+        if args.managed_archive_e2e:
+            overlay = run / "managed-archive-e2e.yml"
+            overlay.write_text(
+                "services:\n  frontend:\n    image: nginx:1.30.5-alpine\n"
+                "    build: !reset null\n    command: [sleep, infinity]\n"
+                "    volumes: !reset []\n",
                 encoding="utf-8",
             )
             compose += ["-f", str(overlay)]
@@ -2327,10 +2400,16 @@ def main() -> None:
         elif args.profile in {"managed-development", "managed-production"}:
             services = ["postgres", "kafka", "kafka-acls", "migrate", "api",
                         "provisioner", "agent-ingest", "ingest-telemetry-worker", "proxy"]
-            if args.managed_ingest_performance:
+            if args.managed_ingest_performance or args.managed_archive_e2e:
                 command([*compose, "build", "archive-worker"], env=env)
             command([*compose, "up", "--build", "-d", "--wait", *services], env=env)
-            if args.managed_ingest_performance:
+            if args.managed_archive_e2e:
+                verify_kafka_metadata(compose, env)
+                verify_api_metadata(compose, env)
+                from managed_installed_https_scenarios import run_installed_https_smoke
+                run_installed_https_smoke(env, project, run, production=False,
+                                          archive=True, compose=compose, command=command)
+            elif args.managed_ingest_performance:
                 verify_kafka_metadata(compose, env)
                 verify_api_metadata(compose, env)
                 from managed_ingest_performance import run_managed_performance
@@ -2436,8 +2515,11 @@ def main() -> None:
                 if set(attached) != expected_network_names:
                     raise RuntimeError(f"Synthetic OIDC provider escaped its private network: {sorted(attached)}")
                 print(f"Synthetic IdP isolation passed: {network_name}, service oidc-idp:{env['OIDC_STUB_PORT']}", flush=True)
-            verify_kafka_metadata(compose, env)
-            verify_api_metadata(compose, env)
+            if args.profile == "external-end-to-end":
+                verify_private_kafka_metadata(compose, env)
+            else:
+                verify_kafka_metadata(compose, env)
+                verify_api_metadata(compose, env)
             if args.profile in {"end-to-end", "smoke-production"}:
                 verify_agent_metadata(compose, project, env)
             smoke_http(env, production)
@@ -2485,11 +2567,14 @@ def main() -> None:
                 event_compose = [*compose, "-f", str(overlay)]
                 try:
                     command([*event_compose, "up", "-d", "--no-deps", "--wait", "api"], env=env)
+                    # API has no container healthcheck; wait for its route through proxy after recreation.
+                    smoke_http(env, production)
                     aggregate_event_time_smoke(event_compose, env, production, command,
                         lambda: capture_lifecycle(event_compose, env, production, command, smoke_http,
                             lambda: record_compose_volumes(project, env, run), services=services))
                 finally:
                     command([*compose, "up", "-d", "--no-deps", "--wait", "api"], env=env)
+                    smoke_http(env, production)
             if args.profile in {"smoke-development", "smoke-production"}:
                 oidc_administration_smoke(compose, env, production)
             if args.profile == "smoke-development":
@@ -2554,11 +2639,12 @@ def main() -> None:
                     if not successful and args.profile in {"backend-db", "kafka-integration", "smoke-development", "smoke-production", "end-to-end", "external-end-to-end", "managed-development", "managed-production"}:
                         logs = subprocess.run([*compose, "logs", "--no-color", "--tail=100", "postgres", "kafka", "api", "agent-ingest", "proxy"], cwd=ROOT, env=env, check=False, text=True, capture_output=True)
                         selected = [line for line in logs.stdout.splitlines() if any(
-                            token in line for token in ("ERROR", "Exception", "Caused by", "SSL", "TLS", "certificate", "unhealthy")
+                            token in line for token in ("ERROR", "Exception", "Caused by", "SSL", "TLS", "certificate", "unhealthy", "connect() failed", "host not found", "no resolver")
                         )]
                         print("\n".join(selected[-25:]).replace(env["POSTGRES_PASSWORD"], "[REDACTED]"), file=sys.stderr)
                     record_compose_volumes(project, env, run)
-                    cleanup_compose = [*compose, "--profile", "archive"] if args.archive_only else compose
+                    cleanup_compose = ([*compose, "--profile", "archive"]
+                                       if args.archive_only or args.managed_archive_e2e else compose)
                     command([*cleanup_compose, "down", "--volumes", "--remove-orphans"], env=env)
                     remove_recorded_volumes(project, env, run, before)
                     for service in ("kafka", "kafka-acls", "migrate", "api", "agent-ingest", "archive-worker", "provisioner", "wal-bootstrap", "wal-decoder", "aggregate-worker", "detector-worker", "frontend", "proxy", "browser", "oidc-browser", "oidc-idp", "ml-verification"):

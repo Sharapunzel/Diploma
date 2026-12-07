@@ -6,7 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from ...core.errors import DomainError
 from ...core.security import hash_password
 from ...ecs import PackagedEcsCatalog
-from ...models import Normalizer, OidcRoleMapping, User
+from ...models import Normalizer, NormalizerTemplate, OidcRoleMapping, User
 from ...normalization.compiler import RuleValidationError
 from ...normalization.engine import NormalizationEngine
 from ...repositories.protocols import (
@@ -25,6 +25,7 @@ from ...schemas.administration import (
     MappingPatch,
     NormalizerCreate,
     NormalizerPatch,
+    NormalizerTemplateCreate,
     UserCreate,
     UserPatch,
 )
@@ -375,8 +376,46 @@ class NormalizerAdministration:
             ) from None
         return rule
 
-    def list(self, query: str | None, limit: int, offset: int):
-        return self.normalizers.list(query, limit, offset)
+    def list(self, query: str | None, limit: int, offset: int,
+             available_for_source: UUID | None = None):
+        return self.normalizers.list(query, limit, offset, available_for_source)
+
+    def list_templates(self, limit: int, offset: int):
+        return self.normalizers.list_templates(limit, offset)
+
+    def get_template(self, template_id: UUID):
+        template = self.normalizers.find_template(template_id)
+        if template is None:
+            fail("normalizer_template_not_found", "Template not found")
+        return template
+
+    def create_template(self, data: NormalizerTemplateCreate, actor_id: UUID):
+        try:
+            template = NormalizerTemplate(
+                name=data.name, description=data.description,
+                rule=self._validate_rule(data.rule), created_by_user_id=actor_id,
+            )
+            self.normalizers.add_template(template)
+            self.uow.commit()
+            return template
+        except IntegrityError as error:
+            self.uow.rollback()
+            integrity_conflict(error, "normalizer_template_name_conflict",
+                               "Template name already exists", {"normalizer_templates_name_key"})
+        except Exception:
+            self.uow.rollback()
+            raise
+
+    def delete_template(self, template_id: UUID) -> None:
+        template = self.normalizers.find_template(template_id)
+        if template is None:
+            fail("normalizer_template_not_found", "Template not found")
+        try:
+            self.normalizers.delete_template(template)
+            self.uow.commit()
+        except Exception:
+            self.uow.rollback()
+            raise
 
     def get(self, normalizer_id: UUID):
         normalizer = self.normalizers.find_by_id(normalizer_id)

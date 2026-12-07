@@ -270,6 +270,14 @@ async function ready() {
   await screen.findByLabelText("Пауза");
   await screen.findByLabelText("Таблица точек");
 }
+
+it("names the own source without exposing its transport in the aggregate card", async () => {
+  const context = setup();
+  context.mount();
+  await ready();
+  expect(screen.getByText(/· собственный ·/)).toBeTruthy();
+  context.stores.dispose();
+});
 async function openPause() {
   fireEvent.click(screen.getByLabelText("Пауза"));
   return await screen.findByRole("dialog", {

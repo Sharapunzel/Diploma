@@ -1,11 +1,19 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import type { Session } from "../../app/api/dto";
 import { StoresProvider } from "../../app/providers/StoresProvider";
 import { AppStores } from "../../app/stores/AppStores";
 import { NormalizersPage } from "./NormalizersPage";
+import { ApiError } from "../../app/api/client";
 
 afterEach(() => {
   cleanup();
@@ -147,3 +155,73 @@ it("isolates pending source responses when permissions change", async () => {
   expect(screen.queryByText("Old source")).toBeNull();
   stores.dispose();
 }, 12000);
+
+it("keeps template deletion in the shared dialog until the server confirms success", async () => {
+  const stores = new AppStores();
+  stores.session.data = {
+    authenticated: true,
+    user: { id: "user", username: "demo", display_name: "Demo", email: null },
+    role: "demo",
+    permissions: ["normalizers.read", "normalizers.write"],
+    authentication_method: "local",
+    csrf_token: "csrf",
+  };
+  stores.session.state = "authenticated";
+  let removeCalls = 0;
+  stores.api.request = vi.fn((path: string, options?: RequestInit) => {
+    if (path.startsWith("/normalizers?"))
+      return Promise.resolve({ items: [], total: 0, limit: 50, offset: 0 });
+    if (path.startsWith("/normalizer-templates?"))
+      return Promise.resolve({
+        items:
+          removeCalls < 2
+            ? [
+                {
+                  id: "template-1",
+                  name: "Custom",
+                  description: null,
+                  rule: { format_version: 1, variants: [] },
+                  created_by_user_id: "user",
+                  created_at: "2026-01-01T00:00:00Z",
+                  updated_at: "2026-01-01T00:00:00Z",
+                },
+              ]
+            : [],
+        total: removeCalls < 2 ? 1 : 0,
+        limit: 50,
+        offset: 0,
+      });
+    if (
+      path === "/normalizer-templates/template-1" &&
+      options?.method === "DELETE"
+    ) {
+      removeCalls++;
+      return removeCalls === 1
+        ? Promise.reject(new ApiError(503, "unavailable"))
+        : Promise.resolve(undefined);
+    }
+    return Promise.resolve(null);
+  }) as typeof stores.api.request;
+  render(
+    <StoresProvider stores={stores}>
+      <MemoryRouter>
+        <NormalizersPage />
+      </MemoryRouter>
+    </StoresProvider>,
+  );
+  await screen.findByText("Custom");
+  await userEvent.click(screen.getByRole("button", { name: "Удалить" }));
+  const dialog = screen.getByRole("dialog", { name: "Удалить шаблон?" });
+  await userEvent.click(
+    within(dialog).getByRole("button", { name: "Удалить" }),
+  );
+  await waitFor(() => expect(removeCalls).toBe(1));
+  expect(screen.getByRole("dialog", { name: "Удалить шаблон?" })).toBeDefined();
+  expect(screen.getByText("Custom")).toBeDefined();
+  await userEvent.click(
+    within(dialog).getByRole("button", { name: "Удалить" }),
+  );
+  await waitFor(() => expect(removeCalls).toBe(2));
+  await waitFor(() => expect(screen.queryByText("Custom")).toBeNull());
+  stores.dispose();
+});

@@ -298,14 +298,14 @@ export function SourceDebugPanel({
   return (
     <div className={styles.root}>
       <p>
-        Снимок содержит до 50 последних доступных записей. Порядок между
-        партициями условный. Новые записи появляются только после обновления.
+        Снимок содержит до 50 последних доступных записей. Порядок между частями
+        потока условный. Новые записи появляются только после обновления.
       </p>
       <Select
-        aria-label="Kafka-источник"
+        aria-label="Собственный источник"
         className={styles.select}
         value={sourceId || undefined}
-        placeholder="Выберите Kafka-источник"
+        placeholder="Выберите собственный источник"
         options={sources.map((item) => ({ value: item.id, label: item.name }))}
         onChange={(id) => withLossConfirmation(() => void load(id))}
       />

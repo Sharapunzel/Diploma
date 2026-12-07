@@ -21,6 +21,22 @@ import { displayTime } from "./time";
 import { CollectionStore } from "./CollectionStore";
 import { CardStore } from "./CardStore";
 import { aggregateFixture } from "../../app/api/aggregateTestData";
+import { reasonText } from "./labels";
+
+it("explains ingestion completeness without internal names or codes", () => {
+  for (const reason of [
+    "kafka_checkpoint_unavailable",
+    "kafka_partition_set_mismatch",
+    "kafka_backlog_or_retention",
+    "kafka_gap_detected",
+    "kafka_processing_incomplete",
+    "verified_input_and_kafka_coverage",
+  ]) {
+    const text = reasonText(reason);
+    expect(text).not.toMatch(/Kafka|брокер|kafka_/i);
+    expect(text).not.toBe("—");
+  }
+});
 
 const operators = [
   { name: "count", kind: "feature", parameters: [] },

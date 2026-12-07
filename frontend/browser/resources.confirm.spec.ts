@@ -76,10 +76,11 @@ for (const failure of [false, true]) {
         json: { items: [], total: 0, limit: 50, offset: 0 },
       });
     });
-    await page.goto("/sources");
-    await page.getByRole("tab").nth(1).click();
+    await page.goto("/external-sources");
     await page.getByRole("button", { name: "Выключить" }).click();
-    const dialog = page.getByRole("dialog", { name: "Выключить источник?" });
+    const dialog = page.getByRole("dialog", {
+      name: "Выключить внешний источник?",
+    });
     await dialog.getByRole("button", { name: "Выключить" }).click();
     await requestStarted;
     await expect(dialog).toBeVisible();
@@ -101,7 +102,7 @@ for (const failure of [false, true]) {
     if (failure) {
       await expect(dialog).toBeVisible();
       await expect(
-        dialog.getByText(
+        page.getByText(
           "Настройки подключения изменились. Обновите состояние перед повтором.",
         ),
       ).toBeVisible();
@@ -143,14 +144,15 @@ test("cancelling a source confirmation with Escape restores focus and sends no r
     return route.fulfill({ json: {} });
   });
 
-  await page.goto("/sources");
-  await page.getByRole("tab").nth(1).click();
+  await page.goto("/external-sources");
   await expect(page.getByText("Delayed source")).toBeVisible();
   const disable = page
     .getByTestId("workspace-content")
     .getByRole("button", { name: "Выключить" });
   await disable.click();
-  const dialog = page.getByRole("dialog", { name: "Выключить источник?" });
+  const dialog = page.getByRole("dialog", {
+    name: "Выключить внешний источник?",
+  });
   await expect(dialog).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
@@ -193,11 +195,12 @@ test("unknown source action outcome requires refresh before manual retry", async
     return route.fulfill({ json: {} });
   });
 
-  await page.goto("/sources");
-  await page.getByRole("tab").nth(1).click();
+  await page.goto("/external-sources");
   await expect(page.getByText("Delayed source")).toBeVisible();
   await page.getByRole("button", { name: "Выключить" }).click();
-  const dialog = page.getByRole("dialog", { name: "Выключить источник?" });
+  const dialog = page.getByRole("dialog", {
+    name: "Выключить внешний источник?",
+  });
   const confirm = dialog.getByRole("button", { name: "Выключить" });
   await confirm.click();
   await expect(
@@ -214,7 +217,7 @@ test("unknown source action outcome requires refresh before manual retry", async
   expect(mutations).toBe(1);
 });
 
-test("losing the session during external connection precheck sends no mutation", async ({
+test("losing the session while loading external connections sends no mutation", async ({
   page,
 }) => {
   const connection = externalConnection;
@@ -239,21 +242,9 @@ test("losing the session during external connection precheck sends no mutation",
     return route.fulfill({ json: {} });
   });
 
-  await page.goto("/connections");
-  await page.getByRole("tab").nth(1).click();
-  await page.getByRole("button", { name: "Изменить" }).last().click();
-  const dialog = page.getByRole("dialog", {
-    name: "Изменить подключение",
-  });
-  await dialog
-    .getByRole("textbox", { name: /Имя/ })
-    .fill("Changed while checking");
-  await dialog.getByRole("button", { name: "Сохранить" }).click();
-
+  await page.goto("/external-connections");
   await expect(page).toHaveURL(/\/login$/);
-  await expect(
-    page.getByRole("dialog", { name: "Изменить внешнее подключение?" }),
-  ).toHaveCount(0);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   expect(mutations).toBe(0);
 });
 
@@ -294,11 +285,12 @@ test("source delete waits for response, ignores double confirm, and keeps failur
     return route.fulfill({ json: {} });
   });
 
-  await page.goto("/sources");
-  await page.getByRole("tab").nth(1).click();
+  await page.goto("/external-sources");
   await expect(page.getByText("Delayed source")).toBeVisible();
   await page.getByRole("button", { name: "Удалить" }).last().click();
-  const dialog = page.getByRole("dialog", { name: "Удалить источник?" });
+  const dialog = page.getByRole("dialog", {
+    name: "Удалить внешний источник?",
+  });
   const confirm = dialog.getByRole("button", { name: "Удалить" });
   await confirm.click();
   await requestStarted;
@@ -309,20 +301,17 @@ test("source delete waits for response, ignores double confirm, and keeps failur
 
   release(409);
   await expect(dialog).toBeVisible();
-  await expect(dialog.getByRole("alert")).toBeVisible();
+  await expect(page.getByRole("alert")).toBeVisible();
   await expect(page.getByText("Источник удалён.")).toHaveCount(0);
   expect(deletes).toBe(1);
 });
 
-test("expired identity during CA precheck closes the old form without mutation", async ({
+test("expired identity during CA update prevents certificate upload", async ({
   page,
 }) => {
   const caConnection = { ...externalConnection, has_ca: false };
-  let release!: () => void;
-  let started!: () => void;
-  const waiting = new Promise<void>((resolve) => (release = resolve));
-  const requestStarted = new Promise<void>((resolve) => (started = resolve));
-  let mutationCount = 0;
+  let patches = 0;
+  let uploads = 0;
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
     if (path === "/auth/session") return route.fulfill({ json: session });
@@ -335,23 +324,24 @@ test("expired identity during CA precheck closes the old form without mutation",
           offset: 0,
         },
       });
-    if (path === "/external-sources") {
-      started();
-      await waiting;
-      return route.fulfill({ status: 401, json: {} });
-    }
-    if (path === "/kafka-connections" || path === "/sources")
+    if (path === "/external-sources")
       return route.fulfill({
         json: { items: [], total: 0, limit: 50, offset: 0 },
       });
-    if (route.request().method() !== "GET") mutationCount++;
+    if (
+      path === `/external-connections/${caConnection.id}` &&
+      route.request().method() === "PATCH"
+    ) {
+      patches++;
+      return route.fulfill({ status: 401, json: {} });
+    }
+    if (route.request().method() === "PUT") uploads++;
     return route.fulfill({ json: {} });
   });
 
-  await page.goto("/connections");
-  await page.getByRole("tab").nth(1).click();
-  await page.getByRole("button", { name: "CA" }).first().click();
-  const dialog = page.getByRole("dialog");
+  await page.goto("/external-connections");
+  await page.getByRole("button", { name: "Изменить" }).click();
+  const dialog = page.getByRole("dialog", { name: "Изменить подключение" });
   await dialog.locator('input[type="file"]').setInputFiles({
     name: "ca.pem",
     mimeType: "application/x-pem-file",
@@ -359,10 +349,9 @@ test("expired identity during CA precheck closes the old form without mutation",
       "-----BEGIN CERTIFICATE-----\\nsynthetic\\n-----END CERTIFICATE-----",
     ),
   });
-  await dialog.getByRole("button").last().click();
-  await requestStarted;
-
-  release();
+  await dialog.getByRole("button", { name: "Сохранить" }).click();
+  await expect(page).toHaveURL(/\/login$/);
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  expect(mutationCount).toBe(0);
+  expect(patches).toBe(1);
+  expect(uploads).toBe(0);
 });

@@ -386,6 +386,8 @@ class AgentLifecycleServiceImpl:
         if data.action == "create" and current is not None:
             _fail("source_topic_conflict", "A source already uses this topic", 409)
         if current is not None:
+            if current.removal_state is not None:
+                _fail("source_removal_in_progress", "Source removal is in progress", 409)
             if current.kafka_topic_identity not in (None, found.identity if found else None):
                 _fail(
                     "topic_identity_changed", "Topic generation differs from registered source", 409

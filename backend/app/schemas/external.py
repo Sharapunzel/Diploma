@@ -46,6 +46,7 @@ class ExternalConnectionCreate(BaseModel):
     base_url: str = Field(max_length=2048)
     username: str = Field(min_length=1, max_length=200)
     password: SecretStr
+    ca_pending: bool = False
 
     _name = field_validator("name", "username")(trimmed)
     _url = field_validator("base_url")(valid_url)
@@ -64,6 +65,7 @@ class ExternalConnectionPatch(BaseModel):
     base_url: str | None = Field(None, max_length=2048)
     username: str | None = Field(None, min_length=1, max_length=200)
     password: SecretStr | None = None
+    ca_pending: Literal[True] | None = None
 
     @model_validator(mode="after")
     def nonempty(self):
@@ -96,6 +98,7 @@ class ExternalConnectionDTO(BaseModel):
     username: str
     has_password: bool
     has_ca: bool
+    ca_pending: bool
     created_at: datetime
     updated_at: datetime
 

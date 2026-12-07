@@ -9,8 +9,14 @@ from app.ecs import PackagedEcsCatalog
 from app.normalization.engine import NormalizationEngine
 from app.normalization.schema import RuleV1
 
-
-TEMPLATES = Path(__file__).resolve().parents[2] / "frontend" / "src" / "pages" / "normalizers" / "templates"
+TEMPLATES = (
+    Path(__file__).resolve().parents[2]
+    / "frontend"
+    / "src"
+    / "features"
+    / "normalizers"
+    / "templates"
+)
 SAMPLES = {
     "nginx": ('192.0.2.10 - alice [01/Jan/2026:12:00:00 +0000] "GET /health HTTP/1.1" 200 12 "-" "Demo/1.0"', "source", "ip"),
     "iis": ("2026-01-01 12:00:00 192.0.2.1 GET /health - 443 - 198.51.100.4 Demo - 200 0 0 3", "source", "ip"),

@@ -458,29 +458,49 @@ def test_retention_gap_drain_has_visible_terminal_outcome(
         monkeypatch.setattr(confluent_kafka, "Consumer", FakeConsumer)
         supervisor = ManagedDrainSupervisor(database, FakeMetadata(), FakeSecurity())
         assert SqlAlchemyManagedDrainUnit(session).covered(
-            source.id, "synthetic-generation", 0, 5) == (False, False)
+            source.id, "synthetic-generation", 0, 5
+        ) == (False, False)
+        assert supervisor.reconcile_one()
+        session.refresh(entry)
+        session.refresh(source)
+        assert entry.drain_boundary["partitions"] == {"0": 5}
+        assert entry.drain_warning == "revoked_host_unknown"
+        assert entry.state == "draining" and not source.is_archived
         assert not supervisor.reconcile_one()
         session.refresh(entry)
+        session.refresh(source)
         assert entry.state == "draining"
         assert entry.drain_warning == "offset_history_incomplete"
-        session.add(KafkaOperationalEvent(
-            kind="retention_gap", reason_code="offset_below_low_watermark",
-            source_id=source.id, source_identity=source.id,
-            source_name=source.name, connection_id=connection.id,
-            connection_identity=connection.id, connection_name=connection.name,
-            cluster_identity="synthetic-cluster", topic_name=source.topic_name,
-            old_topic_identity="synthetic-generation", kafka_partition=0,
-            offset_start=0, offset_end=3))
+        assert not source.is_archived
+        session.add(
+            KafkaOperationalEvent(
+                kind="retention_gap",
+                reason_code="offset_below_low_watermark",
+                source_id=source.id,
+                source_identity=source.id,
+                source_name=source.name,
+                connection_id=connection.id,
+                connection_identity=connection.id,
+                connection_name=connection.name,
+                cluster_identity="synthetic-cluster",
+                topic_name=source.topic_name,
+                old_topic_identity="synthetic-generation",
+                kafka_partition=0,
+                offset_start=0,
+                offset_end=3,
+            )
+        )
         session.commit()
         assert SqlAlchemyManagedDrainUnit(session).covered(
-            source.id, "synthetic-generation", 0, 5) == (True, True)
+            source.id, "synthetic-generation", 0, 5
+        ) == (True, True)
         assert supervisor.reconcile_one()
         session.refresh(entry)
         session.refresh(source)
         session.refresh(topic)
-        assert entry.state == "paused_with_gap"
+        assert entry.state == "removed"
         assert entry.drain_warning == "retention_gap_confirmed"
-        assert source.is_enabled is False
+        assert source.is_archived and not source.is_enabled
         assert topic.state == "removing"
 
 

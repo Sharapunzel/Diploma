@@ -10,6 +10,11 @@ import pytest
 from psycopg.types.json import Jsonb
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.orm import sessionmaker
+
+from app.repositories.sqlalchemy import SqlAlchemyUnitOfWork
+from app.repositories.sqlalchemy.connections import SqlAlchemyKafkaConnectionRepository
+from app.services.implementations.connections import KafkaConnectionServiceImpl
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ADMIN_ID = UUID("00000000-0000-4000-8000-000000000001")
@@ -540,15 +545,32 @@ def test_parsed_log_deduplication_key_is_unique(db):
     db.rollback()
 
 
-def test_delete_connection_cascades_source_and_preserves_log(db):
+def test_delete_connection_preserves_archived_source_and_log(db, database_urls):
     _, _, connection_id, source_id, log_id = create_graph(db)
-    db.execute("DELETE FROM app.kafka_connections WHERE id = %s", (connection_id,))
-    assert (
-        db.execute(
-            "SELECT count(*) FROM app.sources WHERE id = %s", (source_id,)
-        ).fetchone()[0]
-        == 0
+    with pytest.raises(psycopg.errors.CheckViolation):
+        db.execute("DELETE FROM app.kafka_connections WHERE id = %s", (connection_id,))
+    db.rollback()
+    db.execute(
+        """UPDATE app.sources SET is_enabled = false, is_archived = true,
+           removal_state = 'archived', normalizer_id = NULL WHERE id = %s""",
+        (source_id,),
     )
+    db.commit()
+    engine = create_engine(database_urls[0])
+    try:
+        with sessionmaker(bind=engine)() as session:
+            KafkaConnectionServiceImpl(
+                SqlAlchemyKafkaConnectionRepository(session),
+                SqlAlchemyUnitOfWork(session),
+                None,
+                5,
+            ).delete(connection_id)
+    finally:
+        engine.dispose()
+    assert db.execute(
+        "SELECT is_archived, removal_state, connection_id FROM app.sources WHERE id = %s",
+        (source_id,),
+    ).fetchone() == (True, "archived", None)
     log = db.execute(
         """
         SELECT source_id, connection_id, source_name, connection_name
@@ -556,7 +578,7 @@ def test_delete_connection_cascades_source_and_preserves_log(db):
         """,
         (log_id,),
     ).fetchone()
-    assert log == (None, None, "Source snapshot", "Connection snapshot")
+    assert log == (source_id, None, "Source snapshot", "Connection snapshot")
 
 
 def test_delete_source_preserves_log(db):

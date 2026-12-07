@@ -99,6 +99,20 @@ async function selectLocalFixtureSource() {
   return screen.findByRole("table");
 }
 
+it("names an own source without exposing the ingestion transport", async () => {
+  const { stores } = renderSearchPage();
+  fireEvent.mouseDown(
+    await screen.findByRole("combobox", { name: "Источник" }),
+  );
+  expect(
+    await screen.findByText("Synthetic local · собственный · выключен"),
+  ).not.toBeNull();
+  expect(
+    screen.getByRole("button", { name: "Ещё собственные источники" }),
+  ).not.toBeNull();
+  stores.dispose();
+});
+
 it("applies a search only after the server responds successfully", async () => {
   const { stores, user, request } = renderSearchPage();
   await chooseLocalSource(user);

@@ -41,7 +41,7 @@ const reasons: Record<string, string> = {
   insufficient_warmup_history:
     "Недостаточно истории для надёжного плана прогрева",
   event_time_future: "Время события позже момента снимка",
-  received_event_snapshot: "Полученный снимок без известных нарушений",
+  received_event_snapshot: "Оценка основана на снимке полученных событий",
   late_after_snapshot: "Запись поступила после сохранённого снимка окна",
   aggregate_time_semantics_retired:
     "Прежний расчёт остановлен; история сохранена",
@@ -70,19 +70,20 @@ const reasons: Record<string, string> = {
     "Нарушена последовательность или поколение свидетельств",
   consumer_coverage_unavailable: "Нет подтверждения непрерывной обработки",
   consumer_coverage_gap: "Обработка входа имеет неподтверждённый разрыв",
-  kafka_checkpoint_unavailable: "Нет контрольной позиции Kafka",
-  kafka_partition_set_mismatch: "Изменился набор разделов Kafka",
-  kafka_backlog_or_retention: "Есть отставание или недоступные данные Kafka",
-  kafka_gap_detected: "Обнаружен разрыв Kafka",
-  kafka_processing_incomplete: "Обработка Kafka не завершена",
+  kafka_checkpoint_unavailable: "Нет контрольной позиции системы приёма",
+  kafka_partition_set_mismatch: "Изменился набор частей канала",
+  kafka_backlog_or_retention:
+    "Есть отставание обработки или недоступные записи в системе приёма",
+  kafka_gap_detected: "Обнаружен разрыв в данных системы приёма",
+  kafka_processing_incomplete: "Обработка данных системы приёма не завершена",
   verified_input_and_kafka_coverage:
-    "Вход и обработка Kafka подтверждены на всём интервале",
+    "Вход и обработка данных системы приёма подтверждены на всём интервале",
 };
 export function reasonText(reason: string | null) {
   return !reason
     ? "—"
     : reasons[reason]
-      ? `${reasons[reason]} (${reason})`
+      ? reasons[reason]
       : "Причина недоступна в текущем интерфейсе; состояние не считается подтверждённым.";
 }
 export function completenessMessage(reason: string) {

@@ -1,4 +1,4 @@
-import { aiPromptVersion, parseRule } from "./rules";
+import { aiPromptVersion, parseRule } from "../../features/normalizers/rules";
 
 export type DraftIssue = { path: string; message: string; code?: string };
 const object = (value: unknown): value is Record<string, unknown> =>

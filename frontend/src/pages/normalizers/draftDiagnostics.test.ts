@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { aiFeedback, draftIssues, draftRisks } from "./draftDiagnostics";
-import { aiPrompt, aiPromptVersion, parseRule } from "./rules";
+import {
+  aiFeedback,
+  draftIssues,
+  draftRisks,
+} from "../../widgets/normalizers/draftDiagnostics";
+import {
+  aiPrompt,
+  aiPromptVersion,
+  parseRule,
+} from "../../features/normalizers/rules";
 
 const draft = {
   format_version: 1,
@@ -60,6 +68,8 @@ describe("external AI handoff", () => {
     ])
       expect(aiPrompt).toContain(section);
     expect(aiPrompt).toContain("ECS 9.4.0");
+    expect(aiPrompt).toContain("одна запись системы приёма {timestamp, log}");
+    expect(aiPrompt).not.toMatch(/Kafka|брокер/i);
     expect(aiPrompt).toContain("Сначала выясните недостающие сведения");
     expect(aiPrompt).toContain(
       "Если данных недостаточно, сначала задайте конкретные вопросы",

@@ -1,1132 +1,1290 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { InfoCircleOutlined } from "@ant-design/icons";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Alert, Button, Input, Modal, Select, Table, Tag } from "antd";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { useStores } from "../../app/providers/StoresProvider";
 import {
-  Alert,
-  Button,
-  Form,
-  Input,
-  Modal,
-  Pagination,
-  Select,
-  Table,
-  Tag,
-} from "antd";
-import { observer } from "mobx-react-lite";
-import { useSearchParams } from "react-router-dom";
+  ManagedApi,
+  type ManagedAgent,
+  type ManagedInput,
+  type SourceTelemetry,
+} from "../../app/api/managed";
 import {
-  type ExternalSource,
-  type ExternalSourceInput,
-  type ExternalSourcePatch,
+  ResourcesApi,
   type KafkaSource,
-  type KafkaSourceInput,
-  type KafkaSourcePatch,
-  type TargetType,
-  externalTargetPayload,
-  targetLabel,
-  targetName,
-  validationFields,
+  type Normalizer,
 } from "../../app/api/resources";
-import { ApiError } from "../../app/api/client";
 import { AppRequestError } from "../../app/ui/AppRequestError";
+import { ApiError } from "../../app/api/client";
 import { ConfirmationDialog } from "../../shared/ui/ConfirmationDialog";
-import { useResources } from "../../features/resources/useResources";
-import styles from "./Resources.module.css";
+import { FieldHelp } from "../../shared/ui/FieldHelp";
+import { ManagedSourceWizard } from "./ManagedSourceWizard";
+import { SourceTelemetryView } from "./SourceTelemetryView";
+import { SourceDeletion } from "./SourceDeletion";
+import styles from "./IngestPage.module.css";
 
-type Kind = "kafka" | "external";
-type Source = KafkaSource | ExternalSource;
-type Edit = { kind: Kind; source?: Source };
-type Confirm = {
-  title: string;
-  message: string;
+type ManagedLink = { agent: ManagedAgent; input: ManagedInput };
+type ManagedAction = {
   label: string;
-  execute: () => Promise<void>;
-  verify?: () => Promise<boolean>;
+  input: ManagedInput;
+  revoked: boolean;
+  action: "stop" | "resume" | "remove" | "accept-uncertain";
 };
-export const SourcesPage = observer(() => {
-  const { lists, lifecycle, options, sources, session } = useResources();
-  const [params] = useSearchParams();
-  const requestedId = params.get("id");
-  const selectedId =
-    requestedId &&
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-      requestedId,
-    )
-      ? requestedId
-      : null;
-  const selectedKind =
-    params.get("kind") === "kafka"
-      ? "kafka"
-      : params.get("kind") === "external"
-        ? "external"
-        : null;
-  const canWrite = session.has("sources.write");
-  const [form] = Form.useForm();
-  const permissionStamp = session.data?.permissions.join("|") || "";
-  const [editing, setEditing] = useState<Edit | null>(null);
-  const [formError, setFormError] = useState<unknown>(null);
-  const [verificationLoading, setVerificationLoading] = useState(false);
-  const [verificationError, setVerificationError] = useState<unknown>(null);
-  const [operationError, setOperationError] = useState<unknown>(null);
-  const [notice, setNotice] = useState("");
-  const [activeKind, setActiveKind] = useState<Kind>("kafka");
-  const [helpOpen, setHelpOpen] = useState(false);
-  const [confirm, setConfirm] = useState<Confirm | null>(null);
-  const confirmRef = useRef(confirm);
-  confirmRef.current = confirm;
-  const pendingConfirmRef = useRef<symbol | null>(null);
-  const [confirmPending, setConfirmPending] = useState(false);
-  const [confirmNeedsRefresh, setConfirmNeedsRefresh] = useState(false);
-  const connectionOptions = options.connections.items;
-  const normalizers = options.normalizers.items;
-  const [normalizerFor, setNormalizerFor] = useState<KafkaSource | null>(null);
-  const [normalizerChoice, setNormalizerChoice] = useState<string | null>(null);
-  const [normalizerError, setNormalizerError] = useState<unknown>(null);
-  const {
-    focused: focusedSource,
-    focusedError,
-    knownConnections,
-    knownNormalizers,
-    topics,
-    targets,
-    targetTotal,
-    targetError,
-    targetLoading,
-    selectedNormalizerError,
-  } = sources;
-  useEffect(() => {
-    setEditing(null);
-    setNormalizerFor(null);
-    setConfirm(null);
-    sources.clear();
-    options.connections.cancel();
-    options.normalizers.cancel();
-    setNotice("");
-    setOperationError(null);
-    setFormError(null);
-    setVerificationLoading(false);
-    setVerificationError(null);
-    setNormalizerError(null);
-    setConfirmPending(false);
-    pendingConfirmRef.current = null;
-    setConfirmNeedsRefresh(false);
-    form.resetFields();
-  }, [session.version, permissionStamp, form, options, sources]);
-  const connectionId = Form.useWatch("connection_id", form) as
-    | string
-    | undefined;
-  const targetType = Form.useWatch("target_type", form) as
-    | TargetType
-    | undefined;
-  useEffect(() => {
-    void lists.kafkaSources.load(0);
-    void lists.externalSources.load(0);
-    if (session.has("connections.read")) {
-      void lists.kafkaConnections.load(0);
-      void lists.externalConnections.load(0);
+type LegacyAction =
+  | {
+      label: string;
+      sourceId: string;
+      assigned: boolean;
+      action: "legacy-remove";
     }
-  }, [lists, session]);
-  useEffect(() => {
-    if (!notice) return;
-    const timeout = window.setTimeout(() => setNotice(""), 5000);
-    return () => window.clearTimeout(timeout);
-  }, [notice]);
-  useEffect(() => {
-    void sources.loadFocused(selectedId, selectedKind);
-  }, [selectedId, selectedKind, session.version, sources]);
-  const visibleRefs = `${lists.kafkaSources.items.map((s) => `k:${s.connection_id}:${s.normalizer_id || ""}`).join("|")}|${lists.externalSources.items.map((s) => `e:${s.external_connection_id}`).join("|")}`;
-  useEffect(() => {
-    void sources.loadKnown(
-      lists.kafkaSources.items,
-      lists.externalSources.items,
-      session.has("connections.read"),
-      session.has("normalizers.read"),
-    );
-  }, [visibleRefs, lists, session, sources]);
-  useEffect(() => {
-    if (!editing || !session.has("connections.read")) {
-      options.connections.cancel();
-      return;
-    }
-    options.connections.configure(
-      `source-options:${editing.kind}`,
-      editing.kind === "kafka"
-        ? (offset, signal) => sources.connectionPage("kafka", offset, signal)
-        : (offset, signal) =>
-            sources.connectionPage("external", offset, signal),
-    );
-    void options.connections.load();
-    return () => options.connections.cancel();
-  }, [editing, session, options, sources]);
-  useEffect(() => {
-    if (!editing) {
-      sources.clearTargets();
-      return;
-    }
-    void sources.loadTargets(
-      editing.kind,
-      connectionId,
-      targetType,
-      session.has("connections.write"),
-    );
-  }, [editing, connectionId, targetType, session, sources]);
-  const connectionName = (id: string, kind: Kind) =>
-    (kind === "kafka"
-      ? lists.kafkaConnections.items
-      : lists.externalConnections.items
-    ).find((c) => c.id === id)?.name ||
-    knownConnections[id]?.name ||
-    "Подключение недоступно";
-  const cancelFormRequests = () => {
-    for (const context of [
-      "source-options",
-      "source-targets",
-      "source-save",
-      "normalizer-options",
-      "selected-normalizer",
-      "normalizer-mutation",
-    ])
-      lifecycle.cancel(context);
-    options.connections.cancel();
-    options.normalizers.cancel();
-    sources.clearTargets();
-  };
-  const openEdit = (kind: Kind, source?: Source) => {
-    cancelFormRequests();
-    setEditing({ kind, source });
-    setFormError(null);
-    form.setFieldsValue(
-      source
-        ? source.source_type === "kafka"
-          ? {
-              name: source.name,
-              connection_id: source.connection_id,
-              topic_name: source.topic_name,
-            }
-          : {
-              name: source.name,
-              connection_id: source.external_connection_id,
-              target_type: source.target_type,
-              target: targetName(source),
-            }
-        : {
-            name: "",
-            connection_id: undefined,
-            topic_name: undefined,
-            target_type: "index",
-            target: "",
-          },
-    );
-  };
-  const closeEdit = () => {
-    if (
-      lifecycle.isPending("source-create") ||
-      (!!editing?.source && lifecycle.isPending(`source:${editing.source.id}`))
-    )
-      return;
-    cancelFormRequests();
-    setEditing(null);
-    form.resetFields();
-    setFormError(null);
-  };
-  const verifyFormState = async () => {
-    if (!editing) return;
-    setVerificationLoading(true);
-    setVerificationError(null);
-    const store =
-      editing.kind === "kafka" ? lists.kafkaSources : lists.externalSources;
-    await store.load();
-    setVerificationLoading(false);
-    if (store.error) setVerificationError(store.error);
-    else setFormError(null);
-  };
-  const save = async (values: {
-    name: string;
-    connection_id: string;
-    topic_name?: string;
-    target_type?: TargetType;
-    target?: string;
-  }) => {
-    if (
-      !editing ||
-      lifecycle.isPending("source-create") ||
-      (!!editing.source && lifecycle.isPending(`source:${editing.source.id}`))
-    )
-      return;
-    const source = editing.source;
-    const kind = editing.kind;
-    let externalConfigurationChanged = false;
-    let submit: () => Promise<
-      import("../../features/resources/ConnectionsStore").OperationResult<unknown>
-    >;
-    if (kind === "kafka") {
-      const current = source as KafkaSource | undefined;
-      if (current) {
-        const patch: KafkaSourcePatch = {};
-        if (values.name.trim() !== current.name)
-          patch.name = values.name.trim();
-        if (
-          !current.is_enabled &&
-          current.connection_id !== values.connection_id
-        )
-          patch.connection_id = values.connection_id;
-        if (!current.is_enabled && current.topic_name !== values.topic_name)
-          patch.topic_name = values.topic_name;
-        if (!Object.keys(patch).length) {
-          closeEdit();
-          return;
-        }
-        submit = () => sources.saveKafka(current.id, patch);
-      } else {
-        const input: KafkaSourceInput = {
-          name: values.name.trim(),
-          connection_id: values.connection_id,
-          topic_name: values.topic_name || "",
-        };
-        submit = () => sources.saveKafka(undefined, input);
-      }
-    } else {
-      const current = source as ExternalSource | undefined;
-      const targetType = values.target_type;
-      const target = values.target?.trim() || "";
-      if (!targetType) return;
-      if (current) {
-        const patch: ExternalSourcePatch = {};
-        if (values.name.trim() !== current.name)
-          patch.name = values.name.trim();
-        if (current.external_connection_id !== values.connection_id) {
-          patch.external_connection_id = values.connection_id;
-          externalConfigurationChanged = true;
-        }
-        const targetChanged =
-          current.target_type !== targetType || targetName(current) !== target;
-        if (targetChanged) {
-          externalConfigurationChanged = true;
-          Object.assign(patch, externalTargetPayload(targetType, target));
-        }
-        if (!Object.keys(patch).length) {
-          closeEdit();
-          return;
-        }
-        submit = () => sources.saveExternal(current.id, patch);
-      } else {
-        const input: ExternalSourceInput = {
-          name: values.name.trim(),
-          external_connection_id: values.connection_id,
-          ...externalTargetPayload(targetType, target),
-        };
-        externalConfigurationChanged = true;
-        submit = () => sources.saveExternal(undefined, input);
-      }
-    }
-    const execute = async () => {
-      setFormError(null);
-      const result = await submit();
-      if (result.stale) return;
-      if ("error" in result) {
-        setFormError(result.error);
-        form.setFields(
-          validationFields(result.error, {
-            name: "name",
-            connection_id: "connection_id",
-            external_connection_id: "connection_id",
-            topic_name: "topic_name",
-            target_type: "target_type",
-            index_name: "target",
-            index_pattern: "target",
-            data_stream_name: "target",
-            data_stream_pattern: "target",
-          }),
-        );
-        throw result.error;
-      }
-      await (
-        kind === "kafka" ? lists.kafkaSources : lists.externalSources
-      ).load();
-      setNotice(
-        source
-          ? "Источник сохранён."
-          : "Источник создан выключенным. Его можно включить после настройки.",
-      );
-      setEditing(null);
-      form.resetFields();
+  | {
+      label: string;
+      sourceId: string;
+      assigned: false;
+      action: "legacy-risk-remove";
+      removalMarker: string;
     };
-    if (
-      source?.is_enabled &&
-      kind === "external" &&
-      externalConfigurationChanged
-    ) {
-      setConfirmNeedsRefresh(false);
-      setConfirm({
-        title: "Изменить активный источник?",
-        message:
-          "Смена подключения или цели выключит источник. Включить его потребуется вручную.",
-        label: "Сохранить",
-        execute,
-        verify: () => lists.externalSources.load(0),
-      });
-      return;
-    }
-    await execute();
-  };
-  const mutate = async (
-    kind: Kind,
-    source: Source,
-    action: "enable" | "disable" | "delete",
-  ): Promise<void> => {
-    setOperationError(null);
-    const result = await sources.action(kind, source.id, action);
-    if (result.stale) return;
-    if ("error" in result) {
-      setOperationError(result.error);
-      throw result.error;
-    }
-    const refreshed = await (
-      kind === "kafka" ? lists.kafkaSources : lists.externalSources
-    ).load();
-    if (refreshed === false) {
-      setOperationError(
-        new Error("Действие выполнено, но список не удалось обновить."),
-      );
-      setConfirm(null);
-      return;
-    }
-    setNotice(
-      action === "enable"
-        ? "Источник включён. Это не подтверждает здоровье обработчика."
-        : action === "disable"
-          ? "Источник выключен."
-          : "Источник удалён. Сохранённая история не удалена.",
-    );
-  };
-  const requestAction = (
-    kind: Kind,
-    source: Source,
-    action: "enable" | "disable" | "delete",
-  ) => {
-    if (action === "enable") {
-      void mutate(kind, source, action);
-      return;
-    }
-    setConfirm({
-      title: action === "disable" ? "Выключить источник?" : "Удалить источник?",
-      message:
-        action === "disable"
-          ? `Получение данных «${source.name}» прекратится. Сохранённые события останутся.`
-          : `Источник «${source.name}» будет удалён. Сохранённые локальные события и документы индексера останутся.`,
-      label: action === "disable" ? "Выключить" : "Удалить",
-      execute: () => mutate(kind, source, action),
-      verify: async () =>
-        (kind === "kafka" ? lists.kafkaSources : lists.externalSources).load(0),
-    });
-    setConfirmNeedsRefresh(false);
-  };
-  const runConfirm = async () => {
-    if (!confirm || confirmPending) return;
-    const activeConfirm = confirm;
-    const token = Symbol("source-confirm");
-    pendingConfirmRef.current = token;
-    setConfirmPending(true);
-    setOperationError(null);
-    try {
-      await activeConfirm.execute();
-      if (confirmRef.current === activeConfirm) {
-        setConfirm(null);
-        setConfirmNeedsRefresh(false);
-      }
-    } catch (error) {
-      if (confirmRef.current === activeConfirm) {
-        setOperationError(error);
-        setConfirmNeedsRefresh(
-          !(error instanceof ApiError) ||
-            error.status === 0 ||
-            error.status >= 500,
+type Action = ManagedAction | LegacyAction;
+const knownStates: Record<string, string> = {
+  active: "Работает",
+  stopping: "Остановка запрошена",
+  draining: "Ожидается обработка остатка",
+  paused: "Приостановлен после обработки",
+  paused_with_gap: "Приостановлен с разрывом",
+  resuming: "Возобновление запрошено",
+  removing: "Удаление запрошено",
+  removed: "Удалён на агенте",
+  provisioning: "Подготовка",
+  activating: "Включение запрошено",
+  prepared: "Черновик готов",
+};
+const commandStates: Record<string, string> = {
+  pending: "Ожидает отправки",
+  accepted: "Принята агентом",
+  waiting: "Ожидает применения",
+  applied: "Применена агентом",
+  failed: "Отказано",
+  superseded: "Заменена новой командой",
+};
+
+export function SourcesPage() {
+  const { id: selectedId } = useParams();
+  const navigate = useNavigate();
+  const { api, session } = useStores();
+  const managed = useMemo(() => new ManagedApi(api), [api]);
+  const resources = useMemo(() => new ResourcesApi(api), [api]);
+  const [sources, setSources] = useState<KafkaSource[]>([]);
+  const [selected, setSelected] = useState<KafkaSource | null>(null);
+  const [missing, setMissing] = useState(false);
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [links, setLinks] = useState<Record<string, ManagedLink>>({});
+  const [legacyLinks, setLegacyLinks] = useState<Record<string, boolean>>({});
+  const [managedSources, setManagedSources] = useState<Record<string, boolean>>(
+    {},
+  );
+  const [legacyReadError, setLegacyReadError] = useState(false);
+  const [normalizers, setNormalizers] = useState<Normalizer[]>([]);
+  const [normalizerSearch, setNormalizerSearch] = useState("");
+  const [telemetry, setTelemetry] = useState<Record<string, SourceTelemetry>>(
+    {},
+  );
+  const [telemetryErrors, setTelemetryErrors] = useState<
+    Record<string, unknown>
+  >({});
+  const [linkReadState, setLinkReadState] = useState<
+    "loaded" | "forbidden" | "error"
+  >("loaded");
+  const [search, setSearch] = useState("");
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
+  const [editName, setEditName] = useState("");
+  const [editDescription, setEditDescription] = useState("");
+  const [editLoading, setEditLoading] = useState(false);
+  const [normalizerChoice, setNormalizerChoice] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<Action | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [unknownOutcome, setUnknownOutcome] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [notice, setNotice] = useState("");
+  const canWrite = session.has("sources.write");
+  const linked = selected ? links[selected.id] : undefined;
+  const focused = selected ? telemetry[selected.id] : undefined;
+
+  const refresh = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      setError(null);
+      try {
+        let nextSources: KafkaSource[];
+        let nextSelected: KafkaSource | null = null;
+        let nextTotal = 0;
+        if (selectedId) {
+          try {
+            nextSelected = await resources.kafkaSource(selectedId, signal);
+          } catch (issue) {
+            if (issue instanceof ApiError && issue.status === 404) {
+              if (!signal?.aborted) {
+                setSelected(null);
+                setMissing(true);
+                setLoading(false);
+              }
+              return;
+            }
+            throw issue;
+          }
+          nextSources = [nextSelected];
+        } else {
+          const result = await resources.kafkaSources(
+            (page - 1) * 20,
+            undefined,
+            signal,
+            { q: search.trim(), limit: 20 },
+          );
+          nextSources = result.items;
+          nextTotal = result.total;
+        }
+        const nextLinks: Record<string, ManagedLink> = {};
+        const nextLegacyLinks: Record<string, boolean> = {};
+        const nextManagedSources: Record<string, boolean> = {};
+        let nextLegacyReadError = false;
+        let nextLinkState: "loaded" | "forbidden" | "error" = "loaded";
+        if (!session.has("agents.read")) nextLinkState = "forbidden";
+        else if (nextSources.length) {
+          try {
+            const result = await managed.sourceLinks(
+              nextSources.map((source) => source.id),
+              signal,
+            );
+            result.forEach(({ source_id, agent, input }) => {
+              nextLinks[source_id] = { agent, input };
+            });
+          } catch {
+            nextLinkState = "error";
+          }
+        }
+        if (nextSources.length) {
+          try {
+            const result = await resources.legacySourceLinks(
+              nextSources.map((source) => source.id),
+              signal,
+            );
+            result.forEach(({ source_id, assigned, managed }) => {
+              nextLegacyLinks[source_id] = assigned;
+              nextManagedSources[source_id] = managed;
+            });
+          } catch {
+            nextLegacyReadError = true;
+          }
+        }
+        const nextNormalizers: Normalizer[] = [];
+        if (session.has("normalizers.read")) {
+          if (selectedId) {
+            const result = await resources.normalizers(
+              0,
+              normalizerSearch,
+              signal,
+              selectedId,
+            );
+            nextNormalizers.push(...result.items);
+            if (
+              nextSelected?.normalizer_id &&
+              !nextNormalizers.some(
+                (item) => item.id === nextSelected.normalizer_id,
+              )
+            )
+              nextNormalizers.push(
+                await resources.normalizer(nextSelected.normalizer_id, signal),
+              );
+          } else {
+            const ids = [
+              ...new Set(
+                nextSources
+                  .map((source) => source.normalizer_id)
+                  .filter((value): value is string => !!value),
+              ),
+            ];
+            await Promise.all(
+              ids.map(async (normalizerId) => {
+                try {
+                  nextNormalizers.push(
+                    await resources.normalizer(normalizerId, signal),
+                  );
+                } catch {
+                  /* An individual association may have changed between reads. */
+                }
+              }),
+            );
+          }
+        }
+        const nextTelemetry: Record<string, SourceTelemetry> = {};
+        const nextTelemetryErrors: Record<string, unknown> = {};
+        await Promise.all(
+          nextSources
+            .filter((source) => !source.is_archived)
+            .map(async (source) => {
+              try {
+                nextTelemetry[source.id] = await managed.sourceTelemetry(
+                  source.id,
+                  signal,
+                );
+              } catch (issue) {
+                nextTelemetryErrors[source.id] = issue;
+              }
+            }),
         );
+        if (!signal?.aborted) {
+          setSources(nextSources);
+          setSelected(nextSelected);
+          setMissing(false);
+          setTotal(nextTotal);
+          setNormalizers(nextNormalizers);
+          setLinks(nextLinks);
+          setLegacyLinks(nextLegacyLinks);
+          setManagedSources(nextManagedSources);
+          setLegacyReadError(nextLegacyReadError);
+          setTelemetry(nextTelemetry);
+          setTelemetryErrors(nextTelemetryErrors);
+          setLinkReadState(nextLinkState);
+        }
+      } catch (issue) {
+        if (!signal?.aborted) setError(issue);
+      } finally {
+        if (!signal?.aborted) setLoading(false);
       }
+    },
+    [resources, managed, session, selectedId, page, search, normalizerSearch],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void refresh(controller.signal);
+    return () => controller.abort();
+  }, [refresh, session.version]);
+
+  const retryTelemetry = async (id: string) => {
+    setTelemetryErrors((current) => {
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+    try {
+      const next = await managed.sourceTelemetry(id);
+      setTelemetry((current) => ({ ...current, [id]: next }));
+    } catch (issue) {
+      setTelemetryErrors((current) => ({ ...current, [id]: issue }));
+    }
+  };
+
+  const select = (id: string) => {
+    setNormalizerChoice(null);
+    navigate(id ? `/sources/${id}` : "/sources");
+  };
+  const run = async (operation: () => Promise<void>, success: string) => {
+    if (pending) return;
+    setPending(true);
+    setError(null);
+    try {
+      await operation();
+      setNotice(success);
+      await refresh();
+    } catch (issue) {
+      setError(issue);
+      if (confirm && issue instanceof ApiError && issue.status === 0)
+        setUnknownOutcome(true);
     } finally {
-      if (pendingConfirmRef.current === token) {
-        pendingConfirmRef.current = null;
-        setConfirmPending(false);
-      }
+      setPending(false);
     }
   };
-  const verifyConfirmOutcome = async () => {
-    if (!confirm?.verify || !confirmNeedsRefresh) return;
-    const loaded = await confirm.verify();
-    if (loaded) {
-      setConfirmNeedsRefresh(false);
-      setOperationError(null);
-    } else {
-      setOperationError(new Error("Не удалось обновить состояние источника."));
+  const act = (item: Action) => {
+    if (item.action === "accept-uncertain") {
+      void run(async () => {
+        await managed.acceptUnconfirmedDelivery(item.input.input_id);
+        setConfirm(null);
+      }, "Риск принят. Проверьте завершение удаления и состояние истории.");
+      return;
     }
-  };
-  const loadNormalizers = (sourceId: string) => {
-    options.normalizers.configure(
-      `normalizer-options:${sourceId}`,
-      (offset, signal) => sources.normalizerPage(offset, signal),
-    );
-    return options.normalizers.load();
-  };
-  const setNormalizer = async (choice: string | null) => {
-    if (!normalizerFor) return;
-    const source = normalizerFor;
-    setNormalizerError(null);
-    const result = await sources.assignNormalizer(source.id, choice);
-    if (result.stale) return;
-    if ("error" in result) {
-      setNormalizerError(result.error);
-    } else {
-      await lists.kafkaSources.load();
-      setNotice(
-        choice ? "Нормализатор назначен." : "Назначение нормализатора снято.",
+    if (item.action === "legacy-remove") {
+      void run(
+        async () => {
+          await resources.deleteLegacySource(item.sourceId);
+          setConfirm(null);
+          setUnknownOutcome(false);
+        },
+        item.assigned
+          ? "Отзыв права записи запрошен. Дождитесь подтверждения ACL и обработки остатка."
+          : "Удаление начато. Принятый остаток будет обработан до архивации источника.",
       );
-      setNormalizerFor(null);
+      return;
+    }
+    if (item.action === "legacy-risk-remove") {
+      void run(async () => {
+        try {
+          await resources.acceptLegacyUnprovenRemoval(
+            item.sourceId,
+            item.removalMarker,
+          );
+        } catch (issue) {
+          if (issue instanceof ApiError && issue.status === 409) {
+            setConfirm(null);
+            setUnknownOutcome(false);
+            await refresh();
+          }
+          throw issue;
+        }
+        setConfirm(null);
+        setUnknownOutcome(false);
+      }, "Риск принят. Источник перенесён в историю с недоказанным остатком.");
+      return;
+    }
+    if (!("input" in item)) return;
+    const firstStop =
+      item.action === "remove" &&
+      item.input.state === "active" &&
+      !item.revoked;
+    void run(
+      async () => {
+        await managed.inputAction(
+          item.input.input_id,
+          firstStop ? "stop" : (item.action as "stop" | "resume" | "remove"),
+        );
+        setConfirm(null);
+        setUnknownOutcome(false);
+      },
+      item.revoked
+        ? "Обработка подтверждённого остатка начата. Остановка хоста и локальная очередь не подтверждены."
+        : item.action === "stop"
+          ? "Команда остановки принята. Дренирование и состояние хоста проверьте отдельно."
+          : item.action === "resume"
+            ? "Команда возобновления принята. Ожидается подтверждение агента."
+            : firstStop
+              ? "Для удаления сначала запрошена остановка. Дождитесь обработки остатка и повторите удаление."
+              : "Команда удаления принята. События и архив сохранятся; состояние на хосте проверьте отдельно.",
+    );
+  };
+  const saveEdit = () => {
+    if (!linked) return;
+    void run(async () => {
+      await managed.updateSource(linked.input.input_id, {
+        name: editName,
+        description: editDescription || null,
+      });
+      setEditOpen(false);
+    }, "Общие сведения источника сохранены.");
+  };
+  const openEdit = async () => {
+    if (!linked || !selected) return;
+    setEditLoading(true);
+    setError(null);
+    try {
+      const current = await managed.source(linked.input.input_id);
+      if (current.source_id !== selected.id)
+        throw new Error("Связь источника изменилась. Обновите карточку.");
+      setEditName(current.name);
+      setEditDescription(current.description || "");
+      setEditOpen(true);
+    } catch (issue) {
+      setError(issue);
+    } finally {
+      setEditLoading(false);
     }
   };
-  const columns = (kind: Kind) => [
-    { title: "Имя", dataIndex: "name", key: "name" },
-    {
-      title: "Подключение",
-      key: "connection",
-      render: (_: unknown, item: Source) =>
-        connectionName(
-          kind === "kafka"
-            ? (item as KafkaSource).connection_id
-            : (item as ExternalSource).external_connection_id,
-          kind,
-        ),
-    },
-    {
-      title: "Цель",
-      key: "target",
-      render: (_: unknown, item: Source) =>
-        kind === "kafka"
-          ? (item as KafkaSource).topic_name
-          : `${targetLabel[(item as ExternalSource).target_type]}: ${targetName(item as ExternalSource)}`,
-    },
-    {
-      title: "Состояние",
-      key: "state",
-      render: (_: unknown, item: Source) => (
+  const changeNormalizer = () => {
+    if (!linked) return;
+    void run(async () => {
+      await managed.setNormalizer(
+        linked.input.input_id,
+        normalizerChoice === null
+          ? selected?.normalizer_id || null
+          : normalizerChoice || null,
+      );
+      setNormalizerChoice(null);
+    }, "Назначение нормализатора сохранено. Возобновите источник после проверки состояния.");
+  };
+  const visible = sources;
+  const normalizerName = (id: string | null) =>
+    id
+      ? normalizers.find((item) => item.id === id)?.name ||
+        "Сведения недоступны"
+      : "Не назначен";
+  const sourceState = (source: KafkaSource, item?: ManagedLink) => {
+    if (source.is_archived)
+      return source.removal_risk_accepted
+        ? "Удалён с недоказанным остатком"
+        : source.removal_warning === "history_completeness_unconfirmed"
+          ? "Удалён с неподтверждённой полнотой истории"
+          : item?.input.drain_warning === "delivery_outcome_unknown" ||
+              item?.input.drain_warning === "retention_gap_and_delivery_unknown"
+            ? "Удалён с неподтверждённой доставкой"
+            : source.removal_warning === "retention_gap_confirmed" ||
+                item?.input.drain_warning === "retention_gap_confirmed"
+              ? "Удалён с подтверждённым разрывом истории"
+              : "Удалён после обработки остатка";
+    if (source.removal_state === "revoking")
+      return source.removal_warning === "acl_revocation_failed"
+        ? "Отзыв права записи не завершён"
+        : "Ожидается отзыв права записи";
+    if (source.removal_state === "draining") {
+      if (source.removal_warning === "normalizer_unavailable")
+        return "Удаление ожидает рабочего нормализатора";
+      if (source.removal_warning === "topic_identity_unavailable")
+        return "Удаление ожидает проверки прежнего канала";
+      if (source.removal_warning === "identity_history_unknown")
+        return "Удаление остановлено: прежний канал не установлен";
+      return "Обрабатывается принятый остаток";
+    }
+    if (item?.agent.revoked) return "Серверный доступ агента отозван";
+    if (item) return knownStates[item.input.state] || "Неизвестно";
+    return source.is_enabled ? "Включён" : "Выключен";
+  };
+  const processingState = (item: ManagedLink) =>
+    item.agent.revoked && item.input.state === "removed"
+      ? "источник перенесён в историю на сервере"
+      : item.input.uncertain_delivery_risk_accepted_at &&
+          item.input.state === "draining"
+        ? "риск неполной истории принят; удаление продолжается"
+        : item.input.drain_warning === "delivery_outcome_unknown"
+          ? "результат доставки не подтверждён"
+          : item.agent.revoked && item.input.state === "active"
+            ? "Активен для обработки принятого остатка"
+            : knownStates[item.input.state] || "неизвестно";
+  const openAction = (
+    source: KafkaSource,
+    input: ManagedInput,
+    action: ManagedAction["action"],
+  ) => {
+    setUnknownOutcome(false);
+    setConfirm({
+      label: source.name,
+      input,
+      action,
+      revoked: !!links[source.id]?.agent.revoked,
+    });
+  };
+  const actionButtons = (source: KafkaSource) => {
+    const item = links[source.id];
+    if (!canWrite) return null;
+    if (source.is_archived) return null;
+    if (
+      !item &&
+      (linkReadState === "error" ||
+        legacyReadError ||
+        managedSources[source.id] === true ||
+        (linkReadState === "forbidden" && managedSources[source.id] !== false))
+    )
+      return (
+        <span>
+          Управление недоступно: связь не подтверждена. Повторите чтение.
+        </span>
+      );
+    if (!item) {
+      if (source.removal_state === "draining")
+        return (
+          <span>
+            {source.removal_warning === "identity_history_unknown"
+              ? "Полнота остатка не доказана. Решение доступно в карточке."
+              : "Удаление продолжается после проверки остатка."}
+          </span>
+        );
+      return (
+        <Button
+          danger
+          onClick={() => {
+            setUnknownOutcome(false);
+            setConfirm({
+              action: "legacy-remove",
+              sourceId: source.id,
+              label: source.name,
+              assigned: !!legacyLinks[source.id],
+            });
+          }}
+        >
+          Удалить
+        </Button>
+      );
+    }
+    if (item.agent.revoked)
+      return (
         <>
-          <Tag color={item.is_enabled ? "green" : "default"}>
-            {item.is_enabled ? "Включён" : "Выключен"}
-          </Tag>
-          {item.source_type === "kafka" && (
-            <>
-              {item.is_archived && <Tag>Архивный</Tag>}
-              <div>
-                Нормализатор:{" "}
-                {item.normalizer_id
-                  ? knownNormalizers[item.normalizer_id]?.name ||
-                    (Object.prototype.hasOwnProperty.call(
-                      knownNormalizers,
-                      item.normalizer_id,
-                    )
-                      ? "Сведения получить не удалось"
-                      : session.has("normalizers.read")
-                        ? "Загрузка сведений…"
-                        : "Сведения недоступны")
-                  : "не назначен"}
-              </div>
-            </>
+          {item.input.state !== "draining" &&
+            item.input.state !== "removed" && (
+              <Button
+                danger
+                onClick={() => openAction(source, item.input, "remove")}
+              >
+                Удалить
+              </Button>
+            )}
+          {item.input.state === "draining" && (
+            <span>
+              {item.input.drain_warning === "delivery_outcome_unknown"
+                ? "Результат доставки требует решения в карточке."
+                : "Обработка принятого остатка продолжается."}
+            </span>
           )}
         </>
-      ),
-    },
-    {
-      title: "Действия",
-      key: "actions",
-      render: (_: unknown, item: Source) =>
-        canWrite && (
-          <div className={styles.actions}>
-            {!(item.source_type === "kafka" && item.is_archived) && (
-              <>
-                <Button onClick={() => openEdit(kind, item)}>Изменить</Button>
-                {kind === "kafka" && (
-                  <Button
-                    disabled={
-                      item.is_enabled || !session.has("normalizers.read")
-                    }
-                    title={
-                      !session.has("normalizers.read")
-                        ? "Нужны права просмотра нормализаторов"
-                        : undefined
-                    }
-                    onClick={() => {
-                      const source = item as KafkaSource;
-                      lifecycle.cancel("normalizer-options");
-                      lifecycle.cancel("normalizer-mutation");
-                      options.normalizers.cancel();
-                      setNormalizerError(null);
-                      setNormalizerFor(source);
-                      setNormalizerChoice(source.normalizer_id);
-                      void loadNormalizers(source.id);
-                      if (
-                        source.normalizer_id &&
-                        !knownNormalizers[source.normalizer_id]
-                      )
-                        void sources.readSelectedNormalizer(
-                          source.normalizer_id,
-                        );
-                    }}
-                  >
-                    Нормализатор
-                  </Button>
-                )}
-                {item.is_enabled ? (
-                  <Button
-                    loading={lifecycle.isPending(`source:${item.id}`)}
-                    onClick={() => requestAction(kind, item, "disable")}
-                  >
-                    Выключить
-                  </Button>
-                ) : (
-                  <Button
-                    loading={lifecycle.isPending(`source:${item.id}`)}
-                    disabled={
-                      item.source_type === "kafka" &&
-                      (!item.normalizer_id ||
-                        knownNormalizers[item.normalizer_id]?.rule_status ===
-                          "legacy_incompatible")
-                    }
-                    title={
-                      item.source_type === "kafka" &&
-                      (!item.normalizer_id ||
-                        knownNormalizers[item.normalizer_id]?.rule_status ===
-                          "legacy_incompatible")
-                        ? "Сначала назначьте готовый совместимый нормализатор"
-                        : undefined
-                    }
-                    onClick={() => requestAction(kind, item, "enable")}
-                  >
-                    Включить
-                  </Button>
-                )}
-              </>
-            )}
-            <Button
-              danger
-              loading={lifecycle.isPending(`source:${item.id}`)}
-              onClick={() => requestAction(kind, item, "delete")}
-            >
-              Удалить
-            </Button>
-          </div>
-        ),
-    },
-  ];
-  const sections = useMemo(
-    () => [
-      {
-        kind: "kafka" as const,
-        label: "Собственные источники",
-        description:
-          "Собственный источник связывает топик Kafka с подключением и нормализатором. Нормализатор используется для преобразования сообщений при дальнейшей обработке.",
-        store: lists.kafkaSources,
-      },
-      {
-        kind: "external" as const,
-        label: "Внешние источники",
-        description:
-          "Внешний источник задаёт конкретный индекс, маску индексов, поток данных или маску потоков во внешнем OpenSearch или Wazuh Indexer. Доступность цели проверяется подключением.",
-        store: lists.externalSources,
-      },
-    ],
-    [lists],
-  );
-  const savePending =
-    lifecycle.isPending("source-create") ||
-    (!!editing?.source && lifecycle.isPending(`source:${editing.source.id}`));
+      );
+    const state = item.input.state;
+    return (
+      <>
+        {state === "active" && (
+          <Button onClick={() => openAction(source, item.input, "stop")}>
+            Остановить
+          </Button>
+        )}
+        {["paused", "paused_with_gap"].includes(state) && (
+          <Button onClick={() => openAction(source, item.input, "resume")}>
+            Возобновить
+          </Button>
+        )}
+        {["active", "paused", "paused_with_gap"].includes(state) ? (
+          <Button
+            danger
+            onClick={() => openAction(source, item.input, "remove")}
+          >
+            Удалить
+          </Button>
+        ) : (
+          <span>
+            {["stopping", "draining"].includes(state)
+              ? "Удаление доступно после подтверждённой остановки и обработки остатка."
+              : "Дождитесь подтверждения текущей команды перед управлением."}
+          </span>
+        )}
+      </>
+    );
+  };
+
   return (
     <main className={styles.page}>
-      {focusedSource && (
-        <Alert
-          type="info"
-          message={`Выбран источник «${focusedSource.name}» — ${focusedSource.is_enabled ? "включён" : "выключен"}. ${focusedSource.source_type === "kafka" ? focusedSource.topic_name : targetName(focusedSource)}`}
-        />
-      )}
-      {!!focusedError && <AppRequestError error={focusedError} />}
-      <div className={styles.pageToolbar}>
-        <nav
-          aria-label="Категория источников"
-          className={styles.categoryTabs}
-          role="tablist"
-        >
-          {sections.map(({ kind, label }, index) => (
-            <span className={styles.categoryTabWrap} key={kind}>
-              {index > 0 && (
-                <span aria-hidden="true" className={styles.categorySeparator}>
-                  /
-                </span>
-              )}
-              <button
-                aria-selected={activeKind === kind}
-                aria-controls="sources-panel"
-                className={styles.categoryTab}
-                id={`sources-tab-${kind}`}
-                onClick={() => setActiveKind(kind)}
-                role="tab"
-                type="button"
-              >
-                {label}
-              </button>
-            </span>
-          ))}
-        </nav>
-        <Button
-          aria-label={`Описание: ${sections.find(({ kind }) => kind === activeKind)?.label}`}
-          className={styles.helpButton}
-          icon={<InfoCircleOutlined />}
-          onClick={() => setHelpOpen(true)}
-          type="text"
-        />
-      </div>
       {notice && (
-        <div className={styles.feedback}>
-          <Alert
-            type="success"
-            showIcon
-            closable
-            message={notice}
-            onClose={() => setNotice("")}
-          />
-        </div>
-      )}
-      {!!operationError && (
-        <div className={styles.feedback}>
-          <AppRequestError
-            error={operationError}
-            onRetry={() => {
-              setOperationError(null);
-              void Promise.all([
-                lists.kafkaSources.load(),
-                lists.externalSources.load(),
-              ]);
-            }}
-          />
-        </div>
-      )}
-      {!session.has("connections.read") && (
         <Alert
-          type="info"
-          message="Для выбора подключений требуются права просмотра подключений."
+          type="success"
+          showIcon
+          closable
+          message={notice}
+          onClose={() => setNotice("")}
         />
       )}
-      {sections
-        .filter(({ kind }) => kind === activeKind)
-        .map(({ kind, store }) => (
-          <section
-            aria-labelledby={`sources-tab-${kind}`}
-            className={styles.section}
-            id="sources-panel"
-            key={kind}
-            role="tabpanel"
-            tabIndex={0}
-          >
-            <div className={styles.bar}>
-              {canWrite && session.has("connections.read") && (
-                <Button type="primary" onClick={() => openEdit(kind)}>
+      {error !== null && (
+        <AppRequestError error={error} onRetry={() => void refresh()} />
+      )}
+      {!selectedId && (
+        <section className={styles.tile}>
+          <header className={styles.heading}>
+            <div>
+              <h2>Собственные источники</h2>
+              <p>
+                Состояние чтения, обработки и хранения подтверждается отдельными
+                сигналами.
+              </p>
+            </div>
+            {canWrite &&
+              session.has("agents.read") &&
+              session.has("normalizers.read") && (
+                <Button type="primary" onClick={() => setWizardOpen(true)}>
                   Добавить источник
                 </Button>
               )}
-            </div>
-            {!!store.error && (
-              <AppRequestError
-                error={store.error}
-                onRetry={() => void store.load()}
+          </header>
+          <Input.Search
+            aria-label="Поиск собственных источников"
+            className={styles.filter}
+            placeholder="Название источника"
+            value={search}
+            onChange={(event) => {
+              setSearch(event.target.value);
+              setPage(1);
+            }}
+          />
+          <p className={styles.tableHint}>
+            Таблица прокручивается по горизонтали: справа есть действия.
+          </p>
+          <Table
+            rowKey="id"
+            dataSource={visible}
+            loading={loading}
+            scroll={{ x: 800 }}
+            pagination={{
+              current: page,
+              pageSize: 20,
+              total,
+              onChange: setPage,
+            }}
+            columns={[
+              {
+                title: "Источник",
+                dataIndex: "name",
+                render: (name: string, source: KafkaSource) => (
+                  <Link to={`/sources/${source.id}`}>{name}</Link>
+                ),
+              },
+              {
+                title: "Агент и вход",
+                render: (_: unknown, source: KafkaSource) => {
+                  const item = links[source.id];
+                  return item ? (
+                    <span>
+                      {item.agent.name}
+                      <br />
+                      <span className={styles.value}>
+                        {item.input.desired_settings.selector}
+                      </span>
+                    </span>
+                  ) : linkReadState === "forbidden" ? (
+                    "Связь недоступна: нет права чтения агентов"
+                  ) : linkReadState === "error" ? (
+                    "Связь не загружена: ошибка чтения"
+                  ) : legacyReadError ? (
+                    "Старое назначение не проверено: ошибка чтения"
+                  ) : legacyLinks[source.id] ? (
+                    "Прежнее назначение Fluent Bit"
+                  ) : (
+                    "Связь не найдена"
+                  );
+                },
+              },
+              {
+                title: "Нормализатор",
+                render: (_: unknown, source: KafkaSource) =>
+                  normalizerName(source.normalizer_id),
+              },
+              {
+                title: "Состояние",
+                render: (_: unknown, source: KafkaSource) => {
+                  const item = links[source.id];
+                  const signal = telemetry[source.id];
+                  return (
+                    <>
+                      <Tag>{sourceState(source, item)}</Tag>
+                      {item?.agent.revoked && (
+                        <div>
+                          Обработка остатка: {processingState(item)}. Остановка
+                          хоста и локальная очередь не подтверждены.
+                          {item.agent.deleted &&
+                            " Агент удалён из активного списка."}
+                        </div>
+                      )}
+                      <div>
+                        Сигнал:{" "}
+                        {signal?.agent.state === "known"
+                          ? "свежий"
+                          : signal?.agent.state === "stale"
+                            ? "устарел"
+                            : "неизвестен"}
+                      </div>
+                      {telemetryErrors[source.id] && (
+                        <div>
+                          <span>Ошибка телеметрии.</span>{" "}
+                          <Button
+                            size="small"
+                            onClick={() => void retryTelemetry(source.id)}
+                          >
+                            Повторить
+                          </Button>
+                        </div>
+                      )}
+                    </>
+                  );
+                },
+              },
+              {
+                title: "Действия",
+                render: (_: unknown, source: KafkaSource) => (
+                  <div className={styles.actions}>
+                    {actionButtons(source)}
+                    {session.has("events.read") && (
+                      <Link to={`/events?source_id=${source.id}`}>События</Link>
+                    )}
+                  </div>
+                ),
+              },
+            ]}
+          />
+          {!loading && visible.length === 0 && (
+            <p>Подходящих источников нет.</p>
+          )}
+        </section>
+      )}
+      {selectedId && missing && !loading && (
+        <Alert
+          type="warning"
+          message="Источник не найден или удалён"
+          description={<Link to="/sources">Вернуться к списку источников</Link>}
+        />
+      )}
+      {selectedId && loading && !selected && (
+        <p role="status">Загрузка карточки источника…</p>
+      )}
+      {selectedId && selected?.id === selectedId && (
+        <section className={styles.page}>
+          <section className={styles.tile}>
+            {selected.is_archived && (
+              <Alert
+                type={
+                  selected.removal_warning === "retention_gap_confirmed" ||
+                  selected.removal_risk_accepted ||
+                  linked?.input.drain_warning === "retention_gap_confirmed" ||
+                  selected.removal_warning ===
+                    "history_completeness_unconfirmed" ||
+                  linked?.input.drain_warning === "delivery_outcome_unknown" ||
+                  linked?.input.drain_warning ===
+                    "retention_gap_and_delivery_unknown"
+                    ? "warning"
+                    : "info"
+                }
+                showIcon
+                message={`Источник ${sourceState(selected, linked).toLowerCase()}`}
+                description={
+                  <>
+                    {(selected.removal_warning === "retention_gap_confirmed" ||
+                      linked?.input.drain_warning ===
+                        "retention_gap_confirmed" ||
+                      linked?.input.drain_warning ===
+                        "retention_gap_and_delivery_unknown") &&
+                      "Часть записей утрачена из-за срока хранения в системе приёма. Разрыв истории подтверждён. "}
+                    {selected.removal_warning ===
+                      "history_completeness_unconfirmed" &&
+                      "Прежний канал не удалось достоверно установить. Полнота истории не подтверждена; часть записей могла остаться необработанной. "}
+                    {selected.removal_risk_accepted && (
+                      <>
+                        Полнота принятого остатка не доказана; принятые, но не
+                        обработанные записи могли не стать событиями. Решение
+                        администратора принято{" "}
+                        {selected.removal_risk_accepted_at
+                          ? new Date(
+                              selected.removal_risk_accepted_at,
+                            ).toLocaleString("ru-RU")
+                          : "в неизвестное время"}
+                        .
+                        {selected.removal_risk_accepted_by_user_id &&
+                          ` ID администратора: ${selected.removal_risk_accepted_by_user_id}.`}{" "}
+                      </>
+                    )}
+                    {(linked?.input.drain_warning ===
+                      "delivery_outcome_unknown" ||
+                      linked?.input.drain_warning ===
+                        "retention_gap_and_delivery_unknown") &&
+                      "Результат одной или нескольких доставок не подтверждён. Часть записей могла остаться необработанной. "}
+                    Историческая карточка, события, архив и результаты анализа
+                    сохранены.
+                    {selected.origin_connection_name &&
+                      ` Исходное подключение: ${selected.origin_connection_name}.`}
+                    {session.has("events.read") && (
+                      <Link to={`/events?source_id=${selected.id}`}>
+                        {" "}
+                        Открыть события
+                      </Link>
+                    )}
+                  </>
+                }
               />
             )}
-            <div className={styles.scroll}>
-              <Table
-                rowKey="id"
-                rowClassName={(item: Source) =>
-                  item.id === selectedId ? "ant-table-row-selected" : ""
+            {linked?.agent.revoked && (
+              <Alert
+                type="warning"
+                showIcon
+                message="Серверный доступ агента отозван"
+                description={
+                  <>
+                    Обработка остатка: {processingState(linked)}. Остановка
+                    хоста и локальная очередь не подтверждены.
+                    {linked.input.drain_warning ===
+                      "delivery_outcome_unknown" &&
+                      !linked.input.uncertain_delivery_risk_accepted_at &&
+                      " Сервер сверяет результат доставки. Если подтверждение не появится, можно принять риск неполной истории; проверка остальных принятых записей продолжится."}
+                    {!!linked.input.uncertain_delivery_risk_accepted_at &&
+                      linked.input.state === "draining" &&
+                      " Риск неполной истории принят. Завершение удаления ожидает проверки системы приёма."}
+                    {linked.agent.deleted &&
+                      " Агент удалён из активного списка."}
+                  </>
                 }
-                columns={columns(kind)}
-                dataSource={store.items}
-                className={styles.sourcesTable}
-                tableLayout="auto"
-                loading={store.loading}
-                pagination={false}
-                locale={{ emptyText: "Источников нет" }}
-                scroll={{ x: 850 }}
               />
-            </div>
-            <div className={styles.tablePagination}>
-              <Pagination
-                current={Math.floor(store.offset / 50) + 1}
-                pageSize={50}
-                total={store.total}
-                showSizeChanger={false}
-                onChange={(page) => void store.load((page - 1) * 50)}
-              />
-            </div>
-          </section>
-        ))}
-      <Modal
-        open={helpOpen}
-        title={sections.find(({ kind }) => kind === activeKind)?.label}
-        onCancel={() => setHelpOpen(false)}
-        footer={null}
-      >
-        <p className={styles.helpText}>
-          {sections.find(({ kind }) => kind === activeKind)?.description}
-        </p>
-      </Modal>
-      <Modal
-        open={!!editing && !confirm}
-        title={editing?.source ? "Изменить источник" : "Новый источник"}
-        onCancel={closeEdit}
-        footer={null}
-      >
-        <Form
-          form={form}
-          layout="vertical"
-          onFinish={(values) => void save(values)}
-        >
-          {editing?.source?.source_type === "kafka" &&
-            editing.source.is_enabled && (
+            )}
+            {!linked && selected.removal_state && !selected.is_archived && (
               <Alert
                 type="info"
-                message="Для смены подключения или топика сначала выключите источник. Пока доступно только переименование."
+                showIcon
+                message={sourceState(selected)}
+                description={
+                  selected.removal_warning === "acl_revocation_failed"
+                    ? "Отзыв права записи не подтверждён. Повторите удаление после проверки состояния системы приёма."
+                    : selected.removal_warning === "normalizer_unavailable"
+                      ? "Обработка остатка остановлена: назначьте совместимый нормализатор для этого источника и повторите удаление."
+                      : selected.removal_warning ===
+                          "topic_identity_unavailable"
+                        ? "Обработка остатка остановлена: проверьте прежний канал включением источника и повторите удаление."
+                        : selected.removal_warning ===
+                            "identity_history_unknown"
+                          ? "Для прежнего канала есть сохранённые записи, но его идентичность неизвестна. Привязка к текущему каналу небезопасна. Полнота принятого остатка не доказана; источник и нормализатор сохранены. Можно явно принять риск и завершить удаление."
+                          : "Источник остаётся доступен для обработки ранее принятого остатка."
+                }
               />
             )}
-          <Form.Item
-            label="Имя"
-            name="name"
-            rules={[{ required: true, whitespace: true, max: 200 }]}
-          >
-            <Input maxLength={200} />
-          </Form.Item>
-          <Form.Item
-            label="Подключение"
-            name="connection_id"
-            rules={[{ required: true }]}
-          >
-            <Select
-              loading={options.connections.loading}
-              disabled={
-                editing?.source?.source_type === "kafka" &&
-                editing.source.is_enabled
-              }
-              showSearch
-              optionFilterProp="label"
-              onChange={() =>
-                form.setFieldsValue({
-                  topic_name: undefined,
-                  target: undefined,
-                })
-              }
-              options={[
-                ...connectionOptions,
-                ...(editing?.source &&
-                !connectionOptions.some(
-                  (c) =>
-                    c.id ===
-                    (editing.source?.source_type === "kafka"
-                      ? editing.source.connection_id
-                      : editing.source?.external_connection_id),
-                )
-                  ? [
-                      {
-                        id:
-                          editing.source.source_type === "kafka"
-                            ? editing.source.connection_id
-                            : editing.source.external_connection_id,
-                        name:
-                          knownConnections[
-                            editing.source.source_type === "kafka"
-                              ? editing.source.connection_id
-                              : editing.source.external_connection_id
-                          ]?.name ||
-                          `Подключение недоступно (${editing.source.source_type === "kafka" ? editing.source.connection_id : editing.source.external_connection_id})`,
-                      },
-                    ]
-                  : []),
-              ].map((c) => ({ value: c.id, label: c.name }))}
-            />
-          </Form.Item>
-          {connectionOptions.length < options.connections.total && (
-            <Button
-              loading={options.connections.loading}
-              onClick={() => void options.connections.loadMore()}
-            >
-              Загрузить ещё подключения
-            </Button>
-          )}
-          {!!options.connections.error && (
-            <AppRequestError
-              error={options.connections.error}
-              onRetry={() => void options.connections.retry()}
-            />
-          )}
-          {editing?.kind === "kafka" ? (
-            <Form.Item
-              label="Топик"
-              name="topic_name"
-              rules={[{ required: true, whitespace: true, max: 500 }]}
-            >
-              <Select
-                disabled={
-                  editing.source?.source_type === "kafka" &&
-                  editing.source.is_enabled
-                }
-                showSearch
-                optionFilterProp="label"
-                options={[
-                  ...new Set([
-                    ...topics,
-                    ...(editing.source?.source_type === "kafka"
-                      ? [editing.source.topic_name]
-                      : []),
-                  ]),
-                ].map((name) => ({ value: name, label: name }))}
-              />
-            </Form.Item>
-          ) : (
-            <>
-              <Form.Item
-                label="Тип цели"
-                name="target_type"
-                rules={[{ required: true }]}
-              >
-                <Select
-                  onChange={() => form.setFieldValue("target", undefined)}
-                  options={(Object.keys(targetLabel) as TargetType[]).map(
-                    (value) => ({ value, label: targetLabel[value] }),
+            <header className={styles.heading}>
+              <div>
+                <h2 className={styles.value}>{selected.name}</h2>
+                <p>
+                  {linked?.input.desired_settings.selector ||
+                    (selected.is_archived
+                      ? "Исторический источник"
+                      : "Сведения о входе недоступны")}
+                </p>
+              </div>
+              <Button onClick={() => select("")}>К списку</Button>
+            </header>
+            <div className={styles.grid}>
+              <div className={styles.tile}>
+                <h3>Связанный агент</h3>
+                <strong>
+                  {linked ? (
+                    <Link to={`/agents/${linked.agent.agent_id}`}>
+                      {linked.agent.name}
+                    </Link>
+                  ) : linkReadState === "forbidden" ? (
+                    "Нет права чтения агента"
+                  ) : linkReadState === "error" ? (
+                    "Ошибка чтения связи"
+                  ) : legacyReadError ? (
+                    "Старое назначение не проверено"
+                  ) : legacyLinks[selected.id] ? (
+                    "Прежнее назначение Fluent Bit"
+                  ) : (
+                    "Связь не найдена"
                   )}
-                />
-              </Form.Item>
-              {targetType?.endsWith("pattern") ? (
-                <>
-                  <p className={styles.formHelp}>
-                    Маска задаётся вручную: * — любое число символов, ? — один
-                    символ. Совпадения в discovery не подтверждают доступность
-                    цели.
-                  </p>
-                  <Form.Item
-                    label="Маска"
-                    name="target"
-                    rules={[
-                      {
-                        required: true,
-                        pattern: /^[a-z0-9][a-z0-9._*?-]*[*?][a-z0-9._*?-]*$/,
-                        message:
-                          "Маска должна содержать * или ? и допустимые символы.",
-                      },
-                    ]}
-                  >
-                    <Input />
-                  </Form.Item>
-                </>
-              ) : (
-                <>
-                  <Form.Item
-                    label="Обнаруженное имя"
-                    name="target"
-                    rules={[{ required: true }]}
-                  >
+                </strong>
+              </div>
+              <div className={styles.tile}>
+                <h3>Нормализатор</h3>
+                <strong>{normalizerName(selected.normalizer_id)}</strong>
+              </div>
+            </div>
+            {linked ? (
+              <>
+                <div className={styles.grid}>
+                  <div className={styles.tile}>
+                    <h3>
+                      Вход{" "}
+                      <FieldHelp
+                        name="Настройки входа"
+                        text="После первого рабочего запуска настройки чтения неизменны, включая паузу. Для другого пути создайте новый вход и источник."
+                      />
+                    </h3>
+                    <strong>{processingState(linked)}</strong>
+                    <p>
+                      Редакция: {linked.input.applied_revision} /{" "}
+                      {linked.input.desired_revision} (применена / желаемая)
+                    </p>
+                  </div>
+                  <div className={styles.tile}>
+                    <h3>Команда</h3>
+                    <strong>
+                      {focused?.command
+                        ? commandStates[focused.command.state] ||
+                          "Исход неизвестен"
+                        : "Нет подтверждения"}
+                    </strong>
+                    <p>
+                      Переход:{" "}
+                      {focused?.command?.transition_at
+                        ? new Date(
+                            focused.command.transition_at,
+                          ).toLocaleString("ru-RU")
+                        : "неизвестно"}
+                    </p>
+                  </div>
+                  <div className={styles.tile}>
+                    <h3>Сигнал хоста</h3>
+                    <strong>
+                      {focused?.agent.state === "known"
+                        ? "Свежий"
+                        : focused?.agent.state === "stale"
+                          ? "Устарел"
+                          : "Нет подтверждения"}
+                    </strong>
+                    <p>Отсутствие связи не подтверждает остановку.</p>
+                  </div>
+                </div>
+                {canWrite && (
+                  <div className={styles.actions}>
+                    <Button
+                      loading={editLoading}
+                      onClick={() => void openEdit()}
+                    >
+                      Изменить сведения
+                    </Button>
+                    {actionButtons(selected)}
+                  </div>
+                )}
+              </>
+            ) : !selected.is_archived ? (
+              <Alert
+                type="warning"
+                message={
+                  linkReadState === "forbidden"
+                    ? "Связь с агентом недоступна по правам"
+                    : linkReadState === "error"
+                      ? "Не удалось прочитать связь с агентом"
+                      : "Для этого источника нет управляемого входа"
+                }
+                description="Состояние хоста и дренирование нельзя подтвердить. Повторите чтение или проверьте права."
+              />
+            ) : null}
+            {!linked && canWrite && !selected.is_archived && (
+              <div className={styles.actions}>{actionButtons(selected)}</div>
+            )}
+          </section>
+          {!selected.is_archived && (
+            <SourceTelemetryView key={selected.id} sourceId={selected.id} />
+          )}
+          {!linked &&
+            managedSources[selected.id] === false &&
+            canWrite &&
+            !selected.is_archived &&
+            selected.removal_state === "draining" &&
+            selected.removal_warning === "normalizer_unavailable" && (
+              <section className={styles.tile}>
+                <h3>Продолжить удаление: нормализатор</h3>
+                {session.has("normalizers.read") ? (
+                  <div className={styles.actions}>
                     <Select
-                      loading={targetLoading}
+                      aria-label="Нормализатор для остатка"
+                      className={styles.filter}
                       showSearch
-                      optionFilterProp="label"
-                      options={[
-                        ...new Set([
-                          ...targets,
-                          ...(editing?.source?.source_type === "external" &&
-                          editing.source.target_type === targetType
-                            ? [targetName(editing.source)]
-                            : []),
-                        ]),
-                      ].map((name) => ({
-                        value: name,
-                        label: name,
+                      filterOption={false}
+                      onSearch={setNormalizerSearch}
+                      value={normalizerChoice || undefined}
+                      onChange={(value) => setNormalizerChoice(value)}
+                      options={normalizers.map((item) => ({
+                        value: item.id,
+                        label: item.name,
                       }))}
                     />
-                  </Form.Item>
-                  <p className={styles.formHelp}>
-                    Поиск выполняется среди уже загруженных вариантов. Для
-                    продолжения списка используйте кнопку ниже.
-                  </p>
-                  {targets.length < targetTotal && (
                     <Button
-                      loading={lifecycle.isPending("source-target-more")}
-                      onClick={() => {
-                        if (connectionId && targetType)
-                          void sources.loadMoreTargets(
-                            connectionId,
-                            targetType,
+                      loading={pending}
+                      disabled={!normalizerChoice}
+                      onClick={() =>
+                        void run(async () => {
+                          await resources.setLegacySourceNormalizer(
+                            selected.id,
+                            normalizerChoice!,
                           );
+                          await resources.deleteLegacySource(selected.id);
+                          setNormalizerChoice(null);
+                        }, "Нормализатор назначен. Проверьте следующий шаг удаления.")
+                      }
+                    >
+                      Назначить для остатка
+                    </Button>
+                  </div>
+                ) : (
+                  <p>Для выбора нормализатора требуется право чтения правил.</p>
+                )}
+              </section>
+            )}
+          {!linked &&
+            managedSources[selected.id] === false &&
+            canWrite &&
+            !selected.is_archived &&
+            selected.removal_state === "draining" &&
+            selected.removal_warning === "topic_identity_unavailable" && (
+              <section className={styles.tile}>
+                <h3>Продолжить удаление: прежний канал</h3>
+                <Button
+                  loading={pending}
+                  onClick={() =>
+                    void run(async () => {
+                      await resources.confirmLegacySourceTopic(selected.id);
+                      await resources.deleteLegacySource(selected.id);
+                    }, "Прежний канал подтверждён. Обработка остатка продолжается.")
+                  }
+                >
+                  Проверить прежний канал
+                </Button>
+              </section>
+            )}
+          {!linked &&
+            managedSources[selected.id] === false &&
+            !selected.is_archived &&
+            selected.removal_state === "draining" &&
+            selected.removal_warning === "identity_history_unknown" && (
+              <section className={styles.tile}>
+                <h3>Полнота остатка не доказана</h3>
+                <p>
+                  Есть сохранённая история, но прежний канал нельзя достоверно
+                  отличить от текущего. Принятые системой записи могут ожидать
+                  обработки. Источник и нормализатор сохранены.
+                </p>
+                {canWrite &&
+                  !legacyReadError &&
+                  !legacyLinks[selected.id] &&
+                  selected.removal_unknown_checked_at && (
+                    <Button
+                      danger
+                      onClick={() => {
+                        const marker = selected.removal_unknown_checked_at;
+                        if (!marker) return;
+                        setUnknownOutcome(false);
+                        setConfirm({
+                          action: "legacy-risk-remove",
+                          sourceId: selected.id,
+                          label: selected.name,
+                          assigned: false,
+                          removalMarker: marker,
+                        });
                       }}
                     >
-                      Загрузить ещё цели
+                      Принять риск и удалить источник
                     </Button>
                   )}
-                </>
-              )}
-              {!session.has("connections.write") && (
-                <Alert
-                  type="info"
-                  message="Для выбора точной внешней цели нужно право изменения подключений."
+              </section>
+            )}
+          {linked &&
+            canWrite &&
+            linked.agent.revoked &&
+            linked.input.state === "draining" &&
+            (linked.input.drain_warning === "delivery_outcome_unknown" ||
+              linked.input.uncertain_delivery_risk_accepted_at) && (
+              <section className={styles.tile}>
+                <h3>Результат доставки не подтверждён</h3>
+                <p>
+                  {linked.input.uncertain_delivery_risk_accepted_at
+                    ? "Риск неполной истории принят. Сервер продолжит сверку и проверку остатка перед завершением удаления."
+                    : "Проверьте события источника и состояние хоста. Сервер продолжит сверку. Можно принять риск, что эта доставка не подтверждена; остальные принятые записи должны быть обработаны."}
+                </p>
+                {!linked.input.uncertain_delivery_risk_accepted_at && (
+                  <Button
+                    danger
+                    onClick={() =>
+                      openAction(selected, linked.input, "accept-uncertain")
+                    }
+                  >
+                    Принять риск неизвестной доставки
+                  </Button>
+                )}
+              </section>
+            )}
+          {linked && canWrite && session.has("normalizers.read") && (
+            <section className={styles.tile}>
+              <h3>
+                Назначение нормализатора{" "}
+                <FieldHelp
+                  name="Смена правила"
+                  text="Для смены или удаления правила остановите источник, дождитесь обработки остатка и проверьте состояние агента."
                 />
-              )}
-            </>
+              </h3>
+              <div className={styles.actions}>
+                <Select
+                  aria-label="Свободный нормализатор"
+                  className={styles.filter}
+                  allowClear
+                  showSearch
+                  filterOption={false}
+                  onSearch={setNormalizerSearch}
+                  value={
+                    normalizerChoice === null
+                      ? selected.normalizer_id || undefined
+                      : normalizerChoice || undefined
+                  }
+                  onChange={(value) => setNormalizerChoice(value || "")}
+                  options={normalizers.map((item) => ({
+                    value: item.id,
+                    label: item.name,
+                  }))}
+                />
+                <Button
+                  loading={pending}
+                  disabled={
+                    !["paused", "paused_with_gap"].includes(linked.input.state)
+                  }
+                  onClick={changeNormalizer}
+                >
+                  Сохранить назначение
+                </Button>
+              </div>
+            </section>
           )}
-          {!!targetError && (
-            <AppRequestError
-              error={targetError}
-              onRetry={() => {
-                const current = form.getFieldsValue();
-                form.setFieldsValue({ connection_id: undefined });
-                queueMicrotask(() => form.setFieldsValue(current));
-              }}
-            />
-          )}
-          {!!formError && (
-            <AppRequestError
-              error={formError}
-              onRetry={() => void verifyFormState()}
-            />
-          )}
-          {verificationLoading && <span>Сверка актуального состояния…</span>}
-          {!!verificationError && (
-            <AppRequestError
-              error={verificationError}
-              onRetry={() => void verifyFormState()}
-            />
-          )}
+          <SourceDeletion
+            key={`delete:${selected.id}`}
+            sourceId={selected.id}
+            sourceName={selected.name}
+          />
+        </section>
+      )}
+      <ManagedSourceWizard
+        open={wizardOpen}
+        onClose={() => setWizardOpen(false)}
+        onCreated={(id) => {
+          setWizardOpen(false);
+          select(id);
+          setNotice(
+            "Источник подготовлен. Подтверждение рабочего запуска ожидается от агента.",
+          );
+        }}
+      />
+      <Modal
+        title="Общие сведения источника"
+        open={editOpen}
+        onCancel={() => !pending && setEditOpen(false)}
+        footer={
           <div className={styles.actions}>
-            <Button onClick={closeEdit}>Отмена</Button>
-            <Button
-              disabled={savePending}
-              htmlType="submit"
-              loading={savePending}
-              type="primary"
-            >
+            <Button onClick={() => setEditOpen(false)} disabled={pending}>
+              Отмена
+            </Button>
+            <Button type="primary" loading={pending} onClick={saveEdit}>
               Сохранить
             </Button>
           </div>
-        </Form>
-      </Modal>
-      <Modal
-        open={!!normalizerFor}
-        title="Назначить нормализатор"
-        onCancel={() => {
-          if (
-            !normalizerFor ||
-            lifecycle.isPending(`source:${normalizerFor.id}`)
-          )
-            return;
-          lifecycle.cancel("normalizer-options");
-          lifecycle.cancel("selected-normalizer");
-          setNormalizerFor(null);
-        }}
-        maskClosable={
-          !normalizerFor || !lifecycle.isPending(`source:${normalizerFor.id}`)
         }
-        keyboard={
-          !normalizerFor || !lifecycle.isPending(`source:${normalizerFor.id}`)
-        }
-        footer={null}
       >
-        <p>
-          Нормализатор назначается собственному источнику Kafka и преобразует
-          сообщения топика в структуру, используемую системой.
-        </p>
-        <Select
-          className={styles.fullWidth}
-          loading={options.normalizers.loading}
-          value={normalizerChoice}
-          onChange={setNormalizerChoice}
-          options={[
-            { value: "", label: "Без нормализатора" },
-            ...[
-              ...(normalizerChoice &&
-              knownNormalizers[normalizerChoice] &&
-              !normalizers.some((item) => item.id === normalizerChoice)
-                ? [knownNormalizers[normalizerChoice]]
-                : []),
-              ...normalizers,
-            ].map((n) => ({
-              value: n.id,
-              label: `${n.name} · v${n.version} · ${n.rule_status === "ready" ? "готов" : "несовместим"}`,
-            })),
-          ]}
-        />
-        {normalizers.length < options.normalizers.total && (
-          <Button
-            loading={options.normalizers.loading}
-            onClick={() => void options.normalizers.loadMore()}
-          >
-            Загрузить ещё
-          </Button>
-        )}
-        {!!normalizerError && <AppRequestError error={normalizerError} />}
-        {!!selectedNormalizerError && normalizerFor?.normalizer_id && (
-          <AppRequestError
-            error={selectedNormalizerError}
-            onRetry={() =>
-              void sources.retrySelectedNormalizer(normalizerFor.normalizer_id!)
-            }
+        <label>
+          Название
+          <Input
+            value={editName}
+            maxLength={120}
+            onChange={(event) => setEditName(event.target.value)}
           />
-        )}
-        {!!options.normalizers.error && (
-          <AppRequestError
-            error={options.normalizers.error}
-            onRetry={() => void options.normalizers.retry()}
+        </label>
+        <label>
+          Описание
+          <Input.TextArea
+            value={editDescription}
+            maxLength={2000}
+            onChange={(event) => setEditDescription(event.target.value)}
           />
-        )}
-        <div className={`${styles.actions} ${styles.normalizerActions}`}>
-          <Button
-            disabled={
-              !!normalizerFor &&
-              lifecycle.isPending(`source:${normalizerFor.id}`)
-            }
-            onClick={() => setNormalizerFor(null)}
-          >
-            Отмена
-          </Button>
-          <Button
-            type="primary"
-            loading={
-              !!normalizerFor &&
-              lifecycle.isPending(`source:${normalizerFor.id}`)
-            }
-            onClick={() => {
-              void setNormalizer(normalizerChoice || null);
-            }}
-          >
-            Назначить
-          </Button>
-        </div>
+        </label>
       </Modal>
       <ConfirmationDialog
-        open={!!confirm}
-        pending={confirmPending}
-        confirmDisabled={confirmNeedsRefresh}
-        title={confirm?.title || ""}
-        message={confirm?.message || ""}
-        confirmText={confirm?.label || "Продолжить"}
-        danger={confirm?.label === "Удалить"}
+        open={confirm !== null}
+        pending={pending}
+        confirmDisabled={unknownOutcome}
+        danger={
+          confirm?.action === "remove" ||
+          confirm?.action === "legacy-remove" ||
+          confirm?.action === "legacy-risk-remove" ||
+          confirm?.action === "accept-uncertain"
+        }
+        title={
+          confirm?.action === "accept-uncertain"
+            ? "Принять риск неизвестной доставки?"
+            : confirm?.action === "legacy-risk-remove"
+              ? "Удалить источник с недоказанным остатком?"
+              : confirm?.action === "remove" ||
+                  confirm?.action === "legacy-remove"
+                ? "Удалить источник?"
+                : confirm?.action === "stop"
+                  ? "Остановить источник?"
+                  : "Возобновить источник?"
+        }
+        message={
+          confirm
+            ? `«${confirm.label}»: ${
+                confirm.action === "accept-uncertain"
+                  ? "результат этой доставки не подтверждён. Сервер продолжит сверку и завершит удаление только после обработки остальных принятых записей. Неизвестный пакет может отсутствовать в истории; проверьте события и состояние хоста."
+                  : confirm.action === "legacy-risk-remove"
+                    ? "полнота принятого остатка не доказана. Принятые, но не обработанные записи могут не стать событиями. Остановите прежний Fluent Bit на хосте. Сохранённые события и результаты анализа останутся."
+                    : confirm.action === "legacy-remove"
+                      ? confirm.assigned
+                        ? "Сначала приложение отзовёт право записи агента в канал и дождётся подтверждения. Затем обработает принятый остаток и сохранит историю."
+                        : "Приложение не управляет Fluent Bit на этом хосте. Если он продолжит отправку после удаления источника, новые записи не будут обработаны. Уже принятый остаток система доработает; сохранённая история останется."
+                      : confirm.action === "remove" && confirm.revoked
+                        ? "сервер обработает подтверждённый остаток и сохранит историю. Состояние хоста и локальной очереди неизвестно; проверьте их отдельно."
+                        : confirm.action === "stop"
+                          ? "чтение остановится, уже полученные записи будут обработаны до подтверждённой границы."
+                          : confirm.action === "remove" &&
+                              confirm.input.state === "active"
+                            ? "сначала будет запрошена остановка и обработка остатка. После подтверждения паузы повторите удаление; сохранённая история останется."
+                            : confirm.action === "remove"
+                              ? "доступ агента к этому входу будет снят; сохранённые события, архив и результаты анализа останутся. Другие входы агента продолжат работу."
+                              : "чтение продолжится с сохранённой позиции при подтверждении команды агентом."
+              }`
+            : ""
+        }
+        confirmText={
+          confirm?.action === "accept-uncertain"
+            ? "Принять риск"
+            : confirm?.action === "legacy-risk-remove"
+              ? "Принять риск и удалить"
+              : confirm?.action === "remove" ||
+                  confirm?.action === "legacy-remove"
+                ? "Удалить"
+                : confirm?.action === "stop"
+                  ? "Остановить"
+                  : "Возобновить"
+        }
         onCancel={() => {
           setConfirm(null);
-          setConfirmNeedsRefresh(false);
+          setUnknownOutcome(false);
         }}
-        onConfirm={() => void runConfirm()}
+        onConfirm={() => {
+          if (confirm) act(confirm);
+        }}
       >
-        {!!operationError && <AppRequestError error={operationError} />}
-        {confirmNeedsRefresh && (
-          <Alert
-            type="warning"
-            message="Неизвестно, применилось ли действие. Сначала обновите список; повтор отправьте вручную после сверки."
-            action={
-              <Button onClick={() => void verifyConfirmOutcome()}>
-                Обновить состояние
-              </Button>
-            }
-          />
+        {unknownOutcome && (
+          <div>
+            <Alert
+              type="warning"
+              message="Результат команды неизвестен"
+              description="Перед повтором прочитайте текущее состояние источника."
+            />
+            <Button
+              onClick={() => {
+                if (!confirm) return;
+                if ("sourceId" in confirm) {
+                  void resources
+                    .kafkaSource(confirm.sourceId)
+                    .then((current) => {
+                      const staleRisk =
+                        confirm.action === "legacy-risk-remove" &&
+                        (current.removal_state !== "draining" ||
+                          current.removal_warning !==
+                            "identity_history_unknown" ||
+                          current.removal_unknown_checked_at !==
+                            confirm.removalMarker);
+                      setConfirm(
+                        current.is_archived || staleRisk ? null : confirm,
+                      );
+                      if (current.removal_risk_accepted)
+                        setNotice("Источник удалён с недоказанным остатком.");
+                      setUnknownOutcome(false);
+                      void refresh().then(() => {
+                        if (staleRisk && !current.removal_risk_accepted)
+                          setError(
+                            new ApiError(
+                              409,
+                              "legacy_removal_risk_unavailable",
+                            ),
+                          );
+                      });
+                    })
+                    .catch(setError);
+                  return;
+                }
+                void managed
+                  .input(confirm.input.input_id)
+                  .then((current) => {
+                    setConfirm(
+                      ["active", "paused", "paused_with_gap"].includes(
+                        current.state,
+                      ) ||
+                        (confirm.action === "accept-uncertain" &&
+                          current.state === "draining" &&
+                          current.drain_warning === "delivery_outcome_unknown")
+                        ? { ...confirm, input: current }
+                        : null,
+                    );
+                    setUnknownOutcome(false);
+                    void refresh();
+                  })
+                  .catch(setError);
+              }}
+            >
+              Обновить состояние
+            </Button>
+          </div>
         )}
       </ConfirmationDialog>
     </main>
   );
-});
+}

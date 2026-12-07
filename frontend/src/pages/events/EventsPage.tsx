@@ -256,14 +256,27 @@ function ExpandableText({
 
 export function EventsRoute() {
   const { search } = useLocation();
-  const finding = useMemo(() => parseFindingLink(search), [search]);
-  return <EventsPage key={search} finding={finding} />;
+  const params = new URLSearchParams(search);
+  const sourceOnly =
+    params.get("source_id") &&
+    !params.has("timestamp_from") &&
+    !params.has("timestamp_to")
+      ? params.get("source_id")
+      : null;
+  const finding = useMemo(
+    () => (sourceOnly ? null : parseFindingLink(search)),
+    [search, sourceOnly],
+  );
+  return <EventsPage key={search} finding={finding} sourceOnly={sourceOnly} />;
 }
 
-type EventsPageProps = { finding?: FindingLink | "invalid" | null };
+type EventsPageProps = {
+  finding?: FindingLink | "invalid" | null;
+  sourceOnly?: string | null;
+};
 
 export const EventsPage = observer((props: EventsPageProps) => {
-  const { finding = null } = props;
+  const { finding = null, sourceOnly = null } = props;
   const { api, session } = useStores();
   const [store] = useState(() => new EventsStore(new EventsApi(api)));
   const eventsApi = new EventsApi(api);
@@ -291,10 +304,15 @@ export const EventsPage = observer((props: EventsPageProps) => {
   const canDelete =
     session.has("events.delete") && store.source?.source_type === "kafka";
   useEffect(() => {
-    if (!finding) void store.loadSources();
+    if (
+      sourceOnly &&
+      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sourceOnly)
+    )
+      void store.openSource(sourceOnly);
+    else if (!finding) void store.loadSources();
     else if (finding !== "invalid") void store.openFinding(finding);
     return () => store.dispose();
-  }, [store, finding]);
+  }, [store, finding, sourceOnly]);
 
   function selectSource(id: string | null) {
     setFiltersOpen(false);
@@ -527,18 +545,23 @@ export const EventsPage = observer((props: EventsPageProps) => {
       {store.loadingLinkedSource && !store.source && (
         <Spin aria-label="Загрузка источника" />
       )}
-      {!!store.linkedSourceError && finding && finding !== "invalid" && (
-        <AppRequestError
-          error={store.linkedSourceError}
-          message={
-            store.linkedSourceError instanceof ApiError &&
-            store.linkedSourceError.status === 404
-              ? "Исходный локальный источник недоступен."
-              : undefined
-          }
-          onRetry={() => void store.openFinding(finding)}
-        />
-      )}
+      {!!store.linkedSourceError &&
+        (sourceOnly || (finding && finding !== "invalid")) && (
+          <AppRequestError
+            error={store.linkedSourceError}
+            message={
+              store.linkedSourceError instanceof ApiError &&
+              store.linkedSourceError.status === 404
+                ? "Исходный локальный источник недоступен."
+                : undefined
+            }
+            onRetry={() => {
+              if (sourceOnly) void store.openSource(sourceOnly);
+              else if (finding && finding !== "invalid")
+                void store.openFinding(finding);
+            }}
+          />
+        )}
       {!finding && (
         <div className={styles.toolbar}>
           <label className={`${styles.field} ${styles.source}`}>
@@ -562,7 +585,7 @@ export const EventsPage = observer((props: EventsPageProps) => {
               onChange={selectSource}
               options={store.sources.map((source) => ({
                 value: source.id,
-                label: `${source.name} · ${source.source_type === "kafka" ? "Kafka" : "OpenSearch"}${source.is_enabled ? "" : " · выключен"}`,
+                label: `${source.name} · ${source.source_type === "kafka" ? "собственный" : "внешний"}${source.is_enabled ? "" : " · выключен"}`,
               }))}
             />
             <Button
@@ -572,7 +595,7 @@ export const EventsPage = observer((props: EventsPageProps) => {
               }
               onClick={() => void store.loadMoreSources("kafka")}
             >
-              Ещё источники Kafka
+              Ещё собственные источники
             </Button>
             <Button
               disabled={

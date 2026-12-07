@@ -58,12 +58,12 @@ describe("protected UI", () => {
         desktop.querySelectorAll(".ant-menu-item-group-title"),
         (item) => item.textContent?.trim(),
       ),
-    ).toEqual(["Обработка данных", "Анализ данных"]);
+    ).toEqual(["Анализ данных"]);
     expect(
       within(desktop)
         .getAllByRole("link")
         .map((link) => link.getAttribute("href")),
-    ).toEqual(["/", "/diagnostics", "/events"]);
+    ).toEqual(["/", "/events"]);
     expect(
       desktop.querySelector(".ant-menu-item-group-title[tabindex]"),
     ).toBeNull();
@@ -76,12 +76,12 @@ describe("protected UI", () => {
       within(compact)
         .getAllByRole("link")
         .map((link) => link.getAttribute("href")),
-    ).toEqual(["/", "/diagnostics", "/events"]);
+    ).toEqual(["/", "/events"]);
     expect(
       within(compact)
         .getAllByRole("separator")
         .map((item) => item.getAttribute("aria-label")),
-    ).toEqual(["Обработка данных", "Анализ данных"]);
+    ).toEqual(["Анализ данных"]);
 
     await userEvent.click(screen.getByRole("button", { name: "Открыть меню" }));
     const mobile = await screen.findByRole("navigation", {
@@ -92,12 +92,12 @@ describe("protected UI", () => {
         mobile.querySelectorAll(".ant-menu-item-group-title"),
         (item) => item.textContent?.trim(),
       ),
-    ).toEqual(["Обработка данных", "Анализ данных"]);
+    ).toEqual(["Анализ данных"]);
     expect(
       within(mobile)
         .getAllByRole("link")
         .map((link) => link.getAttribute("href")),
-    ).toEqual(["/", "/diagnostics", "/events"]);
+    ).toEqual(["/", "/events"]);
   });
 
   it("does not leak content before session check and uses permissions after it", async () => {

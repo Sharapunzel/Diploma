@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { RuleV1 } from "../../app/api/normalizers";
-import { buildRuleTree, possibleOutputs } from "./ruleTree";
+import {
+  buildRuleTree,
+  possibleOutputs,
+} from "../../widgets/normalizers/ruleTree";
 
 const variant: RuleV1["variants"][number] = {
   key: "create",

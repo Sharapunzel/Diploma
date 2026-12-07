@@ -83,6 +83,12 @@ export type NormalizerInput = {
   description: string | null;
   rule: RuleV1;
 };
+export type UserNormalizerTemplate = NormalizerInput & {
+  id: string;
+  created_by_user_id: string | null;
+  created_at: string;
+  updated_at: string;
+};
 export type BlockType = {
   kind: Block["kind"];
   description: string;
@@ -94,6 +100,31 @@ export type BlockType = {
 
 export class NormalizersApi {
   constructor(private api: ApiClient) {}
+  templates(offset = 0, signal?: AbortSignal) {
+    return this.api.request<Page<UserNormalizerTemplate>>(
+      `/normalizer-templates?limit=50&offset=${offset}`,
+      { signal },
+    );
+  }
+  template(id: string, signal?: AbortSignal) {
+    return this.api.request<UserNormalizerTemplate>(
+      `/normalizer-templates/${id}`,
+      { signal },
+    );
+  }
+  createTemplate(data: NormalizerInput) {
+    return jsonRequest(
+      this.api,
+      "POST",
+      "/normalizer-templates",
+      data,
+    ) as Promise<UserNormalizerTemplate>;
+  }
+  removeTemplate(id: string) {
+    return this.api.request<void>(`/normalizer-templates/${id}`, {
+      method: "DELETE",
+    });
+  }
   sourceSnapshot(sourceId: string, signal?: AbortSignal) {
     return this.api.request<SourceSnapshot>(
       `/sources/${encodeURIComponent(sourceId)}/debug-snapshot`,

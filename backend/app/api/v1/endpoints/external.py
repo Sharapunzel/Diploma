@@ -45,7 +45,7 @@ CA_BODY = {
 def connection_dto(item):
     return ExternalConnectionDTO(id=item.id, name=item.name, base_url=item.base_url,
                                  username=item.username, has_password=bool(item.encrypted_password),
-                                 has_ca=item.ca_pem is not None,
+                                 has_ca=item.ca_pem is not None, ca_pending=item.ca_pending,
                                  created_at=item.created_at, updated_at=item.updated_at)
 
 

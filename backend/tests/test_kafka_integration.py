@@ -18,7 +18,16 @@ from app.db import Database
 from app.kafka import ConfluentKafkaMetadataClient, KafkaConnectionConfig, KafkaMetadataError
 from app.kafka_security import KafkaSecurityProfile
 from app.main import create_app
-from app.models import KafkaOperationalEvent, ParsedLog, ProcessedKafkaRecord, Source
+from app.models import (
+    FluentBitAgent,
+    FluentBitAgentTopic,
+    KafkaConnection,
+    KafkaOperationalEvent,
+    Normalizer,
+    ParsedLog,
+    ProcessedKafkaRecord,
+    Source,
+)
 from app.services.implementations.wal_guard import CaptureGuard, CaptureStatus
 
 
@@ -27,9 +36,18 @@ def stage1_kafka_capture_dependency(monkeypatch):
     """Stage-1 broker tests isolate Kafka; TASK-30 checks WAL in its own gate."""
     from datetime import UTC, datetime
 
-    monkeypatch.setattr(CaptureGuard, "status", lambda self: CaptureStatus(
-        True, "ready", 0, 1024 * 1024 * 1024, "0/0", datetime.now(UTC),
-    ))
+    monkeypatch.setattr(
+        CaptureGuard,
+        "status",
+        lambda self: CaptureStatus(
+            True,
+            "ready",
+            0,
+            1024 * 1024 * 1024,
+            "0/0",
+            datetime.now(UTC),
+        ),
+    )
 
 
 def kafka_test_profile() -> KafkaSecurityProfile | None:
@@ -207,6 +225,329 @@ def test_real_kafka_api_source_lifecycle(integration_client, integration_databas
                 delete_error = error
         if delete_error is not None:
             raise delete_error
+
+
+@pytest.mark.parametrize("assigned", [False, True])
+def test_real_kafka_legacy_removal_extends_boundary_before_archive(
+    integration_database,
+    assigned,
+):
+    """A new broker offset after the first boundary remains required work."""
+    from datetime import UTC, datetime
+
+    from test_auth_foundation import run_alembic
+
+    from app.repositories.sqlalchemy import SqlAlchemyUnitOfWork
+    from app.repositories.sqlalchemy.connections import SqlAlchemyKafkaConnectionRepository
+    from app.repositories.sqlalchemy.managed_drain import SqlAlchemyManagedDrainStore
+    from app.services.implementations.connections import KafkaConnectionServiceImpl
+    from app.services.implementations.legacy_source_drain import LegacySourceDrainService
+
+    run_alembic(os.environ["TEST_DATABASE_URL"], "upgrade", "head")
+    profile = kafka_test_profile()
+    assert profile is not None
+    bootstrap = os.environ["KAFKA_TEST_BOOTSTRAP_SERVERS"]
+    topic_name = f"diploma-removal-growth-{uuid4().hex}"
+    admin = AdminClient(kafka_test_admin_config())
+    admin.create_topics([NewTopic(topic_name, num_partitions=1, replication_factor=1)])[
+        topic_name
+    ].result(10)
+    producer = Producer(kafka_test_admin_config())
+    source_id, connection_id = uuid4(), uuid4()
+    try:
+        metadata = ConfluentKafkaMetadataClient(profile)
+        config = KafkaConnectionConfig((bootstrap,), profile.protocol)
+        deadline = time.monotonic() + 10
+        while True:
+            snapshot = metadata.metadata_for_topic(config, topic_name, 5)
+            if snapshot.topics and snapshot.topics[0].identity:
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError("new Kafka topic identity unavailable")
+            time.sleep(0.1)
+        identity = snapshot.topics[0].identity
+        for offset in range(2):
+            producer.produce(topic_name, f"initial-{offset}".encode())
+        assert producer.flush(10) == 0
+        with integration_database.session_factory() as session:
+            normalizer = Normalizer(
+                name=f"growth-rule-{uuid4()}", rule={"format_version": 1, "variants": []}
+            )
+            session.add_all(
+                [
+                    KafkaConnection(
+                        id=connection_id,
+                        name=f"growth-{uuid4()}",
+                        cluster_identity=snapshot.cluster_identity,
+                        bootstrap_servers=[bootstrap],
+                        security_protocol=profile.protocol,
+                        extra_config={},
+                    ),
+                    normalizer,
+                ]
+            )
+            session.flush()
+            source = Source(
+                id=source_id,
+                source_type="kafka",
+                name="Growth source",
+                connection_id=connection_id,
+                topic_name=topic_name,
+                kafka_topic_identity=identity,
+                normalizer_id=normalizer.id,
+                is_enabled=True,
+                is_archived=False,
+                removal_state="revoking" if assigned else "draining",
+            )
+            session.add(source)
+            if assigned:
+                agent = FluentBitAgent(
+                    id=uuid4(),
+                    name=f"growth-agent-{uuid4()}",
+                    connection_id=connection_id,
+                    cluster_identity=snapshot.cluster_identity,
+                    state="ready",
+                    access_revision=1,
+                )
+                session.add(agent)
+                session.flush()
+                session.add(
+                    FluentBitAgentTopic(
+                        id=uuid4(),
+                        agent_id=agent.id,
+                        connection_id=connection_id,
+                        source_id=source_id,
+                        cluster_identity=snapshot.cluster_identity,
+                        topic_name=topic_name,
+                        topic_identity=identity,
+                        state="removal_pending",
+                    )
+                )
+            session.commit()
+            normalizer_id = normalizer.id
+        drain = LegacySourceDrainService(
+            SqlAlchemyManagedDrainStore(integration_database), metadata, profile, 5
+        )
+        if assigned:
+            assert not drain.reconcile_one()  # ACL assignment still exists.
+            with integration_database.session_factory() as session:
+                session.delete(
+                    session.scalar(
+                        select(FluentBitAgentTopic).where(
+                            FluentBitAgentTopic.source_id == source_id
+                        )
+                    )
+                )
+                session.commit()
+            assert drain.reconcile_one()  # Confirmed revoke enters draining.
+        assert drain.reconcile_one()
+        with integration_database.session_factory() as session:
+            assert session.get(Source, source_id).removal_boundary["partitions"] == {"0": 2}
+            now = datetime.now(UTC)
+            for offset in range(2):
+                session.add(
+                    ProcessedKafkaRecord(
+                        connection_id=connection_id,
+                        connection_identity=connection_id,
+                        kafka_topic_identity=identity,
+                        source_id=source_id,
+                        normalizer_id=normalizer_id,
+                        kafka_topic=topic_name,
+                        kafka_partition=0,
+                        kafka_offset=offset,
+                        result_status="complete",
+                        backend_received_at=now,
+                        backend_processed_at=now,
+                    )
+                )
+            session.commit()
+        producer.produce(topic_name, b"arrived-during-drain")
+        assert producer.flush(10) == 0
+        assert drain.reconcile_one()
+        with integration_database.session_factory() as session:
+            source = session.get(Source, source_id)
+            assert not source.is_archived
+            assert source.removal_boundary["partitions"] == {"0": 3}
+            now = datetime.now(UTC)
+            session.add(
+                ProcessedKafkaRecord(
+                    connection_id=connection_id,
+                    connection_identity=connection_id,
+                    kafka_topic_identity=identity,
+                    source_id=source_id,
+                    normalizer_id=normalizer_id,
+                    kafka_topic=topic_name,
+                    kafka_partition=0,
+                    kafka_offset=2,
+                    result_status="complete",
+                    backend_received_at=now,
+                    backend_processed_at=now,
+                )
+            )
+            session.commit()
+        assert drain.reconcile_one()
+        with integration_database.session_factory() as session:
+            assert session.get(Source, source_id).is_archived
+            if assigned:
+                session.delete(
+                    session.scalar(
+                        select(FluentBitAgent).where(FluentBitAgent.connection_id == connection_id)
+                    )
+                )
+                session.commit()
+            KafkaConnectionServiceImpl(
+                SqlAlchemyKafkaConnectionRepository(session),
+                SqlAlchemyUnitOfWork(session),
+                metadata,
+                5,
+            ).delete(connection_id)
+    finally:
+        producer.flush(5)
+        admin.delete_topics([topic_name])[topic_name].result(10)
+
+
+def test_real_kafka_disabled_legacy_source_processes_backlog_during_removal(
+    integration_database,
+):
+    from test_auth_foundation import clear_auth_state, run_alembic
+
+    from app.repositories.sqlalchemy.managed_drain import SqlAlchemyManagedDrainStore
+    from app.services.implementations.legacy_source_drain import LegacySourceDrainService
+
+    bootstrap = os.environ["KAFKA_TEST_BOOTSTRAP_SERVERS"]
+    topic_name = f"diploma-disabled-removal-{uuid4().hex}"
+    admin = AdminClient(kafka_test_admin_config())
+    admin.create_topics([NewTopic(topic_name, num_partitions=1, replication_factor=1)])[
+        topic_name
+    ].result(10)
+    run_alembic(os.environ["TEST_DATABASE_URL"], "upgrade", "head")
+    clear_auth_state(integration_database)
+    profile = kafka_test_profile()
+    assert profile is not None
+    settings = Settings(
+        environment="test",
+        database_url=os.environ["TEST_DATABASE_URL"],
+        kafka_consumer_poll_timeout_seconds=0.1,
+        kafka_consumer_retry_delay_seconds=0.1,
+        kafka_supervisor_sync_seconds=0.1,
+        kafka_security_protocol=profile.protocol,
+        kafka_runtime_username=profile.username,
+        kafka_runtime_password_file=profile.password_file,
+        kafka_ca_file=profile.ca_file,
+        kafka_dev_allowed_bootstrap_servers=list(profile.dev_allowed_bootstrap_servers),
+    )
+    source_id = None
+    normalizer_id = None
+    try:
+        with TestClient(
+            create_app(settings, database=integration_database, start_consumers=True)
+        ) as client:
+            headers = admin_headers(client, integration_database)
+            connection = client.post(
+                "/api/v1/kafka-connections",
+                json={
+                    "name": f"disabled-removal-{uuid4().hex}",
+                    "bootstrap_servers": [bootstrap],
+                },
+                headers=headers,
+            )
+            assert connection.status_code == 201, connection.text
+            normalizer = create_normalizer(client, headers, f"disabled-removal-{uuid4().hex}")
+            normalizer_id = normalizer["id"]
+            source = client.post(
+                "/api/v1/sources",
+                json={
+                    "name": f"disabled-removal-{uuid4().hex}",
+                    "connection_id": connection.json()["id"],
+                    "topic_name": topic_name,
+                },
+                headers=headers,
+            )
+            assert source.status_code == 201, source.text
+            source_id = source.json()["id"]
+            assert (
+                client.put(
+                    f"/api/v1/sources/{source_id}/normalizer",
+                    json={
+                        "normalizer_id": normalizer_id,
+                    },
+                    headers=headers,
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(f"/api/v1/sources/{source_id}/enable", headers=headers).status_code
+                == 200
+            )
+            assert (
+                client.post(f"/api/v1/sources/{source_id}/disable", headers=headers).status_code
+                == 200
+            )
+            producer = Producer(kafka_test_admin_config())
+            producer.produce(
+                topic_name, b'{"timestamp":"2026-03-02T11:59:00Z","log":"disabled backlog"}'
+            )
+            assert producer.flush(10) == 0
+            with integration_database.session_factory() as session:
+                assert (
+                    session.scalar(
+                        select(ProcessedKafkaRecord.id).where(
+                            ProcessedKafkaRecord.source_id == UUID(source_id)
+                        )
+                    )
+                    is None
+                )
+            removal = client.delete(f"/api/v1/sources/{source_id}", headers=headers)
+            assert removal.status_code == 202, removal.text
+            assert removal.json()["removal_state"] == "draining"
+            assert removal.json()["is_enabled"]
+            drain = LegacySourceDrainService(
+                SqlAlchemyManagedDrainStore(integration_database),
+                ConfluentKafkaMetadataClient(profile),
+                profile,
+                5,
+            )
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                drain.reconcile_one()
+                with integration_database.session_factory() as session:
+                    result = session.scalar(
+                        select(ProcessedKafkaRecord).where(
+                            ProcessedKafkaRecord.source_id == UUID(source_id),
+                            ProcessedKafkaRecord.kafka_offset == 0,
+                        )
+                    )
+                    event = session.scalar(
+                        select(ParsedLog).where(
+                            ParsedLog.source_id == UUID(source_id), ParsedLog.kafka_offset == 0
+                        )
+                    )
+                if result is not None and event is not None:
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("disabled backlog was not processed during removal")
+            assert result.normalizer_id == UUID(normalizer_id)
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                drain.reconcile_one()
+                card = client.get(f"/api/v1/sources/{source_id}")
+                if card.json()["is_archived"]:
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("processed disabled source was not archived")
+            assert card.json()["removal_warning"] is None
+            assert (
+                client.delete(
+                    f"/api/v1/kafka-connections/{connection.json()['id']}",
+                    headers=headers,
+                ).status_code
+                == 204
+            )
+    finally:
+        clear_auth_state(integration_database)
+        admin.delete_topics([topic_name])[topic_name].result(10)
 
 
 def test_real_agent_registration_acl_rotation_and_revoke(integration_client, integration_database):
@@ -933,3 +1274,193 @@ def test_topic_metadata_reuses_bounded_admin_client_but_fetches_live_identity(mo
     client._thread_clients.clients[config] = (created_at - 31, admin, observer)
     assert client.metadata_for_topic(config, "events", 1).topics[0].identity == "first-id"
     assert len(created) == 2
+
+
+def test_real_kafka_legacy_unknown_generation_keeps_pending_work(integration_database):
+    """An old result from another source cannot justify archiving live backlog."""
+    from datetime import UTC, datetime
+
+    from test_auth_foundation import run_alembic
+
+    from app.repositories.sqlalchemy import SqlAlchemyUnitOfWork
+    from app.repositories.sqlalchemy.administration import SqlAlchemyNormalizerRepository
+    from app.repositories.sqlalchemy.connections import (
+        SqlAlchemyKafkaConnectionRepository,
+        SqlAlchemySourceRepository,
+    )
+    from app.repositories.sqlalchemy.managed_drain import SqlAlchemyManagedDrainStore
+    from app.services.implementations.connections import SourceServiceImpl
+    from app.services.implementations.legacy_source_drain import LegacySourceDrainService
+
+    run_alembic(os.environ["TEST_DATABASE_URL"], "upgrade", "head")
+    profile = kafka_test_profile()
+    assert profile is not None
+    bootstrap = os.environ["KAFKA_TEST_BOOTSTRAP_SERVERS"]
+    topic_name = f"diploma-unknown-generation-{uuid4().hex}"
+    admin = AdminClient(kafka_test_admin_config())
+    admin.create_topics([NewTopic(topic_name, num_partitions=1, replication_factor=1)])[
+        topic_name
+    ].result(10)
+    producer = Producer(kafka_test_admin_config())
+    target_id, older_id, connection_id = uuid4(), uuid4(), uuid4()
+    try:
+        for offset in range(2):
+            producer.produce(topic_name, f"pending-{offset}".encode())
+        assert producer.flush(10) == 0
+        observer = Consumer(
+            {
+                **kafka_test_admin_config(),
+                "group.id": f"diploma-unknown-check-{uuid4().hex}",
+                "enable.auto.commit": False,
+            }
+        )
+        try:
+            _low, high = observer.get_watermark_offsets(TopicPartition(topic_name, 0), timeout=5)
+            assert high == 2
+        finally:
+            observer.close()
+        cluster_identity = (
+            ConfluentKafkaMetadataClient(profile)
+            .metadata_for_topic(
+                KafkaConnectionConfig((bootstrap,), profile.protocol), topic_name, 5
+            )
+            .cluster_identity
+        )
+        with integration_database.session_factory() as session:
+            normalizer = Normalizer(
+                name=f"unknown-rule-{uuid4()}", rule={"format_version": 1, "variants": []}
+            )
+            session.add(normalizer)
+            session.flush()
+            session.add(
+                KafkaConnection(
+                    id=connection_id,
+                    name=f"unknown-{uuid4()}",
+                    cluster_identity=cluster_identity,
+                    bootstrap_servers=[bootstrap],
+                    security_protocol=profile.protocol,
+                    extra_config={},
+                )
+            )
+            session.add(
+                Source(
+                    id=older_id,
+                    source_type="kafka",
+                    name="Older generation",
+                    connection_id=connection_id,
+                    topic_name=topic_name,
+                    kafka_topic_identity=None,
+                    normalizer_id=None,
+                    is_enabled=False,
+                    is_archived=True,
+                    removal_state="archived",
+                    origin_connection_name="Earlier connection",
+                )
+            )
+            session.add(
+                Source(
+                    id=target_id,
+                    source_type="kafka",
+                    name="Unknown generation",
+                    connection_id=connection_id,
+                    topic_name=topic_name,
+                    kafka_topic_identity=None,
+                    normalizer_id=normalizer.id,
+                    is_enabled=False,
+                    is_archived=False,
+                )
+            )
+            now = datetime.now(UTC)
+            session.add(
+                ProcessedKafkaRecord(
+                    connection_id=connection_id,
+                    connection_identity=connection_id,
+                    kafka_topic_identity=None,
+                    source_id=older_id,
+                    normalizer_id=normalizer.id,
+                    kafka_topic=topic_name,
+                    kafka_partition=0,
+                    kafka_offset=0,
+                    result_status="complete",
+                    backend_received_at=now,
+                    backend_processed_at=now,
+                )
+            )
+            session.commit()
+            normalizer_id = normalizer.id
+            service = SourceServiceImpl(
+                SqlAlchemySourceRepository(session),
+                SqlAlchemyKafkaConnectionRepository(session),
+                SqlAlchemyNormalizerRepository(session),
+                SqlAlchemyUnitOfWork(session),
+                ConfluentKafkaMetadataClient(profile),
+                5,
+            )
+            blocked = service.delete(target_id)
+            assert blocked.removal_state == "draining"
+            assert blocked.removal_warning is None
+            assert blocked.removal_unknown_checked_at is None
+            assert not blocked.is_archived
+        drain = LegacySourceDrainService(
+            SqlAlchemyManagedDrainStore(integration_database),
+            ConfluentKafkaMetadataClient(profile),
+            profile,
+            5,
+        )
+        assert not drain.reconcile_one()
+        restarted = LegacySourceDrainService(
+            SqlAlchemyManagedDrainStore(integration_database),
+            ConfluentKafkaMetadataClient(profile),
+            profile,
+            5,
+        )
+        assert not restarted.reconcile_one()
+        with integration_database.session_factory() as session:
+            target = session.get(Source, target_id)
+            assert target.id == target_id and not target.is_archived
+            assert target.normalizer_id == normalizer_id
+            assert target.removal_warning == "identity_history_unknown"
+            assert target.removal_unknown_checked_at is not None
+            assert target.removal_boundary is None
+            assert target.origin_connection_name is not None
+            assert (
+                session.scalar(
+                    select(ProcessedKafkaRecord.id).where(
+                        ProcessedKafkaRecord.source_id == target_id
+                    )
+                )
+                is None
+            )
+            assert (
+                session.scalar(
+                    select(ProcessedKafkaRecord.id).where(
+                        ProcessedKafkaRecord.source_id == older_id
+                    )
+                )
+                is not None
+            )
+            service = SourceServiceImpl(
+                SqlAlchemySourceRepository(session),
+                SqlAlchemyKafkaConnectionRepository(session),
+                SqlAlchemyNormalizerRepository(session),
+                SqlAlchemyUnitOfWork(session),
+                ConfluentKafkaMetadataClient(profile),
+                5,
+            )
+            archived = service.accept_unproven_removal(
+                target_id, uuid4(), target.removal_unknown_checked_at
+            )
+            assert archived.is_archived and archived.removal_risk_accepted
+            assert archived.removal_boundary is None
+            assert archived.normalizer_id is None
+            assert (
+                session.scalar(
+                    select(ProcessedKafkaRecord.id).where(
+                        ProcessedKafkaRecord.source_id == older_id
+                    )
+                )
+                is not None
+            )
+    finally:
+        producer.flush(5)
+        admin.delete_topics([topic_name])[topic_name].result(10)

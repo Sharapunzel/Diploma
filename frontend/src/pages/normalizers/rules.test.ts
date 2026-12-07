@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { emptyRule, parseRule, referenceWarnings, templates } from "./rules";
+import {
+  emptyRule,
+  parseRule,
+  referenceWarnings,
+  templates,
+} from "../../features/normalizers/rules";
 
 describe("normalizer drafts", () => {
   it("loads four independent supported starter rules", () => {

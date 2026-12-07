@@ -78,7 +78,7 @@ class SqlAlchemyTelemetryRepository:
             ("stopped", "faulted"))
         return self.session.execute(select(
             func.count(), func.count().filter(running), func.count().filter(stopped)
-        ).select_from(ManagedAgent)).one()
+        ).select_from(ManagedAgent).where(ManagedAgent.deleted_at.is_(None))).one()
 
     def latest_command(self, agent_id: UUID, input_id: UUID | None = None):
         query = select(ManagedCommand).where(ManagedCommand.agent_id == agent_id)

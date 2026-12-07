@@ -270,7 +270,7 @@ describe("ApiClient", () => {
     );
   });
 
-  it("shows distinct safe Kafka security errors", () => {
+  it("shows four distinct safe ingestion security errors", () => {
     const descriptions = [
       errorText(new ApiError(503, "kafka_tls_failed")),
       errorText(new ApiError(503, "kafka_authentication_failed")),
@@ -278,7 +278,16 @@ describe("ApiClient", () => {
       errorText(new ApiError(503, "kafka_security_configuration_invalid")),
     ];
     expect(new Set(descriptions).size).toBe(4);
-    expect(descriptions.every((text) => text.includes("Kafka"))).toBe(true);
+    expect(descriptions[0]).toContain("сертификат");
+    expect(descriptions[1]).toContain("учётные данные");
+    expect(descriptions[2]).toContain("прав доступа");
+    expect(descriptions[3]).toContain("профилем безопасности");
+    expect(descriptions.every((text) => /систем[аы] приёма/i.test(text))).toBe(
+      true,
+    );
+    expect(descriptions.every((text) => !/Kafka|брокер/i.test(text))).toBe(
+      true,
+    );
   });
 
   it("explains invalid OIDC callback and public origin safely", () => {

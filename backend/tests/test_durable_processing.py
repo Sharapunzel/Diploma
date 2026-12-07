@@ -28,9 +28,11 @@ from app.models import (
 from app.normalization.engine import NormalizationEngine
 from app.repositories.protocols.processing import AgentDeliveryIdentity, KafkaCoordinates
 from app.repositories.sqlalchemy import SqlAlchemyUnitOfWork
+from app.repositories.sqlalchemy.connections import SqlAlchemyKafkaConnectionRepository
 from app.repositories.sqlalchemy.parsed_logs import SqlAlchemyParsedLogRepository
 from app.repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
 from app.schemas.parsed_logs import ParsedLogBulkDeleteRequest, ParsedLogSummary
+from app.services.implementations.connections import KafkaConnectionServiceImpl
 from app.services.implementations.cursor import SignedParsedLogCursorCodec
 from app.services.implementations.parsed_logs import ParsedLogServiceImpl
 from app.services.implementations.processing import (
@@ -711,26 +713,48 @@ def test_delete_event_keeps_identity_and_config_deletion_keeps_error_snapshots(
 
     error_coordinates = _coordinates(connection_id, 0, 71)
     with processing_database.session_factory() as session:
-        assert _service(session).process(
-            source_id, error_coordinates, _payload("no match"), RECEIVED_AT
-        ).outcome == "stored_failed"
+        assert (
+            _service(session)
+            .process(source_id, error_coordinates, _payload("no match"), RECEIVED_AT)
+            .outcome
+            == "stored_failed"
+        )
     with processing_database.session_factory() as session:
-        session.delete(session.get(KafkaConnection, connection_id))
+        source = session.get(Source, source_id)
+        source.is_enabled = False
+        source.is_archived = True
+        source.removal_state = "archived"
+        source.normalizer_id = None
+        session.commit()
+        KafkaConnectionServiceImpl(
+            SqlAlchemyKafkaConnectionRepository(session),
+            SqlAlchemyUnitOfWork(session),
+            None,
+            5,
+        ).delete(connection_id)
         session.delete(session.get(Normalizer, normalizer_id))
         session.commit()
     with processing_database.session_factory() as session:
         error = session.scalar(select(ProcessingError).where(ProcessingError.kafka_offset == 71))
-        record = session.scalar(select(ProcessedKafkaRecord).where(ProcessedKafkaRecord.kafka_offset == 71))
+        record = session.scalar(
+            select(ProcessedKafkaRecord).where(ProcessedKafkaRecord.kafka_offset == 71)
+        )
         assert error is not None
-        assert error.connection_id is None and error.source_id is None and error.normalizer_id is None
+        assert (
+            error.connection_id is None
+            and error.source_id == source_id
+            and error.normalizer_id is None
+        )
         assert error.connection_name.startswith("connection-")
         assert error.source_name.startswith("source-")
         assert error.normalizer_name.startswith("normalizer-")
         assert record is not None and record.connection_id is None
+        assert record.source_id == source_id
         assert record.connection_identity == connection_id
-        assert _service(session).process(
-            source_id, error_coordinates, _payload(), RECEIVED_AT
-        ).outcome == "already_processed"
+        assert (
+            _service(session).process(source_id, error_coordinates, _payload(), RECEIVED_AT).outcome
+            == "already_processed"
+        )
 
 
 def test_bulk_delete_preserves_processing_identity(processing_database, clean_processing_data):

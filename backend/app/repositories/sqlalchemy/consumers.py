@@ -196,7 +196,8 @@ class SqlAlchemyConsumerStateRepository:
 
     def archive_recreated(self, source_id: UUID, old_id: str, new_id: str) -> bool:
         source = self.session.scalar(select(Source).where(Source.id == source_id).with_for_update())
-        if source is None or source.is_archived or source.kafka_topic_identity != old_id:
+        if (source is None or source.is_archived or source.removal_state is not None
+                or source.kafka_topic_identity != old_id):
             return False
         connection = self.session.get(KafkaConnection, source.connection_id)
         if connection is None or not connection.cluster_identity:

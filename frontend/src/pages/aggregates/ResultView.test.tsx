@@ -153,6 +153,10 @@ it("separates a mutable out-of-process preview from received quality and deliver
     screen.getByText("Полученный снимок без известных нарушений"),
   ).toBeTruthy();
   expect(
+    screen.getByText("Оценка основана на снимке полученных событий"),
+  ).toBeTruthy();
+  expect(screen.queryByText("received_event_snapshot")).toBeNull();
+  expect(
     screen.getByText(/доставка всех журналов не подтверждена/),
   ).toBeTruthy();
   expect(

@@ -4,6 +4,7 @@
     [int]$KafkaPort = 19094,
     [int]$IdpPort = 19095,
     [string]$Subnet = '172.31.94.0/24',
+    [string]$IpRange = '',
     [string]$ProxyIp = '172.31.94.10',
     [string]$ChromePath = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
 )
@@ -28,6 +29,11 @@ foreach ($port in @($ProxyPort, $PostgresPort, $KafkaPort, $IdpPort)) {
 if (-not (Test-Path -LiteralPath $ChromePath)) { throw "Chrome not found: $ChromePath" }
 
 $env:COMPOSE_SUBNET = $Subnet
+if (-not $IpRange) {
+    if ($Subnet -match '^((?:\d{1,3}\.){3})0/24$') { $IpRange = $Matches[1] + '128/25' }
+    else { throw 'Set -IpRange for a custom subnet outside /24' }
+}
+$env:COMPOSE_IP_RANGE = $IpRange
 $env:PROXY_IP = $ProxyIp
 $env:FORWARDED_ALLOW_IPS = $ProxyIp
 $env:POSTGRES_DB = $dbName
@@ -55,6 +61,7 @@ try {
         throw 'Unexpected Compose volumes'
     }
     if ($config.networks.internal.ipam.config[0].subnet -ne $Subnet -or
+        $config.networks.internal.ipam.config[0].ip_range -ne $IpRange -or
         $config.services.api.environment.DATABASE_URL -notlike "*/$dbName" -or
         $config.services.migrate.environment.DATABASE_URL -notlike "*/$dbName") {
         throw 'Unexpected subnet or migration database URL'

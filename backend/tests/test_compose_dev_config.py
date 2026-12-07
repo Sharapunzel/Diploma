@@ -37,6 +37,7 @@ def test_dev_compose_passes_external_key_and_oidc_settings():
         "PROXY_BIND": "127.0.0.1:18080:8080",
         "KAFKA_HOST_PORT": "19093",
         "COMPOSE_SUBNET": "172.31.83.0/24",
+        "COMPOSE_IP_RANGE": "172.31.83.128/25",
         "PROXY_IP": "172.31.83.10",
     })
     compose = [
@@ -49,6 +50,10 @@ def test_dev_compose_passes_external_key_and_oidc_settings():
         check=True, timeout=30,
     )
     config = json.loads(result.stdout)
+    network = config["networks"]["internal"]["ipam"]["config"][0]
+    assert network["subnet"] == "172.31.83.0/24"
+    assert network["ip_range"] == "172.31.83.128/25"
+    assert config["services"]["proxy"]["networks"]["internal"]["ipv4_address"] == "172.31.83.10"
     api = config["services"]["api"]["environment"]
     assert config["name"] == project
     assert {item["name"] for item in config["volumes"].values()} == {

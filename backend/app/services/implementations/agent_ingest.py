@@ -33,7 +33,7 @@ class ManagedIngestService:
         with self.store.open() as unit:
             agent = unit.agent(agent_id)
             digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()
-            if (agent is None or agent.revoked_at is not None
+            if (agent is None or agent.revoked_at is not None or agent.deleted_at is not None
                     or not agent.ingest_secret_hash
                     or not (hmac.compare_digest(agent.ingest_secret_hash, digest)
                             or agent.pending_ingest_secret_hash and hmac.compare_digest(
@@ -44,12 +44,12 @@ class ManagedIngestService:
         if unit is None:
             with self.store.open() as own_unit:
                 return self._target(batch, own_unit)
-        agent = unit.agent(batch.agent_id)
-        if agent is None or agent.revoked_at is not None:
-            raise HTTPException(401, "Agent authentication failed")
         # Stop reports and drain acquire the same input lock. Work is fenced
         # before Kafka publish and rechecked after the marker commit.
         entry = unit.lock_input(batch.input_id)
+        agent = unit.agent(batch.agent_id)
+        if agent is None or agent.revoked_at is not None or agent.deleted_at is not None:
+            raise HTTPException(401, "Agent authentication failed")
         if entry is None or entry.agent_id != batch.agent_id:
             raise HTTPException(403, "Input is unavailable")
         if batch.kind == "work":

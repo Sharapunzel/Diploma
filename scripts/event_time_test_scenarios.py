@@ -62,6 +62,7 @@ def fresh_online_suffix(items):
     tail = latest[0]["window_index"]
     if any(point["window_index"] != tail - offset or point["payload_state"] != "present"
             or point["time_basis"] != "event_time" or point["completeness"] != "complete"
+            or point["event_count"] < 1
             for offset, point in enumerate(latest)):
         return None
     return latest
@@ -106,7 +107,10 @@ def aggregate_event_time_smoke(compose, env, production, command, lifecycle):
     def write(count=None, timestamp=None):
         nonlocal offsets, last_write
         now = time.monotonic()
-        if count is None and now - last_write < 1:
+        # Accelerated detector history uses one-second steps. Feed it more
+        # frequently so scheduler and Docker exec latency cannot leave a step
+        # empty while the five-second aggregate windows remain complete.
+        if count is None and now - last_write < .25:
             return
         payload = {"sources": seeded["sources"], "offsets": offsets,
                    "count": count if count is not None else 1 + int(now) % 3}

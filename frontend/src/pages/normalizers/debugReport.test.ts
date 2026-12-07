@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { safeDebugReport } from "./debugReport";
+import { safeDebugReport } from "../../widgets/normalizers/debugReport";
 import type { RuleV1 } from "../../app/api/normalizers";
 
 describe("safe debug report", () => {

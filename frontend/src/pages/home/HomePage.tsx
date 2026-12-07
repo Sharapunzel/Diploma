@@ -8,25 +8,30 @@ import { HomeStore } from "../../features/home/HomeStore";
 import styles from "./HomePage.module.css";
 
 const processing = [
-  ["Агенты", "/agents", "agents.read", "Учётные записи и назначения топиков."],
+  ["Агенты", "/agents", "agents.read", "Установка, входы и состояние хостов."],
   [
-    "Подключения",
-    "/connections",
-    "connections.read",
-    "Kafka и внешние индексеры.",
+    "Внешние источники",
+    "/external-sources",
+    "sources.read",
+    "Подключения к внешним индексерам и их цели.",
   ],
-  ["Источники", "/sources", "sources.read", "Наборы данных и их состояния."],
+  [
+    "Источники",
+    "/sources",
+    "sources.read",
+    "Собственный сбор, обработка и хранение.",
+  ],
+  [
+    "Внешние подключения",
+    "/external-connections",
+    "connections.read",
+    "Доступ к внешним индексам и потокам.",
+  ],
   [
     "Нормализаторы",
     "/normalizers",
     "normalizers.read",
     "Правила приведения собственных событий к ECS.",
-  ],
-  [
-    "Диагностика",
-    "/diagnostics",
-    "events.read",
-    "Снимок и история собственного конвейера.",
   ],
 ] as const;
 
@@ -103,13 +108,13 @@ export const HomePage = observer(() => {
         <p className={styles.eyebrow}>ОБЗОР ПРИЛОЖЕНИЯ</p>
         <h2>От источника до анализа событий</h2>
         <p>
-          Собственные события проходят путь агент → Kafka → нормализация →
-          PostgreSQL. Внешние ECS-источники читаются напрямую из индексера.
+          Собственные события проходят чтение агентом, обработку и хранение.
+          Внешние ECS-источники читаются напрямую из индексера.
         </p>
       </header>
       <div className={styles.modules}>
         <section className={styles.module} aria-labelledby="processing-title">
-          <h3 id="processing-title">Обработка данных</h3>
+          <h3 id="processing-title">Получение данных</h3>
           {permitted.length ? (
             <ul className={styles.links}>
               {permitted.map(([label, path, , description]) => (

@@ -6,7 +6,7 @@ describe("navigation groups", () => {
     const groups = availableNavigationGroups(() => true);
     expect(groups.map((group) => group.label)).toEqual([
       "Главная",
-      "Обработка данных",
+      "Получение данных",
       "Анализ данных",
       "Аномалии",
       "Управление",
@@ -15,7 +15,7 @@ describe("navigation groups", () => {
       groups.map((group) => group.pages.map((page) => page.label)),
     ).toEqual([
       ["Главная"],
-      ["Подключения", "Источники", "Агенты", "Нормализаторы", "Диагностика"],
+      ["Источники", "Внешние источники", "Агенты", "Нормализаторы"],
       ["События"],
       ["Агрегаты", "Детекторы", "Находки"],
       ["Администрирование"],
@@ -27,9 +27,8 @@ describe("navigation groups", () => {
         permission: ["users.read", "settings.read"],
       },
     );
-    expect(pages.find((page) => page.path === "/diagnostics")?.permission).toBe(
-      "events.read",
-    );
+    expect(pages.find((page) => page.path === "/diagnostics")).toBeUndefined();
+    expect(pages.find((page) => page.path === "/connections")).toBeUndefined();
     expect(pages.find((page) => page.path === "/agents")?.permission).toBe(
       "agents.read",
     );
@@ -46,11 +45,10 @@ describe("navigation groups", () => {
     );
     expect(groups.map((group) => group.label)).toEqual([
       "Главная",
-      "Обработка данных",
       "Анализ данных",
     ]);
     expect(groups.map((group) => group.pages.map((page) => page.path))).toEqual(
-      [["/"], ["/diagnostics"], ["/events"]],
+      [["/"], ["/events"]],
     );
     expect(availableNavigationGroups(() => false)).toEqual([
       { label: "Главная", pages: [homePage] },

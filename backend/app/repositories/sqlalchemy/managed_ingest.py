@@ -25,7 +25,10 @@ class SqlAlchemyManagedIngestUnit:
         self.session = session
 
     def agent(self, agent_id: UUID) -> ManagedAgent | None:
-        return self.session.get(ManagedAgent, agent_id)
+        # A batch may have authenticated before a concurrent revocation. Read
+        # the current committed identity again after taking the input lock.
+        return self.session.scalar(select(ManagedAgent).where(
+            ManagedAgent.id == agent_id).execution_options(populate_existing=True))
 
     def lock_input(self, input_id: UUID) -> ManagedInput | None:
         return self.session.scalar(select(ManagedInput).where(

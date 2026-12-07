@@ -1,12 +1,13 @@
 from typing import Any, Literal, Protocol
 from uuid import UUID
 
-from ...models import AppSetting, Normalizer, OidcRoleMapping, Role, User
+from ...models import AppSetting, Normalizer, NormalizerTemplate, OidcRoleMapping, Role, User
 from ...schemas.administration import (
     MappingCreate,
     MappingPatch,
     NormalizerCreate,
     NormalizerPatch,
+    NormalizerTemplateCreate,
     UserCreate,
     UserPatch,
 )
@@ -58,8 +59,13 @@ class SettingAdministrationService(Protocol):
 
 
 class NormalizerAdministrationService(Protocol):
+    def list_templates(self, limit: int, offset: int) -> tuple[list[NormalizerTemplate], int]: ...
+    def get_template(self, template_id: UUID) -> NormalizerTemplate: ...
+    def create_template(self, data: NormalizerTemplateCreate, actor_id: UUID) -> NormalizerTemplate: ...
+    def delete_template(self, template_id: UUID) -> None: ...
     def list(
-        self, query: str | None, limit: int, offset: int
+        self, query: str | None, limit: int, offset: int,
+        available_for_source: UUID | None = None,
     ) -> tuple[list[Normalizer], int]: ...
 
     def get(self, normalizer_id: UUID) -> Normalizer: ...

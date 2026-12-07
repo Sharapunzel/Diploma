@@ -12,7 +12,11 @@ _HOST = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
 
 
 def validate_bootstrap(value: str) -> str:
-    if not value or value != value.strip() or any(char.isspace() or ord(char) < 32 for char in value):
+    if (
+        not value
+        or value != value.strip()
+        or any(char.isspace() or ord(char) < 32 for char in value)
+    ):
         raise ValueError("invalid bootstrap server")
     if value.startswith("["):
         match = re.fullmatch(r"\[([^]]+)\]:(\d+)", value)
@@ -49,9 +53,7 @@ class KafkaConnectionCreate(BaseModel):
         return values
 
     _name = field_validator("name")(trimmed)
-    _servers = field_validator("bootstrap_servers")(
-        lambda values: validate_unique_servers(values)
-    )
+    _servers = field_validator("bootstrap_servers")(lambda values: validate_unique_servers(values))
 
 
 def validate_unique_servers(values: list[str]) -> list[str]:
@@ -168,12 +170,25 @@ class SourceNormalizerUpdate(BaseModel):
     normalizer_id: UUID | None
 
 
+class LegacyRemovalRiskDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    observed_removal_unknown_checked_at: datetime
+
+
 class SourceDTO(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID
     source_type: Literal["kafka"]
     name: str
-    connection_id: UUID
+    connection_id: UUID | None
+    origin_connection_name: str | None
+    removal_state: Literal["revoking", "draining", "archived"] | None
+    removal_warning: str | None
+    removal_unknown_checked_at: datetime | None
+    removal_risk_accepted: bool
+    removal_risk_accepted_by_user_id: UUID | None
+    removal_risk_accepted_at: datetime | None
+    removal_risk_reason: str | None
     normalizer_id: UUID | None
     topic_name: str
     is_enabled: bool

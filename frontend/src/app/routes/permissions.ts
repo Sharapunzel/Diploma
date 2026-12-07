@@ -15,21 +15,20 @@ export const navigationGroups = [
     pages: [{ path: "/", label: "Главная", permission: null }],
   },
   {
-    label: "Обработка данных",
+    label: "Получение данных",
     pages: [
-      {
-        path: "/connections",
-        label: "Подключения",
-        permission: "connections.read",
-      },
       { path: "/sources", label: "Источники", permission: "sources.read" },
+      {
+        path: "/external-sources",
+        label: "Внешние источники",
+        permission: "sources.read",
+      },
       { path: "/agents", label: "Агенты", permission: "agents.read" },
       {
         path: "/normalizers",
         label: "Нормализаторы",
         permission: "normalizers.read",
       },
-      { path: "/diagnostics", label: "Диагностика", permission: "events.read" },
     ],
   },
   {

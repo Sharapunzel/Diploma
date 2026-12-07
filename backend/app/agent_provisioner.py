@@ -603,6 +603,13 @@ def main():
         worker.database, worker.metadata, runtime_profile,
         settings.kafka_metadata_timeout_seconds,
     )
+    from .repositories.sqlalchemy.managed_drain import SqlAlchemyManagedDrainStore
+    from .services.implementations.legacy_source_drain import LegacySourceDrainService
+
+    legacy_drain = LegacySourceDrainService(
+        SqlAlchemyManagedDrainStore(worker.database), worker.metadata,
+        runtime_profile, settings.kafka_metadata_timeout_seconds,
+    )
     next_reconcile = 0.0
     while True:
         if time.monotonic() >= next_reconcile:
@@ -613,6 +620,8 @@ def main():
             if managed_topics is not None and managed_topics.reconcile_one():
                 continue
             if managed_drain.reconcile_one():
+                continue
+            if legacy_drain.reconcile_one():
                 continue
             time.sleep(1)
             continue

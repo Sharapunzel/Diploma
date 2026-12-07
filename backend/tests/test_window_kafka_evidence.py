@@ -85,24 +85,48 @@ def test_signed_empty_input_with_actual_broker_checkpoint_and_backlog(tmp_path):
         metadata = metadata_client.metadata(KafkaConnectionConfig(bootstrap, profile.protocol), 10)
         topic_info = next(item for item in metadata.topics if item.name == topic)
         assert topic_info.identity and topic_info.partition_count == 1
-        source_id, connection_id, probe_id, generation = (uuid4() for _ in range(4))
+        source_id, probe_id, generation = (uuid4() for _ in range(3))
         with sessions.begin() as session:
-            session.add(KafkaConnection(id=connection_id, name=str(connection_id),
-                                        cluster_identity=metadata.cluster_identity,
-                                        bootstrap_servers=list(bootstrap)))
-            session.add(Source(id=source_id, name=str(source_id), connection_id=connection_id,
-                               topic_name=topic, kafka_topic_identity=topic_info.identity,
-                               is_enabled=True))
+            connection = session.scalar(
+                select(KafkaConnection).where(
+                    KafkaConnection.cluster_identity == metadata.cluster_identity
+                )
+            )
+            if connection is None:
+                connection = KafkaConnection(
+                    name=str(uuid4()),
+                    cluster_identity=metadata.cluster_identity,
+                    bootstrap_servers=list(bootstrap),
+                )
+                session.add(connection)
+                session.flush()
+            connection_id = connection.id
+            session.add(
+                Source(
+                    id=source_id,
+                    name=str(source_id),
+                    connection_id=connection_id,
+                    topic_name=topic,
+                    kafka_topic_identity=topic_info.identity,
+                    is_enabled=True,
+                )
+            )
         private = Ed25519PrivateKey.generate()
-        public = private.public_key().public_bytes(serialization.Encoding.Raw,
-                                                   serialization.PublicFormat.Raw)
+        public = private.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
         with sessions() as session:
-            InputAttestationService(SqlAlchemyInputAttestationRepository(session),
-                                    SqlAlchemyUnitOfWork(session)).register_probe(
-                probe_id, source_id, generation, public,
+            InputAttestationService(
+                SqlAlchemyInputAttestationRepository(session), SqlAlchemyUnitOfWork(session)
+            ).register_probe(
+                probe_id,
+                source_id,
+                generation,
+                public,
             )
         consumer = ConfluentKafkaConsumerFactory(security_profile=profile).create(
-            KafkaConnectionConfig(bootstrap, profile.protocol), f"diploma-source-{source_id}",
+            KafkaConnectionConfig(bootstrap, profile.protocol),
+            f"diploma-source-{source_id}",
         )
         partition = KafkaPartition(topic, 0, 0)
         consumer.subscribe(topic)

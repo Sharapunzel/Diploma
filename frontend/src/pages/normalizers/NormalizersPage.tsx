@@ -2,16 +2,69 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { InfoCircleOutlined } from "@ant-design/icons";
 import { Alert, Button, Input, Modal, Pagination, Table, Tag } from "antd";
 import { useNavigate } from "react-router-dom";
-import { NormalizersApi } from "../../app/api/normalizers";
+import {
+  NormalizersApi,
+  type UserNormalizerTemplate,
+} from "../../app/api/normalizers";
 import type { Normalizer, KafkaSource, Page } from "../../app/api/resources";
 import { ApiError } from "../../app/api/client";
 import { useStores } from "../../app/providers/StoresProvider";
 import { AppRequestError } from "../../app/ui/AppRequestError";
 import { ConfirmationDialog } from "../../shared/ui/ConfirmationDialog";
-import styles from "./Normalizers.module.css";
-import { FeedbackLayer, NormalizerFeedback } from "./NotificationOverlay";
+import styles from "../../widgets/normalizers/Normalizers.module.css";
+import {
+  FeedbackLayer,
+  NormalizerFeedback,
+} from "../../widgets/normalizers/NotificationOverlay";
+import { ManagedApi, type NormalizerTelemetry } from "../../app/api/managed";
 
 const date = (value: string) => new Date(value).toLocaleString("ru-RU");
+function NormalizerSourceState({
+  normalizerId,
+  sourceId,
+}: {
+  normalizerId: string;
+  sourceId: string;
+}) {
+  const { api } = useStores();
+  const managed = useMemo(() => new ManagedApi(api), [api]);
+  const [value, setValue] = useState<NormalizerTelemetry | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    managed
+      .normalizerTelemetry(normalizerId, sourceId, controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted) setValue(result);
+      })
+      .catch((reason) => {
+        if (!controller.signal.aborted) setError(reason);
+      });
+    return () => controller.abort();
+  }, [managed, normalizerId, sourceId]);
+  if (error !== null) return <AppRequestError error={error} />;
+  if (!value) return <span>Загрузка показателей обработки…</span>;
+  return (
+    <div>
+      <span>
+        Обработка:{" "}
+        {value.processing_state === "known"
+          ? "подтверждена"
+          : value.processing_state === "stale"
+            ? "сигнал устарел"
+            : "неизвестна"}
+        . Наблюдение:{" "}
+        {value.measured_at ? date(value.measured_at) : "неизвестно"}.
+      </span>
+      <span>
+        {" "}
+        Результаты: {JSON.stringify(value.totals)}. Ошибки:{" "}
+        {JSON.stringify(value.errors)}. За {value.interval_seconds} с:{" "}
+        {JSON.stringify(value.interval_results)}.
+      </span>
+    </div>
+  );
+}
 export function NormalizersPage() {
   const { api, session } = useStores();
   const service = useMemo(() => new NormalizersApi(api), [api]);
@@ -25,6 +78,16 @@ export function NormalizersPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState("");
+  const [userTemplates, setUserTemplates] = useState<UserNormalizerTemplate[]>(
+    [],
+  );
+  const [templateOffset, setTemplateOffset] = useState(0);
+  const [templateTotal, setTemplateTotal] = useState(0);
+  const [templateReload, setTemplateReload] = useState(0);
+  const [templateError, setTemplateError] = useState<unknown>(null);
+  const [templatePending, setTemplatePending] = useState("");
+  const [templateConfirm, setTemplateConfirm] =
+    useState<UserNormalizerTemplate | null>(null);
   const [errorVisible, setErrorVisible] = useState(true);
   const [help, setHelp] = useState(false);
   const [expanded, setExpanded] = useState<string[]>([]);
@@ -45,6 +108,21 @@ export function NormalizersPage() {
   const [listStale, setListStale] = useState(false);
   const canWrite = session.has("normalizers.write");
   const canSources = session.has("sources.read");
+  useEffect(() => {
+    const controller = new AbortController();
+    service
+      .templates(templateOffset, controller.signal)
+      .then((page) => {
+        if (controller.signal.aborted) return;
+        setUserTemplates(page.items);
+        setTemplateTotal(page.total);
+        setTemplateError(null);
+      })
+      .catch((reason) => {
+        if (!controller.signal.aborted) setTemplateError(reason);
+      });
+    return () => controller.abort();
+  }, [service, templateOffset, templateReload, session.version]);
   const actorLabel = (id: string | null, role: "Автор" | "Изменил") => {
     if (!id) return `${role}: неизвестно`;
     const user = session.data?.user;
@@ -140,7 +218,7 @@ export function NormalizersPage() {
     setDeleteError(null);
     setVerificationError(null);
     setNotice(
-      "Нормализатор удалён. Связанные источники выключены и отвязаны; история сохранена.",
+      "Нормализатор удалён. Сохранённые события и источники не изменились.",
     );
     setListStale(true);
     setItems((current) => current.filter((item) => item.id !== id));
@@ -258,6 +336,7 @@ export function NormalizersPage() {
                   setConfirm(item);
                   setDeleteError(null);
                   setNeedsRefresh(false);
+                  if (canSources) void loadSources(item.id);
                 }}
               >
                 Удалить
@@ -331,6 +410,9 @@ export function NormalizersPage() {
             />
           </div>
         </div>
+        <p className={styles.tableHint}>
+          Таблица прокручивается по горизонтали: справа есть действия.
+        </p>
         <div className={styles.table}>
           <Table
             rowKey="id"
@@ -382,13 +464,24 @@ export function NormalizersPage() {
                       {visibleSources[item.id] && (
                         <>
                           <strong>
-                            Связанные Kafka-источники:{" "}
+                            Связанные собственные источники:{" "}
                             {visibleSources[item.id].total}
                           </strong>
                           {visibleSources[item.id].items.map((source) => (
                             <div key={source.id}>
-                              {source.name} —{" "}
-                              {source.is_enabled ? "включён" : "выключен"}
+                              <Button
+                                type="link"
+                                onClick={() =>
+                                  navigate(`/sources/${source.id}`)
+                                }
+                              >
+                                {source.name}
+                              </Button>{" "}
+                              — {source.is_enabled ? "включён" : "выключен"}
+                              <NormalizerSourceState
+                                normalizerId={item.id}
+                                sourceId={source.id}
+                              />
                             </div>
                           ))}
                           {visibleSources[item.id].items.length <
@@ -426,6 +519,97 @@ export function NormalizersPage() {
           />
         </div>
       </section>
+      <section className={styles.panel} aria-label="Пользовательские шаблоны">
+        <h2>Пользовательские шаблоны</h2>
+        {!!templateError && (
+          <AppRequestError
+            error={templateError}
+            onRetry={() => setTemplateReload((value) => value + 1)}
+          />
+        )}
+        <p className={styles.tableHint}>
+          Таблица прокручивается по горизонтали: справа есть действия.
+        </p>
+        <div className={styles.table}>
+          <Table
+            rowKey="id"
+            dataSource={userTemplates}
+            pagination={false}
+            scroll={{ x: 600 }}
+            locale={{ emptyText: "Сохранённых шаблонов нет" }}
+            columns={[
+              { title: "Название", dataIndex: "name" },
+              {
+                title: "Описание",
+                dataIndex: "description",
+                render: (value: string | null) => value || "Без описания",
+              },
+              { title: "Создан", dataIndex: "created_at", render: date },
+              {
+                title: "Действия",
+                render: (_: unknown, item: UserNormalizerTemplate) => (
+                  <div className={styles.actions}>
+                    {canWrite && (
+                      <Button
+                        onClick={() =>
+                          navigate(`/normalizers/new?template=${item.id}`)
+                        }
+                      >
+                        Создать на основе
+                      </Button>
+                    )}
+                    {canWrite && (
+                      <Button
+                        danger
+                        loading={templatePending === item.id}
+                        onClick={() => {
+                          setTemplateError(null);
+                          setTemplateConfirm(item);
+                        }}
+                      >
+                        Удалить
+                      </Button>
+                    )}
+                  </div>
+                ),
+              },
+            ]}
+          />
+        </div>
+        <Pagination
+          current={Math.floor(templateOffset / 50) + 1}
+          pageSize={50}
+          total={templateTotal}
+          showSizeChanger={false}
+          onChange={(page) => setTemplateOffset((page - 1) * 50)}
+        />
+      </section>
+      <ConfirmationDialog
+        open={!!templateConfirm}
+        pending={!!templatePending}
+        title="Удалить шаблон?"
+        message={`Шаблон «${templateConfirm?.name || ""}» будет удалён. Существующие правила не изменятся.`}
+        confirmText="Удалить"
+        danger
+        onCancel={() => setTemplateConfirm(null)}
+        onConfirm={() => {
+          if (!templateConfirm || templatePending) return;
+          const item = templateConfirm;
+          setTemplatePending(item.id);
+          setTemplateError(null);
+          void service
+            .removeTemplate(item.id)
+            .then(() => {
+              setTemplateConfirm(null);
+              setNotice(`Шаблон «${item.name}» удалён.`);
+              setTemplateReload((value) => value + 1);
+            })
+            .catch((reason) => setTemplateError(reason))
+            .finally(() => setTemplatePending(""));
+        }}
+      >
+        {!!templateError && <AppRequestError error={templateError} />}
+      </ConfirmationDialog>
       <Modal
         open={help}
         title="О нормализаторах"
@@ -440,21 +624,34 @@ export function NormalizersPage() {
         </p>
         <p>
           Изменение назначенного правила затрагивает только будущие сообщения.
-          Удаление выключает и отвязывает связанные источники, но не удаляет
-          сохранённые события.
+          Перед изменением или удалением назначенного правила остановите
+          источник, дождитесь дренирования и отвяжите правило в его карточке.
+          Сохранённые события остаются.
         </p>
       </Modal>
       <ConfirmationDialog
         open={!!confirm}
         pending={pending || verifying}
-        confirmDisabled={needsRefresh}
+        confirmDisabled={
+          needsRefresh ||
+          (!!confirm &&
+            canSources &&
+            (!visibleSources[confirm.id] ||
+              visibleSources[confirm.id].total > 0))
+        }
         title="Удалить нормализатор?"
-        message={`«${confirm?.name || ""}» будет удалён. Связанные Kafka-источники выключатся и потеряют назначение. Сохранённые события останутся. ${canSources ? (visibleSources[confirm?.id || ""] ? `Сейчас найдено связей: ${visibleSources[confirm?.id || ""].total}.` : "Связи ещё не загружены; их число неизвестно.") : "Нет права просмотра связей; они могут существовать."}`}
+        message={`«${confirm?.name || ""}» будет удалён, если он не назначен источнику. Сохранённые события останутся. ${canSources ? (visibleSources[confirm?.id || ""] ? `Сейчас найдено связей: ${visibleSources[confirm?.id || ""].total}. Для удаления сначала остановите, дренируйте и отвяжите все связанные источники.` : "Связи ещё не загружены; дождитесь проверки.") : "Нет права просмотра связей; они могут существовать. Сервер не разрешит удаление назначенного правила."}`}
         confirmText="Удалить"
         danger
         onCancel={() => setConfirm(null)}
         onConfirm={() => void remove()}
       >
+        {!!confirm && !!visibleSourcesError[confirm.id] && (
+          <AppRequestError
+            error={visibleSourcesError[confirm.id]}
+            onRetry={() => void loadSources(confirm.id)}
+          />
+        )}
         {!!deleteError && <AppRequestError error={deleteError} />}
         {!!verificationError && <AppRequestError error={verificationError} />}
         {needsRefresh && (

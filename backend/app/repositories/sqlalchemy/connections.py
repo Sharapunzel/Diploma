@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from collections.abc import Mapping
 from datetime import datetime
 from uuid import UUID
@@ -9,6 +11,7 @@ from ...models import (
     FluentBitAgent,
     FluentBitAgentTopic,
     KafkaConnection,
+    KafkaProvisioningOperation,
     ManagedInput,
     ProcessedKafkaRecord,
     Source,
@@ -37,7 +40,9 @@ class SqlAlchemyKafkaConnectionRepository:
                 )
             )
         total = self.session.scalar(select(func.count()).select_from(statement.subquery())) or 0
-        statement = statement.order_by(KafkaConnection.name, KafkaConnection.id).limit(limit).offset(offset)
+        statement = (
+            statement.order_by(KafkaConnection.name, KafkaConnection.id).limit(limit).offset(offset)
+        )
         return list(self.session.scalars(statement)), total
 
     def find_by_id(self, connection_id: UUID) -> KafkaConnection | None:
@@ -45,32 +50,48 @@ class SqlAlchemyKafkaConnectionRepository:
 
     def find_by_id_for_update(self, connection_id: UUID) -> KafkaConnection | None:
         statement = (
-            select(KafkaConnection).where(KafkaConnection.id == connection_id)
-            .with_for_update().execution_options(populate_existing=True)
+            select(KafkaConnection)
+            .where(KafkaConnection.id == connection_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         return self.session.scalar(statement)
 
     def has_enabled_sources(self, connection_id: UUID) -> bool:
         return bool(
             self.session.scalar(
-            select(Source.id).where(Source.connection_id == connection_id, Source.is_enabled.is_(True)).limit(1)
+                select(Source.id)
+                .where(Source.connection_id == connection_id, Source.is_enabled.is_(True))
+                .limit(1)
             )
         )
 
     def has_sources(self, connection_id: UUID) -> bool:
-        return bool(self.session.scalar(
-            select(Source.id).where(Source.connection_id == connection_id).limit(1)
-        ))
+        return bool(
+            self.session.scalar(
+                select(Source.id)
+                .where(Source.connection_id == connection_id, Source.is_archived.is_(False))
+                .limit(1)
+            )
+        )
 
     def has_agent_assignments(self, connection_id: UUID) -> bool:
-        if self.session.scalar(select(FluentBitAgent.id).where(
-            FluentBitAgent.connection_id == connection_id,
-            FluentBitAgent.state != "revoked",
-        ).limit(1)):
+        if self.session.scalar(
+            select(FluentBitAgent.id)
+            .where(
+                FluentBitAgent.connection_id == connection_id,
+                FluentBitAgent.state != "revoked",
+            )
+            .limit(1)
+        ):
             return True
-        return bool(self.session.scalar(select(FluentBitAgentTopic.id).where(
-            FluentBitAgentTopic.connection_id == connection_id
-        ).limit(1)))
+        return bool(
+            self.session.scalar(
+                select(FluentBitAgentTopic.id)
+                .where(FluentBitAgentTopic.connection_id == connection_id)
+                .limit(1)
+            )
+        )
 
     def add(self, connection: KafkaConnection) -> KafkaConnection:
         self.session.add(connection)
@@ -91,7 +112,9 @@ class SqlAlchemyKafkaConnectionRepository:
         )
         return {topic_name: topic_id for topic_name, topic_id in rows}
 
-    def update(self, connection: KafkaConnection, values: Mapping[str, object], at: datetime) -> None:
+    def update(
+        self, connection: KafkaConnection, values: Mapping[str, object], at: datetime
+    ) -> None:
         for key, value in values.items():
             setattr(connection, key, value)
         connection.updated_at = at
@@ -113,7 +136,9 @@ class SqlAlchemySourceRepository:
         limit: int,
         offset: int,
     ) -> tuple[list[Source], int]:
-        statement = select(Source).where(Source.source_type == "kafka")
+        statement = select(Source).where(
+            Source.source_type == "kafka", Source.is_archived.is_(False)
+        )
         conditions = []
         if query:
             pattern = _like(query)
@@ -140,8 +165,10 @@ class SqlAlchemySourceRepository:
 
     def find_by_id_for_update(self, source_id: UUID) -> Source | None:
         statement = (
-            select(Source).where(Source.id == source_id)
-            .with_for_update().execution_options(populate_existing=True)
+            select(Source)
+            .where(Source.id == source_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         return self.session.scalar(statement)
 
@@ -149,11 +176,14 @@ class SqlAlchemySourceRepository:
         self, connection_id: UUID, topic_name: str
     ) -> Source | None:
         return self.session.scalar(
-            select(Source).where(
+            select(Source)
+            .where(
                 Source.connection_id == connection_id,
                 Source.topic_name == topic_name,
                 Source.is_archived.is_(False),
-            ).with_for_update().execution_options(populate_existing=True)
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
 
     def archive_recreated(self, source_id: UUID, old_id: str, new_id: str) -> bool:
@@ -191,17 +221,53 @@ class SqlAlchemySourceRepository:
         )
 
     def has_agent_assignment(self, source_id: UUID) -> bool:
-        return bool(self.session.scalar(select(FluentBitAgentTopic.id).where(
-            FluentBitAgentTopic.source_id == source_id
-        ).limit(1)))
+        return self.agent_assignment(source_id) is not None
+
+    def agent_assignment(self, source_id: UUID) -> FluentBitAgentTopic | None:
+        return self.session.scalar(
+            select(FluentBitAgentTopic).where(FluentBitAgentTopic.source_id == source_id).limit(1)
+        )
+
+    def assigned_source_ids(self, source_ids: list[UUID]) -> set[UUID]:
+        if not source_ids:
+            return set()
+        return set(
+            self.session.scalars(
+                select(FluentBitAgentTopic.source_id).where(
+                    FluentBitAgentTopic.source_id.in_(source_ids)
+                )
+            )
+        )
+
+    def latest_removal_operation(self, topic_id: UUID) -> KafkaProvisioningOperation | None:
+        return self.session.scalar(
+            select(KafkaProvisioningOperation)
+            .where(
+                KafkaProvisioningOperation.kind == "remove_topic",
+                KafkaProvisioningOperation.payload["topic_id"].astext == str(topic_id),
+            )
+            .order_by(KafkaProvisioningOperation.created_at.desc())
+            .limit(1)
+        )
+
+    def removal_operation(self, operation_id: UUID) -> KafkaProvisioningOperation | None:
+        return self.session.get(KafkaProvisioningOperation, operation_id)
 
     def managed_input_id(self, source_id: UUID) -> UUID | None:
-        return self.session.scalar(select(ManagedInput.id).where(
-            ManagedInput.source_id == source_id).limit(1))
+        return self.session.scalar(
+            select(ManagedInput.id).where(ManagedInput.source_id == source_id).limit(1)
+        )
 
     def normalizer_in_use(self, normalizer_id: UUID, except_source_id: UUID) -> bool:
-        return self.session.scalar(select(Source.id).where(
-            Source.normalizer_id == normalizer_id,
-            Source.id != except_source_id,
-            Source.is_archived.is_(False),
-        ).limit(1)) is not None
+        return (
+            self.session.scalar(
+                select(Source.id)
+                .where(
+                    Source.normalizer_id == normalizer_id,
+                    Source.id != except_source_id,
+                    Source.is_archived.is_(False),
+                )
+                .limit(1)
+            )
+            is not None
+        )

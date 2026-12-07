@@ -15,6 +15,7 @@ from ....schemas.connections import (
     KafkaConnectionPage,
     KafkaConnectionPatch,
     KafkaTestResponse,
+    LegacyRemovalRiskDecision,
     SourceCreate,
     SourceDTO,
     SourceNormalizerUpdate,
@@ -38,8 +39,7 @@ ERRORS = {
 }
 
 
-@router.get("/sources/{source_id}/debug-snapshot", response_model=SourceSnapshot,
-            responses=ERRORS)
+@router.get("/sources/{source_id}/debug-snapshot", response_model=SourceSnapshot, responses=ERRORS)
 def source_debug_snapshot(
     source_id: UUID,
     response: Response,
@@ -62,7 +62,9 @@ def list_connections(
     return KafkaConnectionPage(items=items, total=total, limit=limit, offset=offset)
 
 
-@router.get("/kafka-connections/{connection_id}", response_model=KafkaConnectionDTO, responses=ERRORS)
+@router.get(
+    "/kafka-connections/{connection_id}", response_model=KafkaConnectionDTO, responses=ERRORS
+)
 def get_connection(
     connection_id: UUID,
     service: KafkaConnectionService = Depends(get_connection_service),
@@ -71,7 +73,9 @@ def get_connection(
     return service.get(connection_id)
 
 
-@router.post("/kafka-connections", response_model=KafkaConnectionDTO, status_code=201, responses=ERRORS)
+@router.post(
+    "/kafka-connections", response_model=KafkaConnectionDTO, status_code=201, responses=ERRORS
+)
 def create_connection(
     data: KafkaConnectionCreate,
     service: KafkaConnectionService = Depends(get_connection_service),
@@ -80,7 +84,9 @@ def create_connection(
     return service.create(data)
 
 
-@router.patch("/kafka-connections/{connection_id}", response_model=KafkaConnectionDTO, responses=ERRORS)
+@router.patch(
+    "/kafka-connections/{connection_id}", response_model=KafkaConnectionDTO, responses=ERRORS
+)
 def update_connection(
     connection_id: UUID,
     data: KafkaConnectionPatch,
@@ -100,7 +106,9 @@ def delete_connection(
     return Response(status_code=204)
 
 
-@router.post("/kafka-connections/{connection_id}/test", response_model=KafkaTestResponse, responses=ERRORS)
+@router.post(
+    "/kafka-connections/{connection_id}/test", response_model=KafkaTestResponse, responses=ERRORS
+)
 def test_connection(
     connection_id: UUID,
     service: KafkaConnectionService = Depends(get_connection_service),
@@ -135,6 +143,20 @@ def list_sources(
     return SourcePage(items=items, total=total, limit=limit, offset=offset)
 
 
+@router.get("/sources/legacy-links", responses=ERRORS)
+def legacy_source_links(
+    source_id: list[UUID] = Query(..., max_length=20),
+    service: SourceService = Depends(get_source_service),
+    _: object = Depends(require_permission("sources.read")),
+):
+    assigned = service.legacy_assignments(source_id)
+    managed = service.legacy_managed_ids(source_id)
+    return [
+        {"source_id": str(value), "assigned": value in assigned, "managed": value in managed}
+        for value in source_id
+    ]
+
+
 @router.get("/sources/{source_id}", response_model=SourceDTO, responses=ERRORS)
 def get_source(
     source_id: UUID,
@@ -163,14 +185,29 @@ def update_source(
     return service.update(source_id, data)
 
 
-@router.delete("/sources/{source_id}", status_code=204, responses=ERRORS)
+@router.delete("/sources/{source_id}", response_model=SourceDTO, status_code=202, responses=ERRORS)
 def delete_source(
     source_id: UUID,
     service: SourceService = Depends(get_source_service),
     _: object = Depends(require_permission("sources.write")),
 ):
-    service.delete(source_id)
-    return Response(status_code=204)
+    return service.delete(source_id)
+
+
+@router.post(
+    "/sources/{source_id}/accept-unproven-removal",
+    response_model=SourceDTO,
+    responses=ERRORS,
+)
+def accept_unproven_removal(
+    source_id: UUID,
+    data: LegacyRemovalRiskDecision,
+    service: SourceService = Depends(get_source_service),
+    principal=Depends(require_permission("sources.write")),
+):
+    return service.accept_unproven_removal(
+        source_id, principal[1].id, data.observed_removal_unknown_checked_at
+    )
 
 
 @router.put("/sources/{source_id}/normalizer", response_model=SourceDTO, responses=ERRORS)

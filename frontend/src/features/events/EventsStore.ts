@@ -160,6 +160,38 @@ export class EventsStore {
     }
   }
 
+  async openSource(sourceId: string) {
+    this.linkedSourceController?.abort();
+    const controller = new AbortController();
+    this.linkedSourceController = controller;
+    this.linkedSourceError = null;
+    this.loadingLinkedSource = true;
+    try {
+      let source;
+      try {
+        source = await this.api.localSource(sourceId, controller.signal);
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 404) throw error;
+        source = await this.api.externalSource(sourceId, controller.signal);
+      }
+      if (this.disposed || controller.signal.aborted) return;
+      if (source.id.toLowerCase() !== sourceId.toLowerCase())
+        throw new ApiError(200, "invalid_response");
+      runInAction(() => this.appendSources([source]));
+      await this.select(source.id);
+    } catch (error) {
+      if (!controller.signal.aborted)
+        runInAction(() => {
+          this.linkedSourceError = error;
+        });
+    } finally {
+      if (!controller.signal.aborted)
+        runInAction(() => {
+          this.loadingLinkedSource = false;
+        });
+    }
+  }
+
   async select(id: string | null, range?: Pick<FindingLink, "from" | "to">) {
     if (this.disposed) return;
     this.generation++;

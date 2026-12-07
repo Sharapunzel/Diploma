@@ -38,10 +38,16 @@ export const AppLayout = observer(({ children }: { children: ReactNode }) => {
         ? location.pathname === "/detectors/new"
           ? "Новый детектор"
           : "Карточка детектора"
-        : location.pathname === homePage.path
-          ? homePage.label
-          : (pages.find((page) => page.path === location.pathname)?.label ??
-            "Страница не найдена");
+        : location.pathname.startsWith("/agents/")
+          ? "Карточка агента"
+          : location.pathname.startsWith("/sources/")
+            ? "Карточка источника"
+            : location.pathname === "/external-connections"
+              ? "Внешние подключения"
+              : location.pathname === homePage.path
+                ? homePage.label
+                : (pages.find((page) => page.path === location.pathname)
+                    ?.label ?? "Страница не найдена");
 
   useEffect(() => {
     layout.setMobileOpen(false);

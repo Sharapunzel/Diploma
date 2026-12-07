@@ -64,6 +64,7 @@ describe("ConnectionsStore", () => {
       username: "reader",
       has_password: true,
       has_ca: false,
+      ca_pending: false,
       created_at: "",
       updated_at: "",
     };

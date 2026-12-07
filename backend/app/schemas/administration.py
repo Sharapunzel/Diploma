@@ -269,3 +269,29 @@ class NormalizerPage(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class NormalizerTemplateCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=200)
+    description: str | None = None
+    rule: RuleV1
+    _name = field_validator("name")(trimmed)
+
+
+class NormalizerTemplateDTO(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: UUID
+    name: str
+    description: str | None
+    rule: dict[str, Any]
+    created_by_user_id: UUID | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class NormalizerTemplatePage(BaseModel):
+    items: list[NormalizerTemplateDTO]
+    total: int
+    limit: int
+    offset: int

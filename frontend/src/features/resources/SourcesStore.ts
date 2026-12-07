@@ -81,7 +81,9 @@ export class SourcesStore {
     const operations: Promise<void>[] = [];
     if (canReadConnections) {
       const kafkaIds = new Set(
-        kafkaSources.map((source) => source.connection_id),
+        kafkaSources
+          .map((source) => source.connection_id)
+          .filter((id): id is string => id !== null),
       );
       const externalIds = new Set(
         externalSources.map((source) => source.external_connection_id),

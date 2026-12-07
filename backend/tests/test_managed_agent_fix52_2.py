@@ -141,12 +141,11 @@ def test_stop_all_tracks_active_and_activating_inputs_until_agent_reports(
         assert set(result["source_ids"]) == {first_source_id, source.id}
         assert result["status"] == "stopping"
         assert service.stop_agent(agent_id)["status"] == "stopping"
-        assert service.revoke_agent(agent_id)["status"] == "stopping"
         stop_all = session.scalar(select(ManagedCommand).where(
             ManagedCommand.agent_id == agent_id,
             ManagedCommand.kind == "stop_all_sources"))
         assert stop_all.revision == activating.revision + 1
-        assert stop_all.payload["revoke_after_stop"] is True
+        assert stop_all.payload["revoke_after_stop"] is False
         assert session.get(ManagedAgent, agent_id).revoked_at is None
         service.report(service.authenticate(agent_id, secret["control_secret"]), {
             "report_seq": 1, "command_id": str(activating.id),
@@ -162,7 +161,7 @@ def test_stop_all_tracks_active_and_activating_inputs_until_agent_reports(
         assert second.state == "draining"
         assert service.stop_agent(agent_id)["status"] == "draining"
         assert session.get(ManagedAgent, agent_id).revoked_at is None
-        assert session.get(ManagedAgent, agent_id).revoke_pending
+        assert not session.get(ManagedAgent, agent_id).revoke_pending
 
 
 def test_source_description_and_normalizer_change_only_after_pause(
@@ -209,149 +208,53 @@ def test_source_description_and_normalizer_change_only_after_pause(
         assert session.get(Normalizer, original_id) is not None
 
 
-def test_revoke_waits_for_uncertain_delivery_to_drain(
-    isolated_migration_database, monkeypatch,
+def test_revoke_with_uncertain_delivery_keeps_risk_visible(
+    isolated_migration_database,
 ):
     _, database = isolated_migration_database
-    agent_id, secret, input_id, source_id, normalizer_id = _source(database)
+    agent_id, secret, input_id, source_id, _ = _source(database)
     batch = _batch(agent_id, input_id, source_id)
 
-    class Producer:
-        attempts = 0
-
+    class UnknownProducer:
         def publish(self, *_args):
-            self.attempts += 1
-            if self.attempts == 1:
-                return False
-            with database.session_factory() as session:
-                source = session.get(Source, source_id)
-                now = datetime.now(UTC)
-                processed = ProcessedKafkaRecord(
-                    connection_id=source.connection_id,
-                    connection_identity=source.connection_id,
-                    kafka_topic_identity=source.kafka_topic_identity,
-                    source_id=source_id, normalizer_id=normalizer_id,
-                    kafka_topic=source.topic_name, kafka_partition=0, kafka_offset=0,
-                    result_status="complete", backend_received_at=now,
-                    backend_processed_at=now)
-                session.add(processed)
-                session.flush()
-                session.add(AgentDelivery(
-                    agent_id=agent_id, source_id=source_id,
-                    delivery_id=batch.records[0].delivery_id,
-                    processed_record_id=processed.id, result_status="complete"))
-                session.commit()
-            return True
+            return False
 
-    class Consumer:
-        def __init__(self, _options):
-            pass
-
-        def list_topics(self, *, topic, timeout):
-            return SimpleNamespace(topics={topic: SimpleNamespace(
-                error=None, partitions={0: object()})})
-
-        def get_watermark_offsets(self, _partition, *, timeout):
-            return 0, 1
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr("confluent_kafka.Consumer", Consumer)
-
-    class Metadata:
-        def metadata_for_topic(self, *_args):
-            return SimpleNamespace(
-                topics=(SimpleNamespace(identity="synthetic-topic-identity"),),
-                cluster_identity="synthetic-cluster")
-
-    ingest = AgentIngestService(database, Producer())
-    drain = ManagedDrainSupervisor(
-        database, Metadata(), SimpleNamespace(client_options=lambda _bootstrap: {}))
+    ingest = AgentIngestService(database, UnknownProducer())
     with pytest.raises(HTTPException) as error:
         ingest.publish(batch)
     assert error.value.status_code == 503
     with database.session_factory() as session:
         service = ManagedAgentService(SqlAlchemyManagedAgentRepository(session))
-        assert service.revoke_agent(agent_id)["status"] == "stopping"
-        command = session.scalar(select(ManagedCommand).where(
+        assert service.revoke_agent(agent_id)["status"] == "revoked"
+        assert session.get(ManagedInput, input_id).state == "active"
+        assert session.get(ManagedAgent, agent_id).revoked_at is not None
+        assert session.get(ManagedIngestUncertain, (
+            input_id, batch.records[0].delivery_id)) is not None
+        assert not session.scalar(select(ManagedCommand).where(
             ManagedCommand.agent_id == agent_id,
             ManagedCommand.kind == "stop_all_sources"))
-        service.report(service.authenticate(agent_id, secret["control_secret"]), {
-            "report_seq": 1, "command_id": str(command.id),
-            "status": "applied", "revision": command.revision, "outcome": {},
-        })
-        assert session.get(ManagedAgent, agent_id).revoked_at is None
-        assert session.get(ManagedInput, input_id).state == "draining"
-        assert session.get(ManagedAgent, agent_id).revoke_pending
-    assert not drain.reconcile_one()
-    with database.session_factory() as session:
-        assert session.get(ManagedAgent, agent_id).revoked_at is None
-    ingest.authenticate(agent_id, secret["ingest_secret"])
-    assert ingest.publish(batch)["confirmed_records"] == 1
-    assert drain.reconcile_one()
-    with database.session_factory() as session:
-        assert session.get(ManagedInput, input_id).state == "paused"
-        assert session.get(ManagedAgent, agent_id).revoked_at is not None
-        assert not session.get(ManagedAgent, agent_id).revoke_pending
+        with pytest.raises(DomainError):
+            service.authenticate(agent_id, secret["control_secret"])
+    with pytest.raises(HTTPException) as denied:
+        ingest.publish(batch)
+    assert denied.value.status_code == 401
     ingest.workers.shutdown(wait=True)
 
 
-def test_revoke_waits_for_queued_stop_all_after_individual_drain(
-    isolated_migration_database, monkeypatch,
+def test_revoke_during_individual_stop_does_not_claim_pause(
+    isolated_migration_database,
 ):
     _, database = isolated_migration_database
     agent_id, secret, input_id, _, _ = _source(database)
-
-    class Consumer:
-        def __init__(self, _options):
-            pass
-
-        def list_topics(self, *, topic, timeout):
-            return SimpleNamespace(topics={topic: SimpleNamespace(
-                error=None, partitions={0: object()})})
-
-        def get_watermark_offsets(self, _partition, *, timeout):
-            return 0, 0
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr("confluent_kafka.Consumer", Consumer)
-
-    class Metadata:
-        def metadata_for_topic(self, *_args):
-            return SimpleNamespace(
-                topics=(SimpleNamespace(identity="synthetic-topic-identity"),),
-                cluster_identity="synthetic-cluster")
-
     with database.session_factory() as session:
         service = ManagedAgentService(SqlAlchemyManagedAgentRepository(session))
         service.stop_input(input_id)
-        stop_source = session.scalar(select(ManagedCommand).where(
-            ManagedCommand.agent_id == agent_id,
-            ManagedCommand.kind == "stop_source"))
-        assert service.revoke_agent(agent_id)["status"] == "stopping"
-        stop_all = session.scalar(select(ManagedCommand).where(
-            ManagedCommand.agent_id == agent_id,
-            ManagedCommand.kind == "stop_all_sources"))
-        service.report(service.authenticate(agent_id, secret["control_secret"]), {
-            "report_seq": 1, "command_id": str(stop_source.id),
-            "status": "applied", "revision": stop_source.revision, "outcome": {},
-        })
-        assert session.get(ManagedInput, input_id).state == "draining"
-    drain = ManagedDrainSupervisor(
-        database, Metadata(), SimpleNamespace(client_options=lambda _bootstrap: {}))
-    assert drain.reconcile_one()
-    with database.session_factory() as session:
-        service = ManagedAgentService(SqlAlchemyManagedAgentRepository(session))
-        assert session.get(ManagedInput, input_id).state == "paused"
-        assert session.get(ManagedAgent, agent_id).revoked_at is None
-        service.report(service.authenticate(agent_id, secret["control_secret"]), {
-            "report_seq": 2, "command_id": str(stop_all.id),
-            "status": "applied", "revision": stop_all.revision, "outcome": {},
-        })
-        assert session.get(ManagedAgent, agent_id).revoked_at is not None
+        assert session.get(ManagedInput, input_id).state == "stopping"
+        assert service.revoke_agent(agent_id)["status"] == "revoked"
+        assert session.get(ManagedInput, input_id).state == "stopping"
+        assert service.revoke_agent(agent_id)["status"] == "revoked"
+        with pytest.raises(DomainError):
+            service.authenticate(agent_id, secret["control_secret"])
 
 
 def test_delayed_publish_report_and_drain_have_one_durable_boundary(

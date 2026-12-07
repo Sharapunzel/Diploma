@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from confluent_kafka import KafkaError, KafkaException
 
 from scripts import agent_test_profiles as profiles
 
@@ -234,3 +235,71 @@ def test_owned_new_dangling_image_still_refuses_attached_container(monkeypatch):
     with pytest.raises(RuntimeError, match="still attached"):
         profiles.remove_new_images({"images": []}, {}, project, "smoke-development")
     assert len(calls) == 2
+
+
+def test_host_kafka_metadata_waits_only_for_a_transient_published_listener(monkeypatch):
+    calls = []
+    ready = SimpleNamespace(cluster_id="isolated")
+
+    class Client:
+        def __init__(self, options):
+            assert options == {"bootstrap.servers": "127.0.0.1:31073"}
+
+        def list_topics(self, timeout):
+            assert timeout == 15
+            calls.append("read")
+            if len(calls) == 1:
+                raise KafkaException(KafkaError(KafkaError._TRANSPORT, "listener not ready"))
+            return ready
+
+    monkeypatch.setattr(profiles, "AdminClient", Client)
+    monkeypatch.setattr(profiles.time, "sleep", lambda seconds: calls.append(("sleep", seconds)))
+    assert profiles.host_kafka_metadata({"bootstrap.servers": "127.0.0.1:31073"}) is ready
+    assert calls == ["read", ("sleep", 2), "read"]
+
+
+def test_host_kafka_metadata_does_not_retry_authentication_failure(monkeypatch):
+    calls = []
+
+    class Client:
+        def __init__(self, _options):
+            calls.append("create")
+
+        def list_topics(self, timeout):
+            assert timeout == 15
+            raise KafkaException(KafkaError(KafkaError._AUTHENTICATION, "denied"))
+
+    monkeypatch.setattr(profiles, "AdminClient", Client)
+    monkeypatch.setattr(profiles.time, "sleep", lambda _seconds: pytest.fail("must not retry"))
+    with pytest.raises(KafkaException):
+        profiles.host_kafka_metadata({"bootstrap.servers": "127.0.0.1:31073"})
+    assert calls == ["create"]
+
+
+@pytest.mark.parametrize("port_bindings", [{}, {"9094/tcp": [{"HostIp": "127.0.0.1", "HostPort": "31073"}]}])
+def test_private_kafka_metadata_requires_no_host_port_and_same_api_cluster(monkeypatch, port_bindings):
+    calls = []
+
+    def command(args, **_kwargs):
+        calls.append(args)
+        if args == ["compose", "ps", "-q", "kafka"]:
+            return "isolated-kafka"
+        if args == ["docker", "inspect", "isolated-kafka"]:
+            return json.dumps([{"HostConfig": {"PortBindings": port_bindings}}])
+        if any(part.endswith("/kafka-cluster.sh") for part in args):
+            return "Cluster ID: isolated-cluster"
+        if args[:5] == ["compose", "exec", "-T", "api", "python"]:
+            return "isolated-cluster"
+        if any(part.endswith("/kafka-topics.sh") for part in args):
+            return "__consumer_offsets\nlocal-topic"
+        raise AssertionError(args)
+
+    monkeypatch.setattr(profiles, "command", command)
+    if port_bindings:
+        with pytest.raises(RuntimeError, match="publishes a host port"):
+            profiles.verify_private_kafka_metadata(["compose"], {})
+        assert len(calls) == 2
+    else:
+        profiles.verify_private_kafka_metadata(["compose"], {})
+        assert profiles.private_kafka_topics(["compose"], {}) == {"__consumer_offsets", "local-topic"}
+        assert any("api" in call for call in calls)

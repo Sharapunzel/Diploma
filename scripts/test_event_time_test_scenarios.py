@@ -96,11 +96,12 @@ def test_archive_readiness_does_not_mistake_not_ready_unknown_or_wrong_clear_for
 
 def test_fresh_model_history_requires_the_latest_16_consecutive_present_complete_online_points():
     points = [{"origin": "online", "window_index": 17300 - offset, "payload_state": "present",
-        "time_basis": "event_time", "completeness": "complete"} for offset in range(17)]
+        "time_basis": "event_time", "completeness": "complete", "event_count": 1} for offset in range(17)]
     assert fresh_online_suffix(points) == points[:16]
     assert fresh_online_suffix(points[:15]) is None
     for change in ({"window_index": 17000}, {"payload_state": "cleared"},
-            {"completeness": "unknown"}, {"time_basis": "availability_at"}):
+            {"completeness": "unknown"}, {"time_basis": "availability_at"},
+            {"event_count": 0}):
         changed = [{**point, **change} if index == 8 else point for index, point in enumerate(points)]
         assert fresh_online_suffix(changed) is None
 

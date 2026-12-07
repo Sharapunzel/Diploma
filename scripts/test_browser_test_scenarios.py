@@ -40,7 +40,7 @@ def arguments(**changes):
 
 def test_mode_selection_is_explicit_and_includes_all_standard_families():
     dev = browser.validate_browser_arguments(arguments())
-    assert {"auth.spec.ts","events.spec.ts","resources.spec.ts","normalizers.spec.ts",
+    assert {"auth.spec.ts","events.spec.ts","resources.spec.ts","ingest.ui.spec.ts","normalizers.spec.ts",
             "aggregates.live.spec.ts","aggregates.ui.spec.ts","detectors.ui.spec.ts","detectors.live.spec.ts"} <= set(dev)
     for family in ("resources", "normalizers"):
         assert {p.name for p in (browser.ROOT / "frontend/browser").glob(f"{family}.*.spec.ts")} <= set(dev)
@@ -52,6 +52,11 @@ def test_mode_selection_is_explicit_and_includes_all_standard_families():
     assert "external.live.spec.ts" not in dev
     assert "deadline.spec.ts" not in dev
     assert "agents.tls.spec.ts" not in dev
+    assert "resources.policy.spec.ts" not in dev
+    assert browser.validate_browser_arguments(arguments(
+        browser_spec=["ingest.ui.spec.ts"])) == ["ingest.ui.spec.ts"]
+    assert browser.validate_browser_arguments(arguments(
+        browser_spec=["normalizers.templates.spec.ts"])) == ["normalizers.templates.spec.ts"]
 
 
 @pytest.mark.parametrize("changes", [{"browser_only":False,"browser_spec":["auth.spec.ts"]},

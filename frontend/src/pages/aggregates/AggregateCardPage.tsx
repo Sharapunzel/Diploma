@@ -216,7 +216,7 @@ export const AggregateCardPage = observer(() => {
               <dt>Источник (снимок)</dt>
               <dd>
                 {a.source_name} ·{" "}
-                {a.source_type === "kafka" ? "Kafka" : a.source_type} ·{" "}
+                {a.source_type === "kafka" ? "собственный" : "внешний"} ·{" "}
                 {a.source_id}
               </dd>
               <dt>Создал</dt>

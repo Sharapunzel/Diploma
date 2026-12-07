@@ -3486,7 +3486,9 @@ def test_kafka_connections_topics_and_source_lifecycle(client, auth_database):
     assert client.put(
         f"/api/v1/sources/{source_id}/normalizer", json={"normalizer_id": None}, headers=headers
     ).status_code == 200
-    assert client.delete(f"/api/v1/sources/{source_id}", headers=headers).status_code == 204
+    deletion = client.delete(f"/api/v1/sources/{source_id}", headers=headers)
+    assert deletion.status_code == 202
+    assert deletion.json()["removal_state"] == "draining"
 
 
 def test_diagnostics_read_access_raw_payload_boundary_and_openapi(client, auth_database):
@@ -3954,16 +3956,17 @@ def test_same_cluster_second_connection_cannot_register_source(client, auth_data
         json={"bootstrap_servers": ["third:9092"]}, headers=headers,
     )
     assert blocked.status_code == 409 and blocked.json()["code"] == "source_exists"
-    assert client.delete(f"/api/v1/sources/{first_source.json()['id']}", headers=headers).status_code == 204
+    removal = client.delete(f"/api/v1/sources/{first_source.json()['id']}", headers=headers)
+    assert removal.status_code == 202 and removal.json()["removal_state"] == "draining"
     assert client.patch(
         f"/api/v1/kafka-connections/{first['id']}",
         json={"bootstrap_servers": ["third:9092"]}, headers=headers,
-    ).status_code == 200
+    ).status_code == 409
     assert client.post(
         "/api/v1/sources",
         json={"name": "second-source", "connection_id": second["id"], "topic_name": "events"},
         headers=headers,
-    ).status_code == 201
+    ).status_code == 409
 
 
 def test_kafka_source_validation_permissions_and_safe_failures(client, auth_database):
@@ -4083,7 +4086,7 @@ def test_task4_openapi_has_no_future_ingestion_routes(client):
     assert "post" not in paths["/api/v1/parsed-logs/{log_id}"]
 
 
-def test_connection_delete_cascades_source_and_preserves_parsed_log(client, auth_database):
+def test_connection_delete_preserves_active_source_and_parsed_log(client, auth_database):
     headers = admin_headers(client, auth_database)
     fake = FakeKafkaMetadataClient()
     use_fake_kafka(client, fake)
@@ -4121,12 +4124,13 @@ def test_connection_delete_cascades_source_and_preserves_parsed_log(client, auth
         parsed_id = parsed.id
     assert client.delete(
         f"/api/v1/kafka-connections/{connection['id']}", headers=headers
-    ).status_code == 204
-    assert client.get(f"/api/v1/sources/{source['id']}").status_code == 404
+    ).status_code == 409
+    assert client.get(f"/api/v1/sources/{source['id']}").status_code == 200
     with auth_database.session_factory() as session:
         persisted = session.get(ParsedLog, parsed_id)
         assert persisted is not None
-        assert persisted.source_id is None and persisted.connection_id is None
+        assert persisted.source_id == UUID(source["id"])
+        assert persisted.connection_id == UUID(connection["id"])
 
 
 def add_parsed_log(
@@ -5164,6 +5168,74 @@ def test_external_ca_http_upload_replace_delete_and_safe_errors(client, auth_dat
         assert session.get(ExternalConnection, UUID(identity)).ca_pem == ca_two.decode()
     assert client.delete(url, headers=headers).status_code == 204
     assert not client.get(f"/api/v1/external-connections/{identity}").json()["has_ca"]
+
+
+def test_external_ca_pending_is_durable_and_blocks_dependents(client, auth_database,
+                                                               auth_settings):
+    class Metadata:
+        def indices(self, base_url, username, password, ca_pem):
+            return ["logs-2026"]
+
+    old_ca, _, _ = ca_material("Original CA")
+    new_ca, _, _ = ca_material("Replacement CA")
+    headers = external_admin(client, auth_database, auth_settings, Metadata())
+    root = "/api/v1/external-connections"
+    created = client.post(root, json={
+        "name": "pending-ca", "base_url": "https://indexer.local:9200",
+        "username": "reader", "password": "private-password", "ca_pending": True,
+    }, headers=headers)
+    assert created.status_code == 201
+    identity = created.json()["id"]
+    detail = f"{root}/{identity}"
+    ca_url = f"{detail}/ca"
+    pem_headers = {**headers, "Content-Type": "application/x-pem-file"}
+    assert created.json()["ca_pending"] and not created.json()["has_ca"]
+    assert "private-password" not in created.text
+    assert client.post(f"{detail}/test", headers=headers).json()["code"] == "external_ca_pending"
+    assert client.get(f"{detail}/indices", headers=headers).status_code == 409
+    target = {"name": "logs", "external_connection_id": identity,
+              "target_type": "index", "index_name": "logs-2026"}
+    assert client.post("/api/v1/external-sources", json=target,
+                       headers=headers).json()["code"] == "external_ca_pending"
+    assert client.put(ca_url, content=b"bad CA", headers=pem_headers).status_code == 422
+
+    client.cookies.clear()
+    assert login(client, "admin").status_code == 200
+    headers = {"X-CSRF-Token": client.get("/api/v1/auth/session").json()["csrf_token"]}
+    pem_headers = {**headers, "Content-Type": "application/x-pem-file"}
+    assert client.get(detail, headers=headers).json()["ca_pending"]
+    assert any(item["id"] == identity and item["ca_pending"]
+               for item in client.get(root, headers=headers).json()["items"])
+    assert client.put(ca_url, content=old_ca, headers=pem_headers).status_code == 204
+    assert not client.get(detail, headers=headers).json()["ca_pending"]
+    source = client.post("/api/v1/external-sources", json=target, headers=headers)
+    assert source.status_code == 201
+    source_id = source.json()["id"]
+    enabled = f"/api/v1/external-sources/{source_id}/enable"
+    assert client.post(enabled, headers=headers).json()["is_enabled"]
+
+    changed = client.patch(detail, json={
+        "base_url": "https://replacement.local:9200", "ca_pending": True,
+    }, headers=headers)
+    assert changed.status_code == 200
+    assert changed.json()["ca_pending"] and changed.json()["has_ca"]
+    assert not client.get(f"/api/v1/external-sources/{source_id}", headers=headers).json()["is_enabled"]
+    assert client.post(enabled, headers=headers).json()["code"] == "external_ca_pending"
+    assert client.put(ca_url, content=b"bad CA", headers=pem_headers).status_code == 422
+    with auth_database.session_factory() as session:
+        from app.models import ExternalConnection
+        item = session.get(ExternalConnection, UUID(identity))
+        assert item.ca_pem == old_ca.decode() and item.ca_pending
+    assert client.patch(detail, json={"ca_pending": False}, headers=headers).status_code == 422
+    assert client.put(ca_url, content=new_ca, headers=pem_headers).status_code == 204
+    assert not client.get(detail, headers=headers).json()["ca_pending"]
+    assert client.post(enabled, headers=headers).json()["is_enabled"]
+
+    assert client.patch(detail, json={"ca_pending": True}, headers=headers).status_code == 200
+    assert client.delete(ca_url, headers=headers).status_code == 204
+    final = client.get(detail, headers=headers).json()
+    assert not final["ca_pending"] and not final["has_ca"]
+    assert not client.get(f"/api/v1/external-sources/{source_id}", headers=headers).json()["is_enabled"]
 
 
 def test_external_http_target_password_connection_and_cascade(client, auth_database,

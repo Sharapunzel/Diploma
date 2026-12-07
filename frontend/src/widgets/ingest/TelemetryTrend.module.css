@@ -1,0 +1,46 @@
+.chart {
+  min-width: 0;
+  padding: 1rem;
+  border: 1px solid var(--color-border, #7776);
+  border-radius: 1rem;
+  background: var(--color-surface, transparent);
+}
+.chart h4 {
+  margin: 0 0 0.25rem;
+}
+.unit {
+  margin: 0.25rem 0 0.5rem;
+  opacity: 0.8;
+}
+.chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 150px;
+  color: var(--color-text, currentColor);
+}
+.chart svg text {
+  fill: currentColor;
+  font-size: 11px;
+}
+.slider {
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.9rem;
+}
+.slider input {
+  width: 100%;
+  accent-color: #64f86a;
+}
+.slider input:focus-visible {
+  outline: 2px solid #64f86a;
+  outline-offset: 3px;
+}
+.readout {
+  font-weight: 700;
+}
+@media (max-width: 600px) {
+  .chart svg text {
+    font-size: 21px;
+  }
+}

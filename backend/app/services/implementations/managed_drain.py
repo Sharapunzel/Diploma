@@ -15,8 +15,13 @@ SCAN_LIMIT = 32
 
 
 class ManagedDrainService:
-    def __init__(self, store: ManagedDrainStore, metadata: ConfluentKafkaMetadataClient,
-                 security: KafkaSecurityProfile, timeout: int = 5):
+    def __init__(
+        self,
+        store: ManagedDrainStore,
+        metadata: ConfluentKafkaMetadataClient,
+        security: KafkaSecurityProfile,
+        timeout: int = 5,
+    ):
         self.store = store
         self.metadata = metadata
         self.security = security
@@ -24,23 +29,36 @@ class ManagedDrainService:
         self.cursor: UUID | None = None
 
     @staticmethod
-    def _finish(unit: ManagedDrainUnit, entry, agent, source, any_gap: bool,
-                boundary: dict) -> None:
+    def _finish(
+        unit: ManagedDrainUnit,
+        entry,
+        agent,
+        source,
+        any_gap: bool,
+        boundary: dict,
+        uncertain: bool = False,
+    ) -> None:
         source.is_enabled = False
-        entry.state = "paused_with_gap" if any_gap else "paused"
-        entry.drain_warning = "retention_gap_confirmed" if any_gap else None
+        entry.state = (
+            "removed"
+            if agent.revoked_at is not None
+            else "paused_with_gap"
+            if any_gap
+            else "paused"
+        )
+        entry.drain_warning = (
+            "retention_gap_and_delivery_unknown"
+            if any_gap and uncertain
+            else "delivery_outcome_unknown"
+            if uncertain
+            else "retention_gap_confirmed"
+            if any_gap
+            else None
+        )
         entry.drain_boundary = boundary
-        if (agent.revoke_pending and not unit.has_unfinished(agent.id)
-                and not unit.has_pending_stop(agent.id)):
-            agent.revoked_at = datetime.now(UTC)
-            agent.revoke_pending = False
-            agent.control_secret_hash = None
-            agent.ingest_secret_hash = None
-            agent.pending_control_secret_hash = None
-            agent.pending_ingest_secret_hash = None
-            for managed_topic in unit.lock_agent_topics(agent.id):
-                managed_topic.state = "removing"
-        elif agent.revoked_at is not None:
+        if agent.revoked_at is not None:
+            source.is_archived = True
+            source.normalizer_id = None
             managed_topic = unit.lock_source_topic(source.id)
             if managed_topic is not None:
                 managed_topic.state = "removing"
@@ -64,19 +82,37 @@ class ManagedDrainService:
                 entry.drain_warning = "source_unavailable"
                 unit.commit()
                 return False
+            uncertain = unit.reconcile_uncertain(entry.id, agent.id, source.id)
+            if uncertain and entry.uncertain_delivery_risk_accepted_at is None:
+                entry.drain_warning = "delivery_outcome_unknown"
+                unit.commit()
+                return False
             topic = unit.topic(source.id)
             if not source.kafka_topic_identity:
                 # Admission requires a ready managed topic. This case has
                 # never opened work even if broker creation partly succeeded.
-                never_opened = (entry.first_started_at is None and not source.is_enabled
-                                and topic is not None and topic.topic_identity is None
-                                and topic.state in {"pending", "creating", "error"}
-                                and not unit.has_work_evidence(entry.id, source.id))
+                never_opened = (
+                    entry.first_started_at is None
+                    and not source.is_enabled
+                    and topic is not None
+                    and topic.topic_identity is None
+                    and topic.state in {"pending", "creating", "error"}
+                    and not unit.has_work_evidence(entry.id, source.id)
+                )
                 if never_opened:
                     source = unit.lock_source(source.id)
-                    self._finish(unit, entry, agent, source, False,
-                                 {"topic_identity": None, "partitions": {},
-                                  "observed_at": datetime.now(UTC).isoformat()})
+                    self._finish(
+                        unit,
+                        entry,
+                        agent,
+                        source,
+                        False,
+                        {
+                            "topic_identity": None,
+                            "partitions": {},
+                            "observed_at": datetime.now(UTC).isoformat(),
+                        },
+                    )
                     return True
                 entry.drain_warning = "topic_identity_unavailable"
                 unit.commit()
@@ -93,56 +129,105 @@ class ManagedDrainService:
             protocol = connection.security_protocol
             try:
                 snapshot = self.metadata.metadata_for_topic(
-                    KafkaConnectionConfig(bootstrap, protocol), topic_name, self.timeout)
-                if (not snapshot.topics or snapshot.topics[0].identity != topic_identity
-                        or snapshot.cluster_identity != cluster_identity):
+                    KafkaConnectionConfig(bootstrap, protocol), topic_name, self.timeout
+                )
+                if (
+                    not snapshot.topics
+                    or snapshot.topics[0].identity != topic_identity
+                    or snapshot.cluster_identity != cluster_identity
+                ):
                     entry.drain_warning = "topic_identity_unconfirmed"
                     unit.commit()
                     return False
-                client = Consumer({
-                    "bootstrap.servers": ",".join(bootstrap),
-                    **self.security.client_options(bootstrap),
-                    "group.id": f"diploma-source-drain-{source_id.hex}",
-                    "enable.auto.commit": False,
-                    "allow.auto.create.topics": False,
-                })
+                client = Consumer(
+                    {
+                        "bootstrap.servers": ",".join(bootstrap),
+                        **self.security.client_options(bootstrap),
+                        "group.id": f"diploma-source-drain-{source_id.hex}",
+                        "enable.auto.commit": False,
+                        "allow.auto.create.topics": False,
+                    }
+                )
                 metadata = client.list_topics(topic=topic_name, timeout=self.timeout)
                 kafka_topic = metadata.topics.get(topic_name)
                 if kafka_topic is None or kafka_topic.error is not None:
                     entry.drain_warning = "kafka_metadata_unavailable"
                     unit.commit()
                     return False
-                watermarks = {partition: client.get_watermark_offsets(
-                    TopicPartition(topic_name, partition), timeout=self.timeout)
-                    for partition in kafka_topic.partitions}
+                watermarks = {
+                    partition: client.get_watermark_offsets(
+                        TopicPartition(topic_name, partition), timeout=self.timeout
+                    )
+                    for partition in kafka_topic.partitions
+                }
+                boundary = {
+                    "topic_identity": topic_identity,
+                    "partitions": {
+                        str(partition): high for partition, (_low, high) in watermarks.items()
+                    },
+                    "observed_at": datetime.now(UTC).isoformat(),
+                }
+                if agent.revoked_at is not None and (
+                    entry.drain_boundary is None
+                    or entry.drain_boundary.get("topic_identity") != topic_identity
+                    or entry.drain_boundary.get("partitions") != boundary["partitions"]
+                ):
+                    entry.drain_boundary = boundary
+                    entry.drain_warning = "revoked_host_unknown"
+                    unit.commit()
+                    return True
                 any_gap = False
                 for partition, (low, high) in watermarks.items():
                     covered, has_gap = unit.covered(source_id, topic_identity, partition, high)
                     any_gap |= has_gap
                     if not covered:
                         entry.drain_warning = "offset_history_incomplete"
-                        LOG.warning("managed_drain_incomplete", extra={
-                            "source_id": str(source_id), "partition": partition,
-                            "low": low, "high": high,
-                        })
+                        LOG.warning(
+                            "managed_drain_incomplete",
+                            extra={
+                                "source_id": str(source_id),
+                                "partition": partition,
+                                "low": low,
+                                "high": high,
+                            },
+                        )
                         unit.commit()
                         return False
-                if unit.has_uncertain(entry.id):
-                    entry.drain_warning = "kafka_delivery_unconfirmed"
-                    unit.commit()
-                    return False
+                # Unknown deliveries may be released only after an explicit
+                # risk decision; the marker remains durable for later audit.
+                if agent.revoked_at is not None:
+                    latest_metadata = client.list_topics(topic=topic_name, timeout=self.timeout)
+                    latest_topic = latest_metadata.topics.get(topic_name)
+                    if latest_topic is None or latest_topic.error is not None:
+                        entry.drain_warning = "kafka_metadata_unavailable"
+                        unit.commit()
+                        return False
+                    latest = {
+                        str(partition): client.get_watermark_offsets(
+                            TopicPartition(topic_name, partition), timeout=self.timeout
+                        )[1]
+                        for partition in latest_topic.partitions
+                    }
+                    if latest != boundary["partitions"]:
+                        entry.drain_boundary = {
+                            **boundary,
+                            "partitions": latest,
+                            "observed_at": datetime.now(UTC).isoformat(),
+                        }
+                        entry.drain_warning = "offset_history_incomplete"
+                        unit.commit()
+                        return True
                 source = unit.lock_source(source_id)
-                self._finish(unit, entry, agent, source, any_gap,
-                             {"topic_identity": topic_identity,
-                              "partitions": {str(partition): high
-                                             for partition, (_low, high)
-                                             in watermarks.items()},
-                              "observed_at": datetime.now(UTC).isoformat()})
+                self._finish(unit, entry, agent, source, any_gap, boundary, uncertain)
                 return True
             except Exception as error:  # noqa: BLE001 -- preserve unknown drain state.
-                LOG.warning("managed_drain_retry", extra={
-                    "source_id": str(source_id), "category": type(error).__name__,
-                })
+                LOG.warning(
+                    "managed_drain_retry",
+                    extra={
+                        "source_id": str(source_id),
+                        "category": type(error).__name__,
+                    },
+                )
                 entry.drain_warning = "kafka_metadata_unavailable"
                 unit.commit()
                 return False

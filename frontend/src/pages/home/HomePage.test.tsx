@@ -56,7 +56,7 @@ it("keeps navigation available and hides forbidden inventory blocks", async () =
       external_disabled: 0,
     },
   }));
-  const processing = screen.getByRole("region", { name: "Обработка данных" });
+  const processing = screen.getByRole("region", { name: "Получение данных" });
   expect(
     within(processing)
       .getByRole("link", { name: /Источники/ })
@@ -64,9 +64,9 @@ it("keeps navigation available and hides forbidden inventory blocks", async () =
   ).toBe("/sources");
   expect(
     within(processing)
-      .getByRole("link", { name: /Диагностика/ })
+      .getByRole("link", { name: /Внешние источники/ })
       .getAttribute("href"),
-  ).toBe("/diagnostics");
+  ).toBe("/external-sources");
   expect(within(processing).queryByRole("link", { name: /Агенты/ })).toBeNull();
   expect(
     await screen.findByRole("heading", { name: "Собственные источники" }),
@@ -149,7 +149,9 @@ it("shows an empty state instead of a chart for a zero source total", async () =
     },
   }));
   expect(await screen.findByText("Источников пока нет.")).toBeDefined();
-  expect(screen.queryByRole("img")).toBeNull();
+  expect(
+    screen.queryByRole("img", { name: /включённые.*выключенные/ }),
+  ).toBeNull();
 });
 
 it("refreshes the inventory values and snapshot timestamp", async () => {
@@ -180,10 +182,10 @@ it("refreshes the inventory values and snapshot timestamp", async () => {
 it("shows navigation links allowed by each partial permission set", async () => {
   const cases: [string, string[]][] = [
     ["agents.read", ["/agents"]],
-    ["connections.read", ["/connections"]],
-    ["sources.read", ["/sources"]],
+    ["connections.read", ["/external-connections"]],
+    ["sources.read", ["/sources", "/external-sources"]],
     ["normalizers.read", ["/normalizers"]],
-    ["events.read", ["/diagnostics", "/events"]],
+    ["events.read", ["/events"]],
   ];
   for (const [permission, expectedHrefs] of cases) {
     cleanup();

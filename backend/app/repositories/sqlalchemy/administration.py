@@ -1,10 +1,10 @@
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.orm import Session
 
-from ...models import AppSetting, Normalizer, Source, User
+from ...models import AppSetting, Normalizer, NormalizerTemplate, Source, User
 
 
 class SqlAlchemyAdministrationUserRepository:
@@ -96,14 +96,37 @@ class SqlAlchemyNormalizerRepository:
     def __init__(self, session: Session):
         self.session = session
 
+    def list_templates(self, limit: int, offset: int) -> tuple[list[NormalizerTemplate], int]:
+        total = self.session.scalar(select(func.count(NormalizerTemplate.id))) or 0
+        items = self.session.scalars(select(NormalizerTemplate).order_by(NormalizerTemplate.name).limit(limit).offset(offset))
+        return list(items), total
+
+    def add_template(self, template: NormalizerTemplate) -> NormalizerTemplate:
+        self.session.add(template)
+        self.session.flush()
+        return template
+
+    def find_template(self, template_id: UUID) -> NormalizerTemplate | None:
+        return self.session.get(NormalizerTemplate, template_id)
+
+    def delete_template(self, template: NormalizerTemplate) -> None:
+        self.session.delete(template)
+
     def has_sources(self, normalizer_id: UUID) -> bool:
         return self.session.scalar(select(Source.id).where(
             Source.normalizer_id == normalizer_id).limit(1)) is not None
 
     def list(
-        self, query: str | None, limit: int, offset: int
+        self, query: str | None, limit: int, offset: int,
+        available_for_source: UUID | None = None,
     ) -> tuple[list[Normalizer], int]:
         statement = select(Normalizer)
+        if available_for_source is not None:
+            statement = statement.where(~exists(select(Source.id).where(
+                Source.normalizer_id == Normalizer.id,
+                Source.is_archived.is_(False),
+                Source.id != available_for_source,
+            )))
         if query:
             escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             pattern = f"%{escaped}%"

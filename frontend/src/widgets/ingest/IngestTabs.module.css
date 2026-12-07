@@ -1,0 +1,27 @@
+.breadcrumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.breadcrumbs {
+  margin-bottom: 1rem;
+}
+.breadcrumbs li + li::before {
+  content: "/";
+  margin-right: 0.4rem;
+  opacity: 0.65;
+}
+.breadcrumbs a {
+  color: inherit;
+  text-underline-offset: 0.25rem;
+}
+.breadcrumbs [aria-current="page"] {
+  font-weight: 700;
+}
+.breadcrumbs a:focus-visible {
+  outline: 2px solid #64f86a;
+  outline-offset: 3px;
+}

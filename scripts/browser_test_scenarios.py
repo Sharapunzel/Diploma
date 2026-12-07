@@ -260,7 +260,7 @@ def capture_worker_diagnostics(compose, env, command, config):
 
 def browser_specs(production, requested=None):
     directory = ROOT / "frontend/browser"
-    development = ["auth.spec.ts", "events.spec.ts", "resources.spec.ts", "normalizers.spec.ts",
+    development = ["auth.spec.ts", "events.spec.ts", "resources.spec.ts", "ingest.ui.spec.ts", "normalizers.spec.ts",
                    "aggregates.live.spec.ts", "aggregates.ui.spec.ts", "detectors.ui.spec.ts",
                    "detectors.live.spec.ts", "findings.ui.spec.ts", "findings.live.spec.ts"]
     development += sorted(p.name for p in directory.glob("resources.*.spec.ts"))

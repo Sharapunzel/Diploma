@@ -30,9 +30,14 @@ const PlaceholderPage = lazy(() =>
     default: PlaceholderPage,
   })),
 );
-const ConnectionsPage = lazy(() =>
-  import("../../pages/resources/ConnectionsPage").then(
-    ({ ConnectionsPage }) => ({ default: ConnectionsPage }),
+const ExternalConnectionsPage = lazy(() =>
+  import("../../pages/resources/ExternalConnectionsPage").then(
+    ({ ExternalConnectionsPage }) => ({ default: ExternalConnectionsPage }),
+  ),
+);
+const ExternalSourcesPage = lazy(() =>
+  import("../../pages/resources/ExternalSourcesPage").then(
+    ({ ExternalSourcesPage }) => ({ default: ExternalSourcesPage }),
   ),
 );
 const SourcesPage = lazy(() =>
@@ -56,13 +61,10 @@ const EventsPage = lazy(() =>
   })),
 );
 const AgentsPage = lazy(() =>
-  import("../../pages/agents/AgentsPage").then(({ AgentsPage }) => ({
-    default: AgentsPage,
-  })),
-);
-const DiagnosticsPage = lazy(() =>
-  import("../../pages/diagnostics/DiagnosticsPage").then(
-    ({ DiagnosticsPage }) => ({ default: DiagnosticsPage }),
+  import("../../pages/agents/ManagedAgentsPage").then(
+    ({ ManagedAgentsPage }) => ({
+      default: ManagedAgentsPage,
+    }),
   ),
 );
 const AdministrationPage = lazy(() =>
@@ -221,18 +223,16 @@ export function AppRoutes() {
               path={page.path}
               element={
                 <Protected permission={page.permission}>
-                  {page.path === "/connections" ? (
-                    <ConnectionsPage />
-                  ) : page.path === "/sources" ? (
+                  {page.path === "/sources" ? (
                     <SourcesPage />
+                  ) : page.path === "/external-sources" ? (
+                    <ExternalSourcesPage />
                   ) : page.path === "/normalizers" ? (
                     <NormalizersPage />
                   ) : page.path === "/events" ? (
                     <EventsPage />
                   ) : page.path === "/agents" ? (
                     <AgentsPage />
-                  ) : page.path === "/diagnostics" ? (
-                    <DiagnosticsPage />
                   ) : page.path === "/aggregates" ? (
                     <AggregatesPage />
                   ) : page.path === "/detectors" ? (
@@ -248,6 +248,14 @@ export function AppRoutes() {
               }
             />
           ))}
+          <Route
+            path="/external-connections"
+            element={
+              <Protected permission="connections.read">
+                <ExternalConnectionsPage />
+              </Protected>
+            }
+          />
           <Route
             path="/aggregates/new"
             element={
@@ -277,6 +285,14 @@ export function AppRoutes() {
             element={
               <Protected permission="aggregates.read">
                 <AggregateCardPage />
+              </Protected>
+            }
+          />
+          <Route
+            path="/sources/:id"
+            element={
+              <Protected permission="sources.read">
+                <SourcesPage />
               </Protected>
             }
           />

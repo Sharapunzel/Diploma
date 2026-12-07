@@ -1,4 +1,4 @@
-/** Production server/TLS smoke through the same config renderer used by /agents. */
+/** Production server/TLS smoke through the retained legacy agent config renderer. */
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";

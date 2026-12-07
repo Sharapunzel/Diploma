@@ -4,7 +4,7 @@ import { expect, test } from "@playwright/test";
 const password = process.env.TASK21_ADMIN_PASSWORD;
 test.skip(!password, "requires the isolated end-to-end profile");
 
-test("shows local and external inventory through the proxy", async ({
+test("shows inventory and routes to current ingestion pages", async ({
   page,
   browser,
 }) => {
@@ -13,7 +13,6 @@ test("shows local and external inventory through the proxy", async ({
   });
   expect(login.ok()).toBeTruthy();
   const csrf = (await login.json()).csrf_token as string;
-  const headers = { "X-CSRF-Token": csrf };
   const overview = await page.request.get("/api/v1/home/overview");
   expect(overview.ok()).toBeTruthy();
   const snapshot = await overview.json();
@@ -23,7 +22,7 @@ test("shows local and external inventory through the proxy", async ({
 
   await page.goto("/");
   await expect(
-    page.getByRole("heading", { name: "Обработка данных" }),
+    page.getByRole("heading", { name: "Получение данных" }),
   ).toBeVisible();
   await expect(
     page.getByRole("heading", { name: "Внешние источники" }),
@@ -49,7 +48,7 @@ test("shows local and external inventory through the proxy", async ({
       page.getByRole("heading", { name: "Анализ данных" }),
     ).toBeVisible();
     const surface = await page
-      .getByRole("region", { name: "Обработка данных" })
+      .getByRole("region", { name: "Получение данных" })
       .evaluate((element) => getComputedStyle(element).backgroundColor);
     expect(surface).not.toBe("");
     if (previousSurface !== null) expect(surface).not.toBe(previousSurface);
@@ -59,19 +58,17 @@ test("shows local and external inventory through the proxy", async ({
   await refresh.focus();
   await page.keyboard.press("Space");
   await expect(page.getByText("Снимок:")).toBeVisible();
-  const sourcesLink = page
-    .getByRole("region", { name: "Обработка данных" })
-    .getByRole("link", { name: /Источники/ });
-  await sourcesLink.focus();
-  await page.keyboard.press("Enter");
-  await expect(page).toHaveURL(/\/sources$/);
-  await page.goto("/");
-  await page
-    .getByRole("region", { name: "Обработка данных" })
-    .getByRole("link", { name: /Диагностика/ })
-    .click();
-  await expect(page).toHaveURL(/\/diagnostics$/);
-  await page.goto("/");
+  const data = page.getByRole("region", { name: "Получение данных" });
+  for (const [label, route] of [
+    ["Источники", "/sources"],
+    ["Агенты", "/agents"],
+    ["Внешние источники", "/external-sources"],
+    ["Внешние подключения", "/external-connections"],
+  ] as const) {
+    await data.getByRole("link", { name: new RegExp(`^${label}`) }).click();
+    await expect(page).toHaveURL(new RegExp(`${route}$`));
+    await page.goto("/");
+  }
   await page
     .getByRole("region", { name: "Анализ данных" })
     .getByRole("link", { name: /События/ })
@@ -86,7 +83,7 @@ test("shows local and external inventory through the proxy", async ({
   expect(guestRole).toBeDefined();
   const guestPassword = "synthetic-guest-password";
   const guest = await page.request.post("/api/v1/users", {
-    headers,
+    headers: { "X-CSRF-Token": csrf },
     data: {
       username: "homeguest",
       password: guestPassword,
@@ -118,11 +115,6 @@ test("shows local and external inventory through the proxy", async ({
       guestPage.getByText(/Инвентарные показатели недоступны/),
     ).toBeVisible();
     await expect(guestPage.locator("#main").getByRole("link")).toHaveCount(0);
-    await expect(
-      guestPage
-        .locator("#main")
-        .getByRole("link", { name: "Администрирование" }),
-    ).toHaveCount(0);
   } finally {
     await guestContext.close();
   }

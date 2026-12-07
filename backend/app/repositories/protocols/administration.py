@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
 
-from ...models import AppSetting, Normalizer, User
+from ...models import AppSetting, Normalizer, NormalizerTemplate, User
 
 
 class AdministrationUserRepository(Protocol):
@@ -32,8 +32,13 @@ class SettingRepository(Protocol):
 
 
 class NormalizerRepository(Protocol):
+    def list_templates(self, limit: int, offset: int) -> tuple[list[NormalizerTemplate], int]: ...
+    def add_template(self, template: NormalizerTemplate) -> NormalizerTemplate: ...
+    def find_template(self, template_id: UUID) -> NormalizerTemplate | None: ...
+    def delete_template(self, template: NormalizerTemplate) -> None: ...
     def list(
-        self, query: str | None, limit: int, offset: int
+        self, query: str | None, limit: int, offset: int,
+        available_for_source: UUID | None = None,
     ) -> tuple[list[Normalizer], int]: ...
     def find_by_id(self, normalizer_id: UUID) -> Normalizer | None: ...
     def find_by_id_for_update(self, normalizer_id: UUID) -> Normalizer | None: ...

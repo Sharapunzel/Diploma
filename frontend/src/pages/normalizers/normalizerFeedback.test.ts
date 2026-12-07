@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../../app/api/client";
 import type { PreviewResult, RuleV1 } from "../../app/api/normalizers";
-import { edgeSpaces, previewReasons, ruleIssues } from "./normalizerFeedback";
+import {
+  edgeSpaces,
+  previewReasons,
+  ruleIssues,
+} from "../../widgets/normalizers/normalizerFeedback";
 
 const rule: RuleV1 = {
   format_version: 1,
