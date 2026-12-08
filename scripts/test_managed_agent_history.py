@@ -4,8 +4,10 @@ import hashlib
 from io import BytesIO
 from uuid import uuid4
 
+import msgpack
+
 from managed_agent.fluent_config import SourceSpec
-from managed_agent.forward import decode_packet
+from managed_agent.forward import MessageReader, decode_packet
 from managed_agent.history import (
     _last_record_start,
     initial_files,
@@ -84,3 +86,26 @@ def test_invalid_tail_coordinates_do_not_block_log_delivery():
     assert tag == "managed.test" and chunk == "safe"
     assert records[0]["log"] == "synthetic"
     assert "origin_path" not in records[0]
+
+
+def test_non_utf8_event_field_keeps_forward_ack_and_delivery_id():
+    delivery_id = str(uuid4())
+    encoded = msgpack.packb([
+        "managed.event",
+        msgpack.packb([0, {"delivery_id": delivery_id,
+                            "EventMessage": b"bad\xfftext"}], use_bin_type=True),
+        {"chunk": "event-chunk"},
+    ], use_bin_type=True)
+
+    class Connection:
+        def __init__(self):
+            self.remaining = encoded
+
+        def recv(self, _size):
+            result, self.remaining = self.remaining, b""
+            return result
+
+    tag, records, chunk = decode_packet(MessageReader(Connection()).read())
+    assert tag == "managed.event" and chunk == "event-chunk"
+    assert records[0]["delivery_id"] == delivery_id
+    assert "bad\ufffdtext" in records[0]["log"]

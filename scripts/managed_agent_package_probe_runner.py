@@ -12,8 +12,11 @@ from pathlib import Path
 from confluent_kafka.admin import AdminClient, NewTopic
 from managed_agent_prototype import invoke, kafka_options, make_volume, remove_volume
 
+RELEASE = "0.1.7"
 PACKAGE_IMAGES = {"ubuntu2404": "ubuntu:24.04", "ubuntu2604": "ubuntu:26.04",
-                  "debian13": "debian:13"}
+                  "debian13": "debian:13", "rocky95": "rockylinux/rockylinux:9.5",
+                  "rocky103": "rockylinux/rockylinux:10.3"}
+DEFAULT_TARGETS = ("ubuntu2404", "rocky95")
 PROBE_SCRIPTS = (
     "managed_agent_package_systemctl_stub.sh",
     "managed_agent_runtime_probe.py",
@@ -39,21 +42,23 @@ def stage_probe_product(project_root: Path, staging: Path) -> None:
 
 def checked_package(package_dir: Path, target: str) -> Path:
     """Select the final package by exact name and verify its release manifest."""
-    versions = ("0.1.6", "0.1.5", "0.1.4", "0.1.3", "0.1.2")
-    matches = [version for version in versions if
-               (package_dir / f"SHA256SUMS-{version}.txt").is_file() and
-               (package_dir / f"diploma-managed-agent_{version}+{target}_amd64.deb").is_file()]
-    if not matches:
-        raise FileNotFoundError(f"no verified package for {target}")
-    version = matches[0]
-    package = package_dir / f"diploma-managed-agent_{version}+{target}_amd64.deb"
+    if target not in PACKAGE_IMAGES:
+        raise ValueError(f"unknown managed package target: {target}")
+    if target.startswith("rocky"):
+        name = f"diploma-managed-agent-{RELEASE}-1.x86_64.rpm"
+    else:
+        name = f"diploma-managed-agent_{RELEASE}+{target}_amd64.deb"
+    package = package_dir / name
     if not package.is_file() or package.resolve() != package:
         raise FileNotFoundError(package)
-    manifest = package_dir / f"SHA256SUMS-{version}.txt"
+    manifest = package_dir / f"SHA256SUMS-{RELEASE}.txt"
+    if not manifest.is_file() or manifest.resolve() != manifest:
+        raise FileNotFoundError(manifest)
     entries = [line.split("  ", 1) for line in manifest.read_text(
         encoding="utf-8").splitlines() if line.strip()]
     expected = [digest for digest, name in entries if name == package.name]
-    if len(expected) != 1 or len(expected[0]) != 64:
+    if len(expected) != 1 or len(expected[0]) != 64 or any(
+            character not in "0123456789abcdef" for character in expected[0]):
         raise ValueError("final package manifest entry is missing or ambiguous")
     actual = hashlib.sha256(package.read_bytes()).hexdigest()
     if not hmac.compare_digest(actual, expected[0]):
@@ -66,14 +71,13 @@ def stage_probe_package(package_dir: Path, target: str, staging: Path) -> Path:
     package = checked_package(package_dir, target)
     staging.mkdir(parents=True, exist_ok=False)
     shutil.copy2(package, staging / package.name)
-    version = package.name.split("_", 1)[1].split("+", 1)[0]
-    shutil.copy2(package_dir / f"SHA256SUMS-{version}.txt", staging)
+    shutil.copy2(package_dir / f"SHA256SUMS-{RELEASE}.txt", staging)
     return checked_package(staging, target)
 
 
 def container_step(env: dict[str, str], name: str, stage: str, script: str,
                    *log_paths: str, secrets_to_redact: tuple[str, ...] = ()) -> None:
-    """Report a bounded, redacted apt/dpkg tail on failure."""
+    """Report a bounded, redacted package-manager tail on failure."""
     result = subprocess.run(["docker", "exec", name, "sh", "-c", script],
                             env=env, text=True, capture_output=True,
                             check=False, timeout=240)
@@ -94,7 +98,7 @@ def container_step(env: dict[str, str], name: str, stage: str, script: str,
 
 
 def run_package_probe(env: dict[str, str], project: str, package_dir: Path,
-                      run: Path, target: str = "ubuntu2404") -> None:
+                      run: Path, target: str = "all") -> None:
     package_dir = package_dir.resolve(strict=True)
     root = Path(__file__).resolve().parent.parent
     if not package_dir.is_relative_to(root):
@@ -102,16 +106,24 @@ def run_package_probe(env: dict[str, str], project: str, package_dir: Path,
     run = run.resolve(strict=True)
     if run.parent != (root / ".test_runs" / "runs").resolve(strict=True):
         raise ValueError("probe run directory must be isolated")
-    staging = run / "managed-agent-package-input"
+    targets = DEFAULT_TARGETS if target == "all" else (target,)
+    for selected in targets:
+        _run_one_package_probe(env, project, package_dir, run, selected)
+
+
+def _run_one_package_probe(env: dict[str, str], project: str, package_dir: Path,
+                           run: Path, target: str) -> None:
+    root = Path(__file__).resolve().parent.parent
+    staging = run / f"managed-agent-package-input-{target}"
     staging.mkdir()
     stage_probe_product(root, staging)
-    package_staging = run / "managed-agent-package-files"
+    package_staging = run / f"managed-agent-package-files-{target}"
     image = PACKAGE_IMAGES[target]
     package = stage_probe_package(package_dir, target, package_staging)
     print(f"Managed final package={package.name}; sha256={hashlib.sha256(package.read_bytes()).hexdigest()}",
           flush=True)
     password = Path(env["KAFKA_TEST_ADMIN_PASSWORD_FILE"]).resolve(strict=True)
-    topics = [f"runtime-{project.replace('_', '-')[:26]}-{suffix}"
+    topics = [f"runtime-{project.replace('_', '-')[:18]}-{target}-{suffix}"
               for suffix in ("a", "b", "test", "fault")]
     admin = AdminClient(kafka_options(env))
     created = admin.create_topics([NewTopic(name, num_partitions=1,
@@ -121,14 +133,14 @@ def run_package_probe(env: dict[str, str], project: str, package_dir: Path,
     secrets_to_redact = (password.read_text(encoding="utf-8").strip(),)
     print("Kafka principal belongs to isolated HTTPS test server; agent has no broker identity",
           flush=True)
-    name = f"{project}-installed-agent"
-    volume = f"{project}_installed_agent_state"
+    name = f"{project}-installed-agent-{target}"
+    volume = f"{project}_installed_agent_state_{target}"
     try:
         make_volume(env, project, volume)
         invoke(["docker", "run", "-d", "--name", name,
                 "--label", f"diploma.prototype.project={project}",
                 "--network", f"{project}_internal", "--memory", "1024m",
-                "--cpus", "1", "--mount",
+                "--cpus", "1", "--cap-add", "DAC_READ_SEARCH", "--mount",
                 f"type=bind,source={staging},target=/probe/product,readonly",
                 "--mount", f"type=bind,source={package_staging},target=/probe/packages,readonly",
                 "--mount", f"type=bind,source={password},target=/probe/password,readonly",
@@ -142,20 +154,34 @@ def run_package_probe(env: dict[str, str], project: str, package_dir: Path,
                        "test $(find /probe/packages -maxdepth 1 -type f | wc -l) -eq 2")
         print("Managed package probe mount=allowlisted product and probe files only",
               flush=True)
-        container_step(env, name, "apt", "(apt-get update -qq && apt-get install -y -qq "
-                       "--no-install-recommends systemd python3 python3-venv) "
-                       ">/probe/state/apt.log 2>&1", "/probe/state/apt.log")
+        if target.startswith("rocky"):
+            container_step(env, name, "dnf", "dnf install -y -q "
+                           "--setopt=install_weak_deps=False systemd python3.12 "
+                           "python3.12-pip util-linux >/probe/state/dnf.log 2>&1",
+                           "/probe/state/dnf.log")
+            helper_python = "python3.12"
+        else:
+            container_step(env, name, "apt", "(apt-get update -qq && apt-get install -y -qq "
+                           "--no-install-recommends systemd python3 python3-venv util-linux) "
+                           ">/probe/state/apt.log 2>&1", "/probe/state/apt.log")
+            helper_python = "python3"
         container_step(env, name, "systemctl stub", "install -d -m 755 "
                        "/probe/state/systemctl-bin && install -m 755 "
                        "/probe/product/scripts/managed_agent_package_systemctl_stub.sh "
                        "/probe/state/systemctl-bin/systemctl")
         package_guest = f"/probe/packages/{package.name}"
-        container_step(env, name, "dpkg install", "PATH=/probe/state/systemctl-bin:$PATH "
-                       f"dpkg -i {package_guest} >/probe/state/dpkg.log 2>&1",
-                       "/probe/state/dpkg.log", secrets_to_redact=secrets_to_redact)
+        if target.startswith("rocky"):
+            install_command = f"rpm -ivh {package_guest}"
+            install_stage = "rpm install"
+        else:
+            install_command = f"dpkg -i {package_guest}"
+            install_stage = "dpkg install"
+        container_step(env, name, install_stage, "PATH=/probe/state/systemctl-bin:$PATH "
+                       f"{install_command} >/probe/state/install.log 2>&1",
+                       "/probe/state/install.log", secrets_to_redact=secrets_to_redact)
         print("Managed container maintainer script: offline unit enable; service restart skipped",
               flush=True)
-        container_step(env, name, "venv", "python3 -m venv /probe/state/venv && "
+        container_step(env, name, "venv", f"{helper_python} -m venv /probe/state/venv && "
                        "/probe/state/venv/bin/pip install -q --no-cache-dir "
                        "cryptography==50.0.1 httpx==0.28.1 "
                        "confluent-kafka==2.15.1 msgpack==1.1.2 "
@@ -166,7 +192,7 @@ def run_package_probe(env: dict[str, str], project: str, package_dir: Path,
                            env, capture=True, timeout=15)
         print("Managed installed target=" + target_os, flush=True)
         unit = invoke(["docker", "exec", name, "sh", "-c", (
-            "systemd-analyze verify /lib/systemd/system/diploma-managed-agent.service "
+            "systemd-analyze verify /usr/lib/systemd/system/diploma-managed-agent.service "
             "&& systemctl is-enabled diploma-managed-agent.service "
             "&& /opt/diploma-managed-agent/fluent-bit-wrapper --version")],
             env, capture=True, timeout=30)
@@ -216,16 +242,20 @@ def run_package_probe(env: dict[str, str], project: str, package_dir: Path,
                          "sources=db.execute(\"SELECT source_id,kind,selector,topic,status,revision "
                          "FROM sources ORDER BY source_id\").fetchall(); "
                          "print(hashlib.sha256(json.dumps([meta,sources],sort_keys=True).encode()).hexdigest())")
-        before_state = invoke(["docker", "exec", name, "python3", "-c", snapshot_code],
+        before_state = invoke(["docker", "exec", name, "/probe/state/venv/bin/python",
+                               "-c", snapshot_code],
                               env, capture=True, timeout=15)
-        container_step(env, name, "dpkg remove", "PATH=/probe/state/systemctl-bin:$PATH "
-                       "dpkg -r diploma-managed-agent >/probe/state/remove.log 2>&1",
+        remove_command = ("rpm -e diploma-managed-agent" if target.startswith("rocky")
+                          else "dpkg -r diploma-managed-agent")
+        container_step(env, name, "package remove", "PATH=/probe/state/systemctl-bin:$PATH "
+                       f"{remove_command} >/probe/state/remove.log 2>&1",
                        "/probe/state/remove.log", secrets_to_redact=secrets_to_redact)
         container_step(env, name, "preserved state", "test -f /probe/state/agent/control.db")
-        container_step(env, name, "dpkg reinstall", "PATH=/probe/state/systemctl-bin:$PATH "
-                       f"dpkg -i {package_guest} >/probe/state/reinstall.log 2>&1",
+        container_step(env, name, "package reinstall", "PATH=/probe/state/systemctl-bin:$PATH "
+                       f"{install_command} >/probe/state/reinstall.log 2>&1",
                        "/probe/state/reinstall.log", secrets_to_redact=secrets_to_redact)
-        after_state = invoke(["docker", "exec", name, "python3", "-c", snapshot_code],
+        after_state = invoke(["docker", "exec", name, "/probe/state/venv/bin/python",
+                              "-c", snapshot_code],
                              env, capture=True, timeout=15)
         if before_state != after_state:
             raise RuntimeError("Managed package remove/reinstall changed agent state")

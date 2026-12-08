@@ -18,7 +18,7 @@ from test_managed_agent_fix52_2 import _batch, _source
 
 from app.agent_ingest_app import AgentIngestService
 from app.api.v1.endpoints.administration import list_normalizers
-from app.api.v1.endpoints.managed_agents import get_agent, router
+from app.api.v1.endpoints.managed_agents import get_agent, get_input, router
 from app.core.errors import DomainError
 from app.dependencies import get_managed_agent_service, get_principal
 from app.models import (
@@ -140,6 +140,50 @@ def test_delete_is_idempotent_and_keeps_source_history(isolated_migration_databa
             service.enroll("old registration", verifier=str(uuid4()))
         with pytest.raises(DomainError):
             service.authenticate(agent_id, secrets["control_secret"])
+
+
+def test_input_command_status_tracks_latest_without_exposing_agent_outcome(
+    isolated_migration_database,
+):
+    _, database = isolated_migration_database
+    agent_id, _, input_id, _, _ = _source(database)
+    with database.session_factory() as session:
+        service = _service(session)
+        latest = max(
+            (
+                command.revision
+                for command in session.scalars(
+                    select(ManagedCommand).where(ManagedCommand.agent_id == agent_id)
+                )
+            ),
+            default=0,
+        )
+        failed = ManagedCommand(
+            id=uuid4(), agent_id=agent_id, input_id=input_id,
+            revision=latest + 1, kind="stop_source", state="failed",
+            payload={"secret": "PRIVATE_PAYLOAD"},
+            outcome={"reason": "PRIVATE_OUTCOME"},
+            updated_at=datetime.now(UTC),
+        )
+        session.add(failed)
+        session.commit()
+        agent_view = get_agent(agent_id, service=service)
+        input_view = get_input(input_id, service=service)
+        for view in (agent_view["inputs"][0], input_view):
+            assert view["command"]["kind"] == "stop_source"
+            assert view["command"]["state"] == "failed"
+            assert view["command"]["reason"] == "stop_source_failed"
+            assert "PRIVATE" not in json.dumps(view, default=str)
+
+        session.add(ManagedCommand(
+            id=uuid4(), agent_id=agent_id, input_id=input_id,
+            revision=latest + 2, kind="remove_source", state="waiting",
+            payload={}, outcome={"reason": "PRIVATE_WAITING"},
+            updated_at=datetime.now(UTC),
+        ))
+        session.commit()
+        assert get_agent(agent_id, service=service)["inputs"][0]["command"]["state"] == "waiting"
+        assert get_input(input_id, service=service)["command"]["kind"] == "remove_source"
 
 
 def test_revoked_active_input_can_be_removed_after_agent_deletion(

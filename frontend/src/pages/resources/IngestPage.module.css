@@ -43,6 +43,94 @@
 .tile > p {
   margin-block: 0;
 }
+.tile > h3,
+.tile > h4 {
+  margin-block: 0;
+}
+.tile :global(.ant-form) {
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.tile :global(.ant-form-item) {
+  margin-block-end: 0.5rem;
+  min-width: 0;
+}
+.tile :global(.ant-form-item-label > label) {
+  min-height: 1.75rem;
+}
+.tile pre,
+.modalContent pre {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+}
+.modalContent,
+.statusBlock {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.formFields {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.formFields > p {
+  margin: 0;
+}
+.formField {
+  display: grid;
+  gap: 0.4rem;
+  min-width: 0;
+}
+.formField > :global(.ant-input-number) {
+  width: min(100%, 12rem);
+}
+.fieldValue {
+  opacity: 0.8;
+}
+.actionProgress {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: 100%;
+  font-size: 0.875rem;
+  opacity: 0.78;
+  overflow-wrap: anywhere;
+}
+.actionMuted {
+  opacity: 0.78;
+}
+.wizardContent {
+  display: grid;
+  gap: 1.25rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.wizardContent > :global(.ant-steps) {
+  margin-bottom: 0.25rem;
+}
+.wizardFooter {
+  padding-top: 0.25rem;
+}
+.modalContent > p,
+.statusBlock > p {
+  margin: 0;
+}
+.fieldLabel {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.2rem;
+  font-weight: 600;
+}
+.fieldLabel :global(.ant-btn) {
+  flex: none;
+}
 .selected {
   background: color-mix(in srgb, #64f86a 10%, transparent);
 }
@@ -52,6 +140,10 @@
   gap: 1rem;
 }
 .value {
+  overflow-wrap: anywhere;
+}
+.page :global(.ant-alert) {
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 .page :global(.ant-table-wrapper) {

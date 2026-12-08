@@ -129,6 +129,11 @@ def _tail_skip_diagnostic(directory: Path, offset: int) -> tuple[bool | None, in
 class AgentRuntime:
     def __init__(self, *, state_dir: Path, fluent_bin: Path,
                  receiver_port: int = 24224, fluent_user: str | None = None):
+        if fluent_user not in (None, "root"):
+            raise ValueError("Fluent Bit must run as the agent service identity")
+        # The installed Linux service and all children share UID 0.  Keep the
+        # old CLI spelling for existing probes, without activating setuid.
+        fluent_user = None
         private_directory(state_dir)
         self.windows = os.name == "nt"
         if self.windows:
@@ -674,7 +679,7 @@ class AgentRuntime:
         spec.validate(windows=self.windows)
         # A file or glob can be absent while the input is a draft. The
         # installed Tail checks actual matches in the isolated sample probe.
-        if spec.kind == "journald" and self.fluent_user:
+        if spec.kind == "journald" and not self.windows:
             check = subprocess.run(["journalctl", "--no-pager", "-n", "1",
                                     "-u", spec.selector], capture_output=True,
                                    timeout=10, check=False,
@@ -682,7 +687,7 @@ class AgentRuntime:
                                    **self._fluent_identity(journal_access=True))
             if (check.returncode != 0 or
                     b"insufficient permissions" in check.stderr.lower()):
-                raise ValueError("system journal not readable by Fluent Bit user")
+                raise ValueError("system journal not readable by agent service")
         elif spec.kind == "winevtlog" and self.windows:
             from .windows_security import secure_source_directory, start_restricted
             assert self.child_identity is not None

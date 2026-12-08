@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import select
 import secrets
 import signal
 import socket
@@ -139,14 +140,92 @@ def kill_service_tree(service: subprocess.Popen) -> None:
 
 
 def start_service(log) -> subprocess.Popen:
-    process = subprocess.Popen([str(BIN), "--state-dir", str(STATE), "run",
+    process = subprocess.Popen(["setpriv", "--bounding-set=-all,+dac_read_search",
+                                "--inh-caps=+dac_read_search",
+                                "--ambient-caps=+dac_read_search", "--nnp",
+                                str(BIN), "--state-dir", str(STATE), "run",
                                 "--fluent-bin", str(FLUENT),
-                                "--fluent-user", "diploma-fluent",
                                 "--poll-interval", "0.25"],
                                stdin=subprocess.DEVNULL, stdout=log,
                                stderr=subprocess.STDOUT)
     wait_for(lambda: process.poll() is None, name="service start")
     return process
+
+
+def assert_service_identity(service: subprocess.Popen) -> None:
+    """The installed supervisor and active children use the unit's Linux rights."""
+    for pid in (service.pid, *descendants(service.pid)):
+        status = Path(f"/proc/{pid}/status").read_text()
+        fields = dict(line.split(":", 1) for line in status.splitlines()
+                      if ":" in line)
+        uid = [int(value) for value in fields["Uid"].split()]
+        if (uid != [0, 0, 0, 0] or
+                int(fields["CapEff"].strip(), 16) != 4 or
+                int(fields["CapBnd"].strip(), 16) != 4 or
+                fields["NoNewPrivs"].strip() != "1"):
+            raise AssertionError(f"installed service rights mismatch for PID {pid}")
+
+
+def setup_installed(server: ControlTestServer) -> None:
+    """Drive the installed interactive setup through a real terminal."""
+    process = subprocess.Popen([
+        "script", "-q", "-e", "-c", f"{BIN} --state-dir {STATE} setup", "/dev/null"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        bufsize=0)
+    assert process.stdin is not None and process.stdout is not None
+    code = server.state.code
+    transcript = bytearray()
+    pending = b""
+    prompts = ((b"HTTPS-", server.url), (b"CA PEM]:", "2"),
+               (b"CA PEM:", str(server.ca)),
+               (b"One-time registration code:", code))
+    deadline = time.monotonic() + 30
+    try:
+        for marker, answer in prompts:
+            while marker not in pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or process.poll() is not None:
+                    raise AssertionError("installed setup did not reach expected prompt")
+                ready, _, _ = select.select([process.stdout], [], [], remaining)
+                if not ready:
+                    raise AssertionError("installed setup prompt timed out")
+                chunk = os.read(process.stdout.fileno(), 4096)
+                if not chunk:
+                    raise AssertionError("installed setup ended before registration")
+                transcript.extend(chunk)
+                pending += chunk
+            pending = pending.split(marker, 1)[1]
+            process.stdin.write((answer + "\n").encode("utf-8"))
+            process.stdin.flush()
+        while process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AssertionError("installed setup did not finish")
+            ready, _, _ = select.select([process.stdout], [], [], remaining)
+            if ready:
+                transcript.extend(os.read(process.stdout.fileno(), 4096))
+        transcript.extend(process.stdout.read())
+        if process.wait(timeout=2) != 0:
+            raise AssertionError("installed setup failed")
+        if code.encode("utf-8") in transcript:
+            raise AssertionError("registration code leaked in setup output")
+        state = State(STATE / "control.db")
+        try:
+            if state.get("registration_status") != "complete" or not state.get("agent_id"):
+                raise AssertionError("installed setup did not register the agent")
+        finally:
+            state.close()
+        print("Managed installed interactive setup=" + json.dumps({
+            "registered": True, "code_in_terminal_output": False,
+        }), flush=True)
+    except Exception as exc:
+        diagnostic = bytes(transcript).decode("utf-8", errors="replace")
+        diagnostic = diagnostic.replace(code, "[redacted]")[-1500:]
+        raise AssertionError(f"{exc}; setup output={diagnostic}") from exc
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
 
 
 def result(server: ControlTestServer, command: dict, *, timeout: float = 35,
@@ -209,20 +288,29 @@ def run(topic_a: str, topic_b: str, test_topic: str, fault_topic: str) -> None:
                                                       strict=True)),
                                           fault_source_id: fault_topic},
                            test_topic=test_topic) as server:
-        enrolled = subprocess.run([str(BIN), "--state-dir", str(STATE), "enroll",
-                                   "--server", server.url, "--ca", str(server.ca)],
-                                  input=server.state.code + "\n", text=True,
-                                  capture_output=True, timeout=20, check=True)
-        if server.state.code in enrolled.stdout + enrolled.stderr:
-            raise AssertionError("registration code leaked in CLI output")
+        setup_installed(server)
         input_dir = STATE.parent / "input"
         input_dir.mkdir(mode=0o755)
-        files = [input_dir / "source-a.log", input_dir / "source-b.log"]
+        private_dir = input_dir / "closed"
+        private_dir.mkdir(mode=0o700)
+        files = [private_dir / "source-a.log", input_dir / "source-b.log"]
         for letter, file in zip("ab", files, strict=True):
             count = 50 if letter == "a" else 25
             file.write_text("".join(f"{letter}-{i:03d}\n" for i in range(count)),
                             encoding="utf-8")
-            file.chmod(0o644)
+            file.chmod(0o600 if letter == "a" else 0o644)
+        os.chown(private_dir, 65534, 65534)
+        os.chown(files[0], 65534, 65534)
+        private_dir.chmod(0o700)
+        if (private_dir.stat().st_mode & 0o777 != 0o700 or
+                files[0].stat().st_mode & 0o777 != 0o600 or
+                files[0].stat().st_uid != 65534):
+            raise AssertionError("synthetic source is not protected")
+        ordinary_user = subprocess.run([
+            "setpriv", "--reuid=10001", "--regid=10001", "--clear-groups",
+            "sh", "-c", 'test -r "$1"', "sh", str(files[0])], check=False)
+        if ordinary_user.returncode == 0:
+            raise AssertionError("ordinary user can read protected source")
         extra = input_dir / "source-b-extra.log"
         extra.write_text("".join(f"b-extra-{i:03d}\n" for i in range(25)),
                          encoding="utf-8")
@@ -273,6 +361,14 @@ def run(topic_a: str, topic_b: str, test_topic: str, fault_topic: str) -> None:
                                                for path in (STATE / "fluent").rglob("*.flb")),
                         }), flush=True)
                 wait_for(lambda: len(children(service)) == 2, name="two Fluent Bit children")
+                assert_service_identity(service)
+                print("Managed installed protected source=" + json.dumps({
+                    "parent_mode": "0700", "file_mode": "0600", "owner_uid": 65534,
+                    "ordinary_user_readable": False, "service_uid": 0,
+                    "service_and_children_cap_eff": "0x4",
+                    "service_and_children_no_new_privileges": True,
+                    "tail_delivered": True,
+                }), flush=True)
                 first_pids = children(service)
                 wait_for(lambda: len(consume(topic_a, password, seconds=0.8)) >= 50,
                          name="source A delivery")
@@ -345,10 +441,11 @@ def run(topic_a: str, topic_b: str, test_topic: str, fault_topic: str) -> None:
                          name="A after restart")
                 wait_for(lambda: len(consume(topic_b, password, seconds=0.8)) >= 52,
                          name="B after restart")
-                rotated = input_dir / "source-a.log.1"
+                rotated = files[0].with_name("source-a.log.1")
                 files[0].rename(rotated)
                 files[0].write_text("a-after-rotation\n", encoding="utf-8")
-                files[0].chmod(0o644)
+                files[0].chmod(0o600)
+                os.chown(files[0], 65534, 65534)
                 next_glob_file = input_dir / "source-b-more.log"
                 next_glob_file.write_text("b-new-match\n", encoding="utf-8")
                 next_glob_file.chmod(0o644)
@@ -379,14 +476,12 @@ def run(topic_a: str, topic_b: str, test_topic: str, fault_topic: str) -> None:
                         (STATE / "ingest.secret").read_text(encoding="utf-8") !=
                         new_ingest_secret):
                     raise AssertionError("invalid HTTPS credential replacement changed state")
-                if STATE.stat().st_mode & 0o777 != 0o710:
-                    raise AssertionError("secret rotation revoked Fluent Bit traverse")
+                if STATE.stat().st_mode & 0o777 != 0o700:
+                    raise AssertionError("secret rotation changed protected state mode")
                 # Exercise the actual Secure Forward ACK boundary on source A.
                 resumed = command(server, "resume_source", source_id=source_ids[0],
                                   allow_failed=True)
                 if resumed["outcome"]["status"] != "applied":
-                    import pwd
-                    account = pwd.getpwnam("diploma-fluent")
                     config = (STATE / "fluent" / source_ids[0].replace("-", "") /
                               "fluent-bit.conf")
                     permissions = []
@@ -394,11 +489,7 @@ def run(topic_a: str, topic_b: str, test_topic: str, fault_topic: str) -> None:
                         info = path.stat()
                         permissions.append((path.name, oct(info.st_mode & 0o777),
                                             info.st_uid, info.st_gid))
-                    readable = subprocess.run(["/usr/bin/test", "-r", str(config)],
-                                              user=account.pw_uid,
-                                              group=account.pw_gid,
-                                              extra_groups=[account.pw_gid],
-                                              check=False).returncode == 0
+                    readable = os.access(config, os.R_OK)
                     raise AssertionError(f"resume failed: {resumed['outcome']}; "
                                          f"permissions={permissions}; readable={readable}")
                 fault_tag = "managed." + source_ids[0].replace("-", "")

@@ -77,7 +77,7 @@ def _installed_image(env: dict[str, str], project: str, run: Path) -> tuple[str,
     staged = _package(run)
     installer = f"{project}-agent-installer"
     image = f"{project}-installed-agent:task53"
-    package = staged / "diploma-managed-agent_0.1.6+ubuntu2404_amd64.deb"
+    package = staged / "diploma-managed-agent_0.1.7+ubuntu2404_amd64.deb"
     digest = hashlib.sha256(package.read_bytes()).hexdigest()
     if _docker(env, "ps", "-aq", "--filter", f"name=^{installer}$"):
         raise RuntimeError("installer container already exists")
@@ -94,11 +94,11 @@ def _installed_image(env: dict[str, str], project: str, run: Path) -> tuple[str,
                 "install -d /probe/bin && install -m 755 "
                 "/probe/packages/systemctl /probe/bin/systemctl && "
                 "PATH=/probe/bin:$PATH dpkg -i "
-                "/probe/packages/diploma-managed-agent_0.1.6+ubuntu2404_amd64.deb "
+                "/probe/packages/diploma-managed-agent_0.1.7+ubuntu2404_amd64.deb "
                 ">/tmp/dpkg.log 2>&1", timeout=360)
         version = _docker(env, "exec", installer,
                           "/opt/diploma-managed-agent/managed-agent", "version")
-        if "0.1.6" not in version:
+        if "0.1.7" not in version:
             raise RuntimeError("installed package version mismatch")
         _docker(env, "commit", "--change",
                 f"LABEL task53.project={project}", installer, image, timeout=120)
@@ -170,7 +170,7 @@ def _agent_start(env: dict[str, str], project: str, image: str, case_run: Path,
         _docker(env, "exec", "-d", name, "sh", "-c",
                 "/opt/diploma-managed-agent/managed-agent --state-dir /probe/state "
                 "run --fluent-bin /opt/diploma-managed-agent/fluent-bit-wrapper "
-                "--fluent-user root --poll-interval 0.5 >/probe/state/agent.log 2>&1")
+                "--poll-interval 0.5 >/probe/state/agent.log 2>&1")
         return name, volume, agent_id
     except Exception:
         # Preserve a short, secret-free traceback across the runner's required
@@ -720,7 +720,7 @@ def _report(results: list[dict], digest: str, image_id: str,
         "## Условия и воспроизведение",
         "",
         "- Команда: `python -B scripts/agent_test_profiles.py managed-development --managed-ingest-performance matrix`.",
-        "- Установленный DEB агента 0.1.6, Ubuntu 24.04 (контейнер), один агент на случай; ресурсные цифры контейнера не характеризуют все VM.",
+        "- Установленный DEB агента 0.1.7, Ubuntu 24.04 (контейнер), один агент на случай; ресурсные цифры контейнера не характеризуют все VM.",
         f"- SHA-256 DEB: `{digest}`; ID установленного образа: `{image_id}`.",
         f"- Git HEAD: `{revision}`; SHA-256 отпечатка исходных файлов: `{fingerprint}`.",
         "- Серверные образы (ID): " + ", ".join(
@@ -893,7 +893,7 @@ def _control_report(results: list[dict], digest: str, image_id: str,
         "",
         ("Команда: `python -B scripts/agent_test_profiles.py managed-development "
          f"--managed-ingest-performance {selector}`."),
-        (f"Установленный DEB 0.1.6 в Ubuntu 24.04, SHA-256 `{digest}`, образ `{image_id}`. "
+        (f"Установленный DEB 0.1.7 в Ubuntu 24.04, SHA-256 `{digest}`, образ `{image_id}`. "
         f"Отпечаток кода измерителя и сервера SHA-256 `{fingerprint}`. "
         "Один агент, один источник, 400 строк/с в генераторе, три раздела Kafka, "
         "те же серверные лимиты, сборщик телеметрии и архивный worker."),
@@ -1225,7 +1225,7 @@ def _case(compose: list[str], project: str, env: dict, run: Path, image: str,
             rates_main = _interval_rates(boundaries[0], boundaries[-1], inputs)
         result = {
             "case": name, "archive_enabled": archived,
-            "package_sha256": digest, "package_version": "0.1.6",
+            "package_sha256": digest, "package_version": "0.1.7",
             "agent_os": "Ubuntu 24.04 container", "input_rates": rates,
             "host_background": host_background,
             "agent_idle": _process_summary(

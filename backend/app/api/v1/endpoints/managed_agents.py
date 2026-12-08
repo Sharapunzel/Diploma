@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -72,7 +72,7 @@ class AccessRotation(BaseModel):
     retry: bool = False
 
 
-def _input(value) -> dict:
+def _input(value, *, command: dict | None = None) -> dict:
     return {
         "input_id": str(value.id),
         "agent_id": str(value.agent_id),
@@ -88,6 +88,7 @@ def _input(value) -> dict:
         "state": value.state,
         "warning": value.warning,
         "drain_warning": value.drain_warning,
+        "command": command,
         "uncertain_delivery_risk_accepted_at": (
             value.uncertain_delivery_risk_accepted_at.isoformat()
             if value.uncertain_delivery_risk_accepted_at
@@ -148,10 +149,13 @@ def _source(entry, source) -> dict:
 @router.post("", status_code=201)
 def create_agent(
     body: AgentCreate,
+    idempotency_key: UUID = Header(..., alias="Idempotency-Key"),
     service: ManagedAgentService = Depends(get_managed_agent_service),
-    _: object = Depends(require_permission("agents.write")),
+    principal=Depends(require_permission("agents.write")),
 ):
-    result = service.create_agent(body.name, body.os_kind)
+    result = service.create_agent(
+        body.name, body.os_kind, idempotency_key=idempotency_key, actor_id=principal[1].id
+    )
     return JSONResponse(
         result, status_code=201, headers={"Cache-Control": "no-store", "Pragma": "no-cache"}
     )
@@ -185,9 +189,10 @@ def get_agent(
     _: object = Depends(require_permission("agents.read")),
 ):
     agent, inputs = service.agent_inputs(agent_id)
+    commands = service.input_command_statuses(agent_id)
     return {
         **_agent(agent),
-        "inputs": [_input(value) for value in inputs],
+        "inputs": [_input(value, command=commands.get(value.id)) for value in inputs],
         "endpoint": service.endpoint_status(agent),
         "access_rotation": service.access_rotation_status(agent),
     }
@@ -221,7 +226,7 @@ def get_input(
 ):
     entry, samples = service.input_samples(input_id)
     return {
-        **_input(entry),
+        **_input(entry, command=service.input_command_status(entry.id)),
         "samples": [
             {
                 "timestamp": sample.timestamp,

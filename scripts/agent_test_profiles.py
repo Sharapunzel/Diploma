@@ -855,7 +855,7 @@ def prepare(run: Path, profile: str, *, include_oidc=True) -> tuple[dict[str, st
     ), encoding="utf-8")
     compose = [*COMPOSE, "-f", str(ROOT / ("docker-compose.prod.yml" if production else "docker-compose.dev.yml"))]
     compose += ["-f", str(limits), "-p", project]
-    if profile in {"managed-production", "external-end-to-end"}:
+    if profile in {"managed-production", "external-end-to-end", "smoke-production"}:
         # Host-side assertions inspect the disposable database. Production
         # itself keeps PostgreSQL private; only this profile binds loopback.
         probe_ports = run / "managed-db-port.yml"
@@ -1735,8 +1735,9 @@ def end_to_end(compose: list[str], project: str, env: dict[str, str], run: Path,
 
 
 def tls_agent_smoke(compose: list[str], project: str, env: dict[str, str], run: Path,
-                    *, archive_only: bool = False) -> tuple[str, str]:
-    """Exercise the frontend renderer, claimed credentials and CA against the TLS listener."""
+                    *, archive_only: bool = False,
+                    session_only: bool = False) -> tuple[str, str]:
+    """Check the HTTPS browser session, optionally followed by legacy Kafka TLS delivery."""
     password = secrets.token_urlsafe(24)
     topic = "task21-tls-" + uuid4().hex[:12]
     profile_env = {**env, "TASK21_ADMIN_PASSWORD": password, "TASK21_TOPIC": topic,
@@ -1804,6 +1805,9 @@ def tls_agent_smoke(compose: list[str], project: str, env: dict[str, str], run: 
         finally:
             subprocess.run(["docker", "rm", "-f", browser_container], env=profile_env,
                            cwd=ROOT, check=False, capture_output=True, timeout=30)
+    if session_only:
+        print("Production HTTPS browser session passed", flush=True)
+        return password, topic
     command([NPM, "run", "test:browser", "--", "agents.tls.spec.ts", "--output", str(run / "playwright")],
             env=profile_env, cwd=ROOT / "frontend")
     if archive_only:
@@ -2120,12 +2124,12 @@ def main() -> None:
     parser.add_argument("--managed-agent-package-probe", type=Path,
         help="Install the Linux bundle and exercise the agent with isolated Kafka")
     parser.add_argument("--managed-agent-package-target",
-        choices=("ubuntu2404", "ubuntu2604", "debian13"), default="ubuntu2404",
-        help="Target OS for the managed Linux package probe")
+        choices=("all", "ubuntu2404", "ubuntu2604", "debian13", "rocky95", "rocky103"),
+        default="all", help="Target OS; all checks installed Ubuntu 24.04 DEB and Rocky 9.5 RPM")
     parser.add_argument("--managed-ingest-performance",
         choices=("matrix", "single", "triple", "mixed", "single-archive-control",
                  "single-archive-telemetry"),
-        help="Measure the installed 0.1.6 agent through Nginx HTTPS and durable ECS")
+        help="Measure the installed 0.1.7 agent through Nginx HTTPS and durable ECS")
     parser.add_argument("--managed-forward-remaining-case", choices=("all", "crash", "dual", "speed", "threshold", "secure", "rotation", "drain"),
         default="all", help="Select a remaining Forward gate case for a focused retry")
     parser.add_argument("--ingest-run-dir", help=argparse.SUPPRESS)
@@ -2348,7 +2352,9 @@ def main() -> None:
                                encoding="utf-8")
             compose += ["-f", str(overlay)]
         print(f"Profile={args.profile}; project={project}; run={run}", flush=True)
-        print(f"Addresses: PostgreSQL={env['POSTGRES_BIND']}, Kafka={env['KAFKA_TEST_BOOTSTRAP_SERVERS']}, proxy={env.get('HTTPS_BIND', env['PROXY_BIND'])}", flush=True)
+        kafka_address = ("private kafka:9092" if args.profile == "smoke-production"
+                         else env["KAFKA_TEST_BOOTSTRAP_SERVERS"])
+        print(f"Addresses: PostgreSQL={env['POSTGRES_BIND']}, Kafka={kafka_address}, proxy={env.get('HTTPS_BIND', env['PROXY_BIND'])}", flush=True)
         print("Secret variables: POSTGRES_PASSWORD_FILE, KAFKA_ADMIN_PASSWORD_FILE, KAFKA_READER_PASSWORD_FILE, AGENT_CREDENTIALS_KEY_FILE", flush=True)
         check_config(compose, project, env, run)
         if args.ingest_baseline in INGEST_MATRIX_SELECTORS:
@@ -2515,12 +2521,12 @@ def main() -> None:
                 if set(attached) != expected_network_names:
                     raise RuntimeError(f"Synthetic OIDC provider escaped its private network: {sorted(attached)}")
                 print(f"Synthetic IdP isolation passed: {network_name}, service oidc-idp:{env['OIDC_STUB_PORT']}", flush=True)
-            if args.profile == "external-end-to-end":
+            if args.profile in {"external-end-to-end", "smoke-production"}:
                 verify_private_kafka_metadata(compose, env)
             else:
                 verify_kafka_metadata(compose, env)
                 verify_api_metadata(compose, env)
-            if args.profile in {"end-to-end", "smoke-production"}:
+            if args.profile == "end-to-end":
                 verify_agent_metadata(compose, project, env)
             smoke_http(env, production)
             if args.archive_performance:
@@ -2622,7 +2628,9 @@ def main() -> None:
             if args.profile == "external-end-to-end":
                 external_end_to_end(compose, project, env, run)
             if args.profile == "smoke-production":
-                tls_agent_smoke(compose, project, env, run)
+                from managed_https_scenarios import run_managed_https_smoke
+                tls_agent_smoke(compose, project, env, run, session_only=True)
+                run_managed_https_smoke(compose, env, project, run, production=True)
         successful = True
     finally:
         cleanup_error = None
@@ -2656,15 +2664,19 @@ def main() -> None:
                 if builder:
                     command(["docker", "buildx", "rm", "--force", builder], env=env)
                     env.pop("BUILDX_BUILDER", None)
-                package_base = ({"ubuntu2404": "ubuntu:24.04",
-                                 "ubuntu2604": "ubuntu:26.04",
-                                 "debian13": "debian:13"}[args.managed_agent_package_target]
-                                if args.managed_agent_package_probe else
-                                "ubuntu:24.04" if args.profile in {
-                                    "managed-development", "managed-production"} else None)
+                if args.managed_agent_package_probe:
+                    from managed_agent_package_probe_runner import (DEFAULT_TARGETS,
+                                                                     PACKAGE_IMAGES)
+                    selected = (DEFAULT_TARGETS if args.managed_agent_package_target == "all"
+                                else (args.managed_agent_package_target,))
+                    package_bases = tuple(PACKAGE_IMAGES[item] for item in selected)
+                elif args.profile in {"managed-development", "managed-production"}:
+                    package_bases = ("ubuntu:24.04",)
+                else:
+                    package_bases = ()
                 remove_new_images(before, env, project or "", args.profile,
                                   owned_builder_images,
-                                  (package_base,) if package_base else ())
+                                  package_bases)
                 after = inventory(env)
                 (run / "docker-after.json").write_text(json.dumps(after, indent=2), encoding="utf-8")
                 if project and (args.ingest_baseline not in INGEST_MATRIX_SELECTORS or matrix_ownership_verified):

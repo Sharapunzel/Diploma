@@ -13,12 +13,12 @@ from scripts import managed_agent_package_probe_runner as runner
 
 
 def test_exact_final_deb_selected_with_old_package_present(tmp_path: Path):
-    old = tmp_path / "diploma-managed-agent_0.1.0+ubuntu2404_amd64.deb"
-    final = tmp_path / "diploma-managed-agent_0.1.2+ubuntu2404_amd64.deb"
+    old = tmp_path / "diploma-managed-agent_0.1.6+ubuntu2404_amd64.deb"
+    final = tmp_path / "diploma-managed-agent_0.1.7+ubuntu2404_amd64.deb"
     old.write_bytes(b"old")
     final.write_bytes(b"final")
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
-    (tmp_path / "SHA256SUMS-0.1.2.txt").write_text(
+    (tmp_path / "SHA256SUMS-0.1.7.txt").write_text(
         f"{digest}  {final.name}\n", encoding="utf-8")
 
     assert runner.checked_package(tmp_path, "ubuntu2404") == final
@@ -27,21 +27,46 @@ def test_exact_final_deb_selected_with_old_package_present(tmp_path: Path):
         runner.checked_package(tmp_path, "ubuntu2404")
 
 
-def test_staged_package_excludes_neighbor_file(tmp_path: Path):
+@pytest.mark.parametrize("target,name", [
+    ("ubuntu2404", "diploma-managed-agent_0.1.7+ubuntu2404_amd64.deb"),
+    ("rocky95", "diploma-managed-agent-0.1.7-1.x86_64.rpm"),
+])
+def test_staged_package_excludes_neighbor_file(tmp_path: Path, target: str,
+                                               name: str):
     packages = tmp_path / "packages"
     packages.mkdir()
-    final = packages / "diploma-managed-agent_0.1.2+ubuntu2404_amd64.deb"
+    final = packages / name
     final.write_bytes(b"final-test-package")
-    (packages / "SHA256SUMS-0.1.2.txt").write_text(
+    (packages / "SHA256SUMS-0.1.7.txt").write_text(
         f"{hashlib.sha256(final.read_bytes()).hexdigest()}  {final.name}\n",
         encoding="utf-8")
     (packages / "unrelated-private-data").write_text("synthetic", encoding="utf-8")
     stage = tmp_path / "run" / "selected-package"
-    result = runner.stage_probe_package(packages, "ubuntu2404", stage)
+    result = runner.stage_probe_package(packages, target, stage)
     assert result == stage / final.name
     assert sorted(path.name for path in stage.iterdir()) == sorted(
-        [final.name, "SHA256SUMS-0.1.2.txt"])
+        [final.name, "SHA256SUMS-0.1.7.txt"])
     assert not (stage / "unrelated-private-data").exists()
+
+
+def test_old_release_cannot_substitute_for_final_rpm(tmp_path: Path):
+    old = tmp_path / "diploma-managed-agent-0.1.6-1.x86_64.rpm"
+    old.write_bytes(b"old")
+    (tmp_path / "SHA256SUMS-0.1.6.txt").write_text(
+        f"{hashlib.sha256(old.read_bytes()).hexdigest()}  {old.name}\n",
+        encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="0.1.7"):
+        runner.checked_package(tmp_path, "rocky95")
+
+
+def test_rpm_manifest_mismatch_is_rejected(tmp_path: Path):
+    rpm = tmp_path / "diploma-managed-agent-0.1.7-1.x86_64.rpm"
+    rpm.write_bytes(b"installed-rpm")
+    (tmp_path / "SHA256SUMS-0.1.7.txt").write_text(
+        f"{hashlib.sha256(b'other-rpm').hexdigest()}  {rpm.name}\n",
+        encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256"):
+        runner.checked_package(tmp_path, "rocky103")
 
 
 def test_failed_dpkg_reports_stage_and_redacted_tail(monkeypatch):
@@ -64,7 +89,8 @@ def test_failed_dpkg_reports_stage_and_redacted_tail(monkeypatch):
 def test_new_target_image_is_removed_without_touching_existing_images(monkeypatch):
     old = "sha256:old ubuntu:24.04"
     new = "sha256:new ubuntu:26.04"
-    images = [old, new]
+    rpm_base = "sha256:rpm rockylinux/rockylinux:9.5"
+    images = [old, new, rpm_base]
     removed = []
 
     def fake_command(args, **_kwargs):
@@ -72,15 +98,15 @@ def test_new_target_image_is_removed_without_touching_existing_images(monkeypatc
             return ""
         if args[:3] == ["docker", "image", "rm"]:
             removed.append(args[3])
-            images.remove(new)
+            images[:] = [item for item in images if not item.startswith(args[3] + " ")]
             return ""
         raise AssertionError(args)
 
     monkeypatch.setattr(profiles, "inventory", lambda _env: {"images": images[:]})
     monkeypatch.setattr(profiles, "command", fake_command)
     profiles.remove_new_images({"images": [old]}, {}, "probe", "kafka-integration",
-                               extra_allowed_tags=("ubuntu:26.04",))
-    assert removed == ["sha256:new"]
+                               extra_allowed_tags=("ubuntu:26.04", "rockylinux/rockylinux:9.5"))
+    assert removed == ["sha256:new", "sha256:rpm"]
     assert images == [old]
 
 

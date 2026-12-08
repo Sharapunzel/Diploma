@@ -24,8 +24,8 @@ def sha256(path: Path) -> str:
 
 
 def build(agent: Path, fluent: Path, libraries: Path, output: Path,
-          packaging: Path, *, rpm_version: str = "0.1.6") -> None:
-    if rpm_version not in {"0.1.1", "0.1.2", "0.1.3", "0.1.4", "0.1.5", "0.1.6"}:
+          packaging: Path, *, rpm_version: str = "0.1.7") -> None:
+    if rpm_version not in {"0.1.1", "0.1.2", "0.1.3", "0.1.4", "0.1.5", "0.1.6", "0.1.7"}:
         raise ValueError("unsupported RPM version")
     top = Path("/build/rpmbuild")
     payload = top / "SOURCES" / "payload"
@@ -73,15 +73,21 @@ mkdir -p %{buildroot}
 cp -a %{_topdir}/SOURCES/payload/. %{buildroot}/
 
 %post
-if ! getent passwd diploma-fluent >/dev/null; then
-    useradd --system --no-create-home --shell /usr/sbin/nologin diploma-fluent || exit 1
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] &&
+        systemctl is-active --quiet diploma-managed-agent.service; then
+    systemctl stop diploma-managed-agent.service || exit 1
 fi
-install -d -m 0710 -o root -g diploma-fluent /var/lib/diploma-managed-agent || exit 1
-install -d -m 0750 -o root -g diploma-fluent /var/lib/diploma-managed-agent/fluent || exit 1
+/opt/diploma-managed-agent/managed-agent secure-linux-state || exit 1
+install -d -m 0700 -o root -g root /var/lib/diploma-managed-agent || exit 1
+install -d -m 0700 -o root -g root /var/lib/diploma-managed-agent/fluent || exit 1
 install -d -m 0700 -o root -g root /var/lib/diploma-managed-agent/tmp || exit 1
-systemctl daemon-reload || exit 1
-systemctl enable diploma-managed-agent.service >/dev/null || exit 1
-systemctl restart diploma-managed-agent.service || exit 1
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl enable diploma-managed-agent.service >/dev/null || exit 1
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || exit 1
+        systemctl restart diploma-managed-agent.service || exit 1
+    fi
+fi
 
 %preun
 if [ "$1" -eq 0 ]; then
@@ -112,7 +118,7 @@ if __name__ == "__main__":
     parser.add_argument("fluent", type=Path)
     parser.add_argument("libraries", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--rpm-version", default="0.1.6")
+    parser.add_argument("--rpm-version", default="0.1.7")
     args = parser.parse_args()
     build(args.agent, args.fluent, args.libraries, args.output,
           Path(__file__).resolve().parent, rpm_version=args.rpm_version)

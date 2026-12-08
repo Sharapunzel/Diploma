@@ -1,9 +1,9 @@
 #!/bin/sh
 # Package probe only: the container has no systemd PID 1.
-# Called only while dpkg runs; the normal systemctl stays available afterward.
+# Called only while dpkg or rpm runs; the normal systemctl stays available afterward.
 case "$1" in
     daemon-reload|restart|stop)
-        # These need a running systemd and are covered by the VM installation.
+        # A live systemd PID 1 is outside this container probe; the unit is checked statically.
         exit 0
         ;;
     enable|disable)

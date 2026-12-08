@@ -12,9 +12,15 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from cryptography import x509
+from cryptography.fernet import InvalidToken
 from cryptography.hazmat.primitives import hashes
 
-from ...agent_credentials import decrypt_pending, encrypt_pending
+from ...agent_credentials import (
+    decrypt_pending,
+    decrypt_registration_code,
+    encrypt_pending,
+    encrypt_registration_code,
+)
 from ...config import settings as app_settings
 from ...core.errors import DomainError
 from ...managed_identity import (
@@ -209,6 +215,31 @@ class ManagedAgentService:
         entries = self.repository.inputs(agent_id)
         return agent, entries
 
+    @staticmethod
+    def _safe_input_command(command: ManagedCommand | None) -> dict | None:
+        if command is None or command.kind not in {
+            "prepare_source", "sample_source", "activate_source", "stop_source",
+            "resume_source", "remove_source",
+        }:
+            return None
+        return {
+            "kind": command.kind,
+            "state": command.state,
+            "revision": command.revision,
+            "transition_at": command.updated_at or command.created_at,
+            # Agent outcomes are untrusted and may contain paths or secrets.
+            "reason": f"{command.kind}_failed" if command.state == "failed" else None,
+        }
+
+    def input_command_status(self, input_id: UUID) -> dict | None:
+        return self._safe_input_command(self.repository.input_command(input_id))
+
+    def input_command_statuses(self, agent_id: UUID) -> dict[UUID, dict | None]:
+        return {
+            input_id: self._safe_input_command(command)
+            for input_id, command in self.repository.input_commands(agent_id).items()
+        }
+
     def endpoint_status(self, agent: ManagedAgent) -> dict:
         def safe_settings(value: object) -> dict | None:
             if not isinstance(value, dict):
@@ -396,9 +427,57 @@ class ManagedAgentService:
             "matches_truncated": isinstance(matched, list) and len(matched) > len(matches),
         }
 
-    def create_agent(self, name: str, os_kind: str) -> dict:
+    def create_agent(
+        self,
+        name: str,
+        os_kind: str,
+        *,
+        idempotency_key: UUID | None = None,
+        actor_id: UUID | None = None,
+    ) -> dict:
         if not name.strip() or len(name) > 120 or os_kind not in {"linux", "windows"}:
             _fail("invalid_agent", 422)
+        if (idempotency_key is None) != (actor_id is None):
+            _fail("invalid_agent_creation_key", 422)
+        name = name.strip()
+        key_file = None
+        if idempotency_key is not None:
+            key_file = app_settings.agent_credentials_key_file
+            if key_file is None or not key_file.is_file():
+                _fail("credential_encryption_unavailable", 503)
+            self.repository.creation_lock(idempotency_key)
+            previous = self.repository.agent_by_creation_key(idempotency_key)
+            if previous is not None:
+                if (
+                    previous.create_idempotency_actor_id != actor_id
+                    or previous.name != name
+                    or previous.os_kind != os_kind
+                ):
+                    _fail("idempotency_key_conflict")
+                if (
+                    previous.revoked_at is not None
+                    or previous.deleted_at is not None
+                    or previous.registration_consumed_at is not None
+                    or previous.control_secret_hash is not None
+                    or previous.registration_expires_at is None
+                    or previous.registration_expires_at <= datetime.now(UTC)
+                    or previous.registration_code_hash is None
+                    or previous.registration_code_ciphertext is None
+                ):
+                    _fail("registration_code_unavailable")
+                try:
+                    code = decrypt_registration_code(
+                        key_file, previous.registration_code_ciphertext
+                    )
+                except (OSError, ValueError, InvalidToken):
+                    _fail("credential_encryption_unavailable", 503)
+                if not hmac.compare_digest(previous.registration_code_hash, _digest(code)):
+                    _fail("credential_encryption_unavailable", 503)
+                return {
+                    "agent_id": str(previous.id),
+                    "registration_code": code,
+                    "expires_at": previous.registration_expires_at.isoformat(),
+                }
         connection = self.repository.connection(INTERNAL_CONNECTION_ID, lock=True)
         if connection is None:
             if self.repository.internal_connection_name_taken():
@@ -426,12 +505,19 @@ class ManagedAgentService:
         ):
             _fail("managed_connection_configuration_invalid")
         code = secrets.token_urlsafe(32)
+        try:
+            encrypted_code = encrypt_registration_code(key_file, code) if key_file else None
+        except (OSError, ValueError):
+            _fail("credential_encryption_unavailable", 503)
         agent = ManagedAgent(
             id=uuid4(),
-            name=name.strip(),
+            name=name,
             os_kind=os_kind,
             connection_id=connection.id,
             registration_code_hash=_digest(code),
+            registration_code_ciphertext=encrypted_code,
+            create_idempotency_key=idempotency_key,
+            create_idempotency_actor_id=actor_id,
             registration_expires_at=datetime.now(UTC) + timedelta(minutes=15),
             desired_settings={},
             applied_settings={},
@@ -484,6 +570,7 @@ class ManagedAgentService:
                 _fail("registration_rejected", 401)
             agent.registration_verifier_hash = _digest(verifier)
             agent.registration_consumed_at = datetime.now(UTC)
+            agent.registration_code_ciphertext = None
         elif agent.registration_verifier_hash is None or not hmac.compare_digest(
             agent.registration_verifier_hash, _digest(verifier)
         ):
@@ -506,6 +593,7 @@ class ManagedAgentService:
     @staticmethod
     def _finalize_enrollment(agent: ManagedAgent) -> None:
         agent.registration_code_hash = None
+        agent.registration_code_ciphertext = None
         agent.registration_verifier_hash = None
         agent.registration_expires_at = None
         agent.registration_consumed_at = None
@@ -1007,6 +1095,7 @@ class ManagedAgentService:
         agent.ingest_secret_hash = None
         agent.pending_control_secret_hash = None
         agent.pending_ingest_secret_hash = None
+        agent.registration_code_ciphertext = None
         self.repository.commit()
         return {"source_ids": sources, "status": "revoked"}
 

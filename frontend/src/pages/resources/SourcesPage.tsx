@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Button, Input, Modal, Select, Table, Tag } from "antd";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { useStores } from "../../app/providers/StoresProvider";
 import {
   ManagedApi,
@@ -69,6 +69,7 @@ const commandStates: Record<string, string> = {
 export function SourcesPage() {
   const { id: selectedId } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const { api, session } = useStores();
   const managed = useMemo(() => new ManagedApi(api), [api]);
   const resources = useMemo(() => new ResourcesApi(api), [api]);
@@ -107,14 +108,22 @@ export function SourcesPage() {
   const [unknownOutcome, setUnknownOutcome] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState("");
+  const [removalGuide, setRemovalGuide] = useState<
+    "history" | "waiting" | null
+  >(null);
   const canWrite = session.has("sources.write");
   const linked = selected ? links[selected.id] : undefined;
   const focused = selected ? telemetry[selected.id] : undefined;
+  const requestedInputRemoval = (
+    location.state as { requestedInputRemoval?: string } | null
+  )?.requestedInputRemoval;
 
   const refresh = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true);
-      setError(null);
+    async (signal?: AbortSignal, quiet = false) => {
+      if (!quiet) {
+        setLoading(true);
+        setError(null);
+      }
       try {
         let nextSources: KafkaSource[];
         let nextSelected: KafkaSource | null = null;
@@ -127,7 +136,7 @@ export function SourcesPage() {
               if (!signal?.aborted) {
                 setSelected(null);
                 setMissing(true);
-                setLoading(false);
+                if (!quiet) setLoading(false);
               }
               return;
             }
@@ -149,6 +158,7 @@ export function SourcesPage() {
         const nextManagedSources: Record<string, boolean> = {};
         let nextLegacyReadError = false;
         let nextLinkState: "loaded" | "forbidden" | "error" = "loaded";
+        let linksRead = false;
         if (!session.has("agents.read")) nextLinkState = "forbidden";
         else if (nextSources.length) {
           try {
@@ -159,6 +169,7 @@ export function SourcesPage() {
             result.forEach(({ source_id, agent, input }) => {
               nextLinks[source_id] = { agent, input };
             });
+            linksRead = true;
           } catch {
             nextLinkState = "error";
           }
@@ -178,7 +189,7 @@ export function SourcesPage() {
           }
         }
         const nextNormalizers: Normalizer[] = [];
-        if (session.has("normalizers.read")) {
+        if (!quiet && session.has("normalizers.read")) {
           if (selectedId) {
             const result = await resources.normalizers(
               0,
@@ -238,8 +249,8 @@ export function SourcesPage() {
           setSelected(nextSelected);
           setMissing(false);
           setTotal(nextTotal);
-          setNormalizers(nextNormalizers);
-          setLinks(nextLinks);
+          if (!quiet) setNormalizers(nextNormalizers);
+          if (linksRead || nextLinkState !== "error") setLinks(nextLinks);
           setLegacyLinks(nextLegacyLinks);
           setManagedSources(nextManagedSources);
           setLegacyReadError(nextLegacyReadError);
@@ -250,7 +261,7 @@ export function SourcesPage() {
       } catch (issue) {
         if (!signal?.aborted) setError(issue);
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (!signal?.aborted && !quiet) setLoading(false);
       }
     },
     [resources, managed, session, selectedId, page, search, normalizerSearch],
@@ -261,6 +272,86 @@ export function SourcesPage() {
     void refresh(controller.signal);
     return () => controller.abort();
   }, [refresh, session.version]);
+  const observingRemoval =
+    !!selectedId &&
+    !selected?.is_archived &&
+    !!linked &&
+    ((["stopping", "draining", "resuming", "removing"].includes(
+      linked.input.state,
+    ) &&
+      (!focused?.command ||
+        ["pending", "accepted", "waiting", "applied"].includes(
+          focused.command.state,
+        ))) ||
+      (linked.agent.revoked && linked.input.state === "draining") ||
+      selected?.removal_state === "draining" ||
+      ["pending", "accepted", "waiting"].includes(
+        focused?.command?.state || "",
+      ));
+  useEffect(() => {
+    if (!observingRemoval) return;
+    const controller = new AbortController();
+    let active = true;
+    let busy = false;
+    const timer = window.setInterval(() => {
+      if (!active || busy) return;
+      busy = true;
+      void refresh(controller.signal, true).finally(() => {
+        busy = false;
+      });
+    }, 4000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      controller.abort();
+    };
+  }, [observingRemoval, refresh]);
+  useEffect(() => {
+    if (!requestedInputRemoval || !selected || !linked || !canWrite) return;
+    if (linked.input.input_id !== requestedInputRemoval) return;
+    navigate(location.pathname, { replace: true, state: null });
+    if (selected.is_archived || linked.input.state === "removed") {
+      setRemovalGuide("history");
+    } else if (
+      linked.agent.revoked
+        ? !["draining", "removed"].includes(linked.input.state)
+        : ["active", "paused", "paused_with_gap"].includes(linked.input.state)
+    ) {
+      setRemovalGuide(null);
+      setUnknownOutcome(false);
+      setConfirm({
+        label: selected.name,
+        input: linked.input,
+        action: "remove",
+        revoked: linked.agent.revoked,
+      });
+    } else {
+      setRemovalGuide("waiting");
+    }
+  }, [
+    requestedInputRemoval,
+    selected,
+    linked,
+    canWrite,
+    navigate,
+    location.pathname,
+  ]);
+  useEffect(() => {
+    if (
+      removalGuide === "waiting" &&
+      selected &&
+      (selected.is_archived ||
+        !linked ||
+        (focused?.command &&
+          !["pending", "accepted", "waiting", "applied"].includes(
+            focused.command.state,
+          )) ||
+        !["stopping", "draining", "resuming", "removing"].includes(
+          linked.input.state,
+        ))
+    )
+      setRemovalGuide(null);
+  }, [removalGuide, selected, linked, focused]);
 
   const retryTelemetry = async (id: string) => {
     setTelemetryErrors((current) => {
@@ -344,10 +435,24 @@ export function SourcesPage() {
       !item.revoked;
     void run(
       async () => {
-        await managed.inputAction(
+        const nextInput = await managed.inputAction(
           item.input.input_id,
           firstStop ? "stop" : (item.action as "stop" | "resume" | "remove"),
         );
+        if (nextInput.source_id) {
+          const sourceId = nextInput.source_id;
+          setLinks((current) => {
+            const previous = current[sourceId];
+            return previous
+              ? { ...current, [sourceId]: { ...previous, input: nextInput } }
+              : current;
+          });
+          setTelemetry((current) => {
+            const next = { ...current };
+            delete next[sourceId];
+            return next;
+          });
+        }
         setConfirm(null);
         setUnknownOutcome(false);
       },
@@ -465,10 +570,13 @@ export function SourcesPage() {
     const item = links[source.id];
     if (!canWrite) return null;
     if (source.is_archived) return null;
+    if (linkReadState === "error")
+      return (
+        <span>Управление недоступно: связь с агентом не подтверждена.</span>
+      );
     if (
       !item &&
-      (linkReadState === "error" ||
-        legacyReadError ||
+      (legacyReadError ||
         managedSources[source.id] === true ||
         (linkReadState === "forbidden" && managedSources[source.id] !== false))
     )
@@ -557,6 +665,19 @@ export function SourcesPage() {
 
   return (
     <main className={styles.page}>
+      {removalGuide && (
+        <Alert
+          type="info"
+          showIcon
+          closable
+          message={
+            removalGuide === "history"
+              ? "Источник уже находится в истории; сохранённые события доступны."
+              : "Удаление ожидает завершения текущей стадии остановки или обработки остатка. Состояние источника показано ниже."
+          }
+          onClose={() => setRemovalGuide(null)}
+        />
+      )}
       {notice && (
         <Alert
           type="success"

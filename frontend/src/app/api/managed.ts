@@ -69,6 +69,13 @@ export type ManagedInput = {
   sample_ready: boolean;
   frozen: boolean;
   state: string;
+  command?: {
+    state: string;
+    kind: string;
+    revision: number;
+    transition_at: string | null;
+    reason: string | null;
+  } | null;
   warning: string | null;
   drain_warning: string | null;
   uncertain_delivery_risk_accepted_at: string | null;
@@ -190,11 +197,14 @@ export class ManagedApi {
     method = "GET",
     body?: unknown,
     signal?: AbortSignal,
+    extraHeaders?: Record<string, string>,
   ) {
     return this.api.request<T>(path, {
       method,
-      headers:
-        body === undefined ? undefined : { "Content-Type": "application/json" },
+      headers: {
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...extraHeaders,
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal,
       cache: "no-store",
@@ -228,12 +238,18 @@ export class ManagedApi {
       signal,
     );
   }
-  createAgent(name: string, os_kind: "linux" | "windows") {
+  createAgent(
+    name: string,
+    os_kind: "linux" | "windows",
+    idempotencyKey: string,
+  ) {
     return this.request<{
       agent_id: string;
       registration_code: string;
       expires_at: string;
-    }>("/managed-agents", "POST", { name, os_kind });
+    }>("/managed-agents", "POST", { name, os_kind }, undefined, {
+      "Idempotency-Key": idempotencyKey,
+    });
   }
   renameAgent(id: string, name: string) {
     return this.request<ManagedAgent>(`/managed-agents/${id}`, "PATCH", {

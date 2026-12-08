@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -26,6 +26,22 @@ from ..protocols.managed_agents import ManagedConnectionConflict
 class SqlAlchemyManagedAgentRepository:
     def __init__(self, session: Session):
         self.session = session
+
+    def creation_lock(self, key: UUID) -> None:
+        # A retry must wait for an uncommitted first creation before looking it up.
+        self.session.execute(
+            select(func.pg_advisory_xact_lock(
+                func.hashtextextended(f"managed-agent-create:{key}", 0)
+            ))
+        )
+
+    def agent_by_creation_key(self, key: UUID) -> ManagedAgent | None:
+        return self.session.scalar(
+            select(ManagedAgent)
+            .where(ManagedAgent.create_idempotency_key == key)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
 
     def agent(self, agent_id: UUID, *, lock: bool = False) -> ManagedAgent | None:
         if lock:
@@ -89,6 +105,27 @@ class SqlAlchemyManagedAgentRepository:
 
     def command(self, command_id: UUID) -> ManagedCommand | None:
         return self.session.get(ManagedCommand, command_id)
+
+    def input_command(self, input_id: UUID) -> ManagedCommand | None:
+        return self.session.scalar(
+            select(ManagedCommand)
+            .where(ManagedCommand.input_id == input_id)
+            .order_by(ManagedCommand.revision.desc())
+            .limit(1)
+        )
+
+    def input_commands(self, agent_id: UUID) -> dict[UUID, ManagedCommand]:
+        # PostgreSQL DISTINCT ON selects one latest command for each input.
+        commands = self.session.scalars(
+            select(ManagedCommand)
+            .where(
+                ManagedCommand.agent_id == agent_id,
+                ManagedCommand.input_id.is_not(None),
+            )
+            .distinct(ManagedCommand.input_id)
+            .order_by(ManagedCommand.input_id, ManagedCommand.revision.desc())
+        )
+        return {command.input_id: command for command in commands}
 
     def endpoint_command(self, agent_id: UUID) -> ManagedCommand | None:
         return self.session.scalar(

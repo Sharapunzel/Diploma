@@ -42,3 +42,20 @@ def decrypt_pending(key_file, encrypted: str) -> tuple[str, str]:
         Fernet(key_file.read_bytes().strip()).decrypt(encrypted.encode()).decode().split("\n", 1)
     )
     return username, password
+
+
+def encrypt_registration_code(key_file, code: str) -> str:
+    from cryptography.fernet import Fernet
+
+    key = key_file.read_bytes().strip()
+    return Fernet(key).encrypt(b"managed-registration-v1:" + code.encode("ascii")).decode("ascii")
+
+
+def decrypt_registration_code(key_file, encrypted: str) -> str:
+    from cryptography.fernet import Fernet
+
+    value = Fernet(key_file.read_bytes().strip()).decrypt(encrypted.encode("ascii"))
+    prefix = b"managed-registration-v1:"
+    if not value.startswith(prefix):
+        raise ValueError("Invalid managed registration code ciphertext")
+    return value[len(prefix):].decode("ascii")

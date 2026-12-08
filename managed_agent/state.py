@@ -42,9 +42,8 @@ class State:
         if not path.parent.exists():
             private_directory(path.parent)
         elif os.name != "nt":
-            # The running supervisor deliberately grants its Fluent Bit group
-            # traverse-only access to this parent. A read-only status command
-            # must not revoke that access while sources are active.
+            # Accept legacy 0710 state before the package's root migration;
+            # the running 0.1.7 service and local setup use 0700.
             mode = stat.S_IMODE(path.parent.stat().st_mode)
             if mode not in (0o700, 0o710):
                 raise PermissionError("control state directory has unsafe mode")

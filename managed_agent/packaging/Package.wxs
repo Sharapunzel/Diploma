@@ -1,12 +1,26 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="Diploma Managed Log Agent"
            Manufacturer="Diploma project"
-           Version="0.1.6"
+           Version="0.1.7"
            UpgradeCode="7D1472D1-53F8-45CA-9B9E-C73AA404C3B5"
            Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer managed agent is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <CustomAction Id="RejectUnsafeInstallFolder"
+                  Error="Choose an installation folder inside Program Files so ordinary users cannot replace service files." />
+    <Binary Id="InstallPathGuard" SourceFile="!(bindpath.Payload)\install-path-guard.exe" />
+    <CustomAction Id="CheckInstallFolderAcl" BinaryRef="InstallPathGuard"
+                  ExeCommand="&quot;[INSTALLFOLDER]managed-agent.exe&quot;"
+                  Execute="immediate" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="RejectUnsafeInstallFolder" After="CostFinalize"
+              Condition="NOT Installed AND (NOT (INSTALLFOLDER ~&lt;&lt; ProgramFiles64Folder) OR INSTALLFOLDER = ProgramFiles64Folder OR INSTALLFOLDER &gt;&lt; &quot;..&quot;)" />
+      <Custom Action="CheckInstallFolderAcl" After="RejectUnsafeInstallFolder"
+              Condition="NOT Installed" />
+    </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Diploma Managed Agent" />
@@ -14,6 +28,10 @@
 
     <Component Id="AgentService" Directory="INSTALLFOLDER" Guid="*">
       <File Id="AgentExe" Source="!(bindpath.Payload)\managed-agent.exe" KeyPath="yes" />
+      <CreateFolder>
+        <!-- Protect the chosen directory before installing files or starting the service. -->
+        <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+      </CreateFolder>
       <ServiceInstall Id="ManagedServiceInstall"
                       Name="DiplomaManagedAgent"
                       DisplayName="Diploma Managed Log Agent"

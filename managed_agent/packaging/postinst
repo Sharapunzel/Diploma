@@ -1,13 +1,17 @@
 #!/bin/sh
 set -eu
-if ! getent passwd diploma-fluent >/dev/null; then
-    useradd --system --no-create-home --shell /usr/sbin/nologin diploma-fluent
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] &&
+        systemctl is-active --quiet diploma-managed-agent.service; then
+    systemctl stop diploma-managed-agent.service
 fi
-install -d -m 0710 -o root -g diploma-fluent /var/lib/diploma-managed-agent
-install -d -m 0750 -o root -g diploma-fluent /var/lib/diploma-managed-agent/fluent
+/opt/diploma-managed-agent/managed-agent secure-linux-state
+install -d -m 0700 -o root -g root /var/lib/diploma-managed-agent
+install -d -m 0700 -o root -g root /var/lib/diploma-managed-agent/fluent
 install -d -m 0700 -o root -g root /var/lib/diploma-managed-agent/tmp
 if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload
     systemctl enable diploma-managed-agent.service >/dev/null
-    systemctl restart diploma-managed-agent.service
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl restart diploma-managed-agent.service
+    fi
 fi

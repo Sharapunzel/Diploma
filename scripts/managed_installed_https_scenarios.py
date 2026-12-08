@@ -61,8 +61,8 @@ def _wait(label: str, condition, *, seconds: int = 120) -> None:
 
 def _package(run: Path) -> Path:
     source = ROOT / "dist" / "managed-agent"
-    name = "diploma-managed-agent_0.1.6+ubuntu2404_amd64.deb"
-    manifest = source / "SHA256SUMS-0.1.6.txt"
+    name = "diploma-managed-agent_0.1.7+ubuntu2404_amd64.deb"
+    manifest = source / "SHA256SUMS-0.1.7.txt"
     checks = {name: digest for digest, name in (
         line.split("  ", 1) for line in manifest.read_text(
             encoding="utf-8").splitlines() if line.strip()
@@ -179,15 +179,15 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
              "install -d /probe/bin && install -d -m 700 /probe/state && "
              "install -m 755 /probe/packages/systemctl /probe/bin/systemctl && "
              "PATH=/probe/bin:$PATH dpkg -i "
-             "/probe/packages/diploma-managed-agent_0.1.6+ubuntu2404_amd64.deb "
+             "/probe/packages/diploma-managed-agent_0.1.7+ubuntu2404_amd64.deb "
              ">/tmp/dpkg.log 2>&1 && "
              "printf 'ok installed HTTPS Tail\\n' > /tmp/managed-agent.log",
              timeout=300)
         version = _run("docker", "exec", name,
                        "/opt/diploma-managed-agent/managed-agent", "version")
-        if "0.1.6" not in version:
+        if "0.1.7" not in version:
             raise RuntimeError("installed agent version mismatch")
-        print("Installed 0.1.6 DEB and bundled Fluent Bit", flush=True)
+        print("Installed 0.1.7 DEB and bundled Fluent Bit", flush=True)
         _run("docker", "exec", "-d", name, "sh", "-c",
              "socat TCP-LISTEN:443,bind=127.0.0.1,fork,reuseaddr "
              f"TCP:proxy:{proxy_port} >/tmp/relay.log 2>&1")
@@ -231,7 +231,7 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
         _run("docker", "exec", "-d", name, "sh", "-c",
              "/opt/diploma-managed-agent/managed-agent --state-dir /probe/state "
              "run --fluent-bin /opt/diploma-managed-agent/fluent-bit-wrapper "
-             "--fluent-user root --poll-interval 0.5 >/tmp/agent-service.log 2>&1")
+             "--poll-interval 0.5 >/tmp/agent-service.log 2>&1")
 
         def topic_ready(source_id: UUID | None) -> bool:
             with database.session_factory() as session:
@@ -327,7 +327,7 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
             _archive_and_read_same_event(
                 database, env, run, compose, command, source_id, event_id,
                 "ok installed HTTPS Tail", expected_metadata)
-        print("Installed 0.1.6 DEB: HTTPS Nginx enrollment, Tail sample, work ECS, drain passed",
+        print("Installed 0.1.7 DEB: HTTPS Nginx enrollment, Tail sample, work ECS, drain passed",
               flush=True)
     except Exception:
         if container_started:

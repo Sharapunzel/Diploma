@@ -24,8 +24,15 @@ import {
   type RuleV1,
 } from "../../app/api/normalizers";
 import { AppRequestError } from "../../app/ui/AppRequestError";
+import { ApiError } from "../../app/api/client";
 import { AgentInstallWizard } from "../agents/AgentInstallWizard";
 import { NormalizerEditor } from "../../widgets/normalizers/NormalizerEditor";
+import { FieldHelp } from "../../shared/ui/FieldHelp";
+import {
+  inputProgress,
+  inputNeedsObservation,
+  sampleProgress,
+} from "../../features/agents/managedProgress";
 import styles from "./IngestPage.module.css";
 
 const draftKey = "diploma:source-wizard";
@@ -37,18 +44,30 @@ const inputStates: Record<string, string> = {
   failed: "Ошибка",
   cancelled: "Отменён",
 };
-const sampleStates: Record<string, string> = {
-  pending: "Ожидает агента",
-  applied: "Проба выполнена",
-  failed: "Проба не удалась",
-};
+type UnknownSample = { inputId: string; priorRunId: string | null };
 type SafeDraft = {
   name: string;
   description: string;
   agentId: string;
   inputId: string;
   step: number;
+  unknownInputSave?: UnknownInputSave | null;
+  unknownSample?: UnknownSample | null;
 };
+type UnknownInputSave =
+  | {
+      kind: "create";
+      agentId: string;
+      beforeIds: string[];
+      settings: InputSettings;
+    }
+  | {
+      kind: "update";
+      inputId: string;
+      priorRevision: number;
+      priorDraftId: string;
+      settings: InputSettings;
+    };
 function readDraft(): SafeDraft {
   try {
     return {
@@ -96,6 +115,26 @@ function validateSelector(
   }
   return null;
 }
+function sameInputSettings(left: InputSettings, right: InputSettings): boolean {
+  return (
+    left.kind === right.kind &&
+    left.selector === right.selector &&
+    left.read_from_head === right.read_from_head &&
+    left.refresh_interval === right.refresh_interval &&
+    left.rotate_wait === right.rotate_wait &&
+    left.interval_sec === right.interval_sec
+  );
+}
+function mayHaveCommitted(issue: unknown): boolean {
+  return (
+    !(issue instanceof ApiError) ||
+    issue.code === "invalid_response" ||
+    issue.status === 0 ||
+    issue.status >= 500 ||
+    issue.status === 408 ||
+    issue.status === 429
+  );
+}
 
 export function ManagedSourceWizard({
   open,
@@ -141,13 +180,47 @@ export function ManagedSourceWizard({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState("");
+  const [unknownInputSave, setUnknownInputSave] =
+    useState<UnknownInputSave | null>(initial.unknownInputSave ?? null);
+  const [unknownSample, setUnknownSample] = useState<UnknownSample | null>(
+    initial.unknownSample ?? null,
+  );
   const selectedAgent = agents.find((agent) => agent.agent_id === agentId);
   const sample = input?.sample_ready && input.samples?.[0];
+  const samplePending = input
+    ? sampleProgress(input)?.terminal === false ||
+      unknownSample?.inputId === input.input_id
+    : false;
   const sampleIdentity =
     input && sample
       ? `${input.input_id}:${input.draft_id}:${input.sample_run_id}:${sample.delivery_id}`
       : "";
   const normalizer = normalizers.find((item) => item.id === normalizerId);
+  const writeUnknownDraft = (
+    save: UnknownInputSave | null,
+    sampleIntent: UnknownSample | null,
+  ) => {
+    sessionStorage.setItem(
+      draftKey,
+      JSON.stringify({
+        name,
+        description,
+        agentId,
+        inputId,
+        step,
+        unknownInputSave: save,
+        unknownSample: sampleIntent,
+      } satisfies SafeDraft),
+    );
+  };
+  const rememberInputSave = (value: UnknownInputSave | null) => {
+    writeUnknownDraft(value, unknownSample);
+    setUnknownInputSave(value);
+  };
+  const rememberSample = (value: UnknownSample | null) => {
+    writeUnknownDraft(unknownInputSave, value);
+    setUnknownSample(value);
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -170,9 +243,20 @@ export function ManagedSourceWizard({
         agentId,
         inputId,
         step,
+        unknownInputSave,
+        unknownSample,
       } satisfies SafeDraft),
     );
-  }, [open, name, description, agentId, inputId, step]);
+  }, [
+    open,
+    name,
+    description,
+    agentId,
+    inputId,
+    step,
+    unknownInputSave,
+    unknownSample,
+  ]);
   useEffect(() => {
     if (!open || !agentId) return;
     const controller = new AbortController();
@@ -203,25 +287,36 @@ export function ManagedSourceWizard({
     return () => controller.abort();
   }, [open, inputId, managed]);
   useEffect(() => {
-    if (
-      !open ||
-      !input ||
-      !["draft", "prepared"].includes(input.state) ||
-      (input.state === "prepared" && !input.sample_run_id) ||
-      input.sample_ready
-    )
-      return;
-    const timer = window.setTimeout(
-      () =>
-        void managed
-          .input(input.input_id)
-          .then((next) => {
-            if (next.draft_id === input.draft_id) setInput(next);
-          })
-          .catch(setError),
-      2500,
-    );
-    return () => window.clearTimeout(timer);
+    if (!open || !input || !inputNeedsObservation(input)) return;
+    let active = true;
+    let timer: number;
+    const inputId = input.input_id;
+    const draftId = input.draft_id;
+    const sampleRunId = input.sample_run_id;
+    const observe = async () => {
+      try {
+        const next = await managed.input(inputId);
+        if (!active) return;
+        setInput((current) =>
+          current?.input_id === inputId &&
+          current.draft_id === draftId &&
+          current.sample_run_id === sampleRunId
+            ? next
+            : current,
+        );
+        if (inputNeedsObservation(next))
+          timer = window.setTimeout(() => void observe(), 2500);
+      } catch (issue) {
+        if (!active) return;
+        setError(issue);
+        timer = window.setTimeout(() => void observe(), 5000);
+      }
+    };
+    timer = window.setTimeout(() => void observe(), 2500);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   }, [open, input, managed]);
   useEffect(() => {
     if (!open || step !== 2) return;
@@ -287,6 +382,7 @@ export function ManagedSourceWizard({
   };
   const saveInput = () =>
     void run(async () => {
+      if (unknownInputSave) return;
       const problem = validateSelector(settings, selectedAgent);
       if (problem) throw new Error(problem);
       if (!selectedAgent?.registered)
@@ -294,10 +390,34 @@ export function ManagedSourceWizard({
       if (inputId && (!input || input.input_id !== inputId))
         throw new Error("Дождитесь загрузки выбранного черновика входа.");
       const creating = !input || input.frozen;
-      const next =
-        input && !input.frozen
-          ? await managed.updateInput(input.input_id, settings)
-          : await managed.createInput(agentId, settings);
+      const before = creating ? await managed.agent(agentId) : null;
+      const requestedSettings = { ...settings };
+      const saveIntent: UnknownInputSave = creating
+        ? {
+            kind: "create",
+            agentId,
+            beforeIds: (before?.inputs || []).map((item) => item.input_id),
+            settings: requestedSettings,
+          }
+        : {
+            kind: "update",
+            inputId: input!.input_id,
+            priorRevision: input!.desired_revision,
+            priorDraftId: input!.draft_id,
+            settings: requestedSettings,
+          };
+      writeUnknownDraft(saveIntent, unknownSample);
+      let next: ManagedInput;
+      try {
+        next =
+          input && !input.frozen
+            ? await managed.updateInput(input.input_id, requestedSettings)
+            : await managed.createInput(agentId, requestedSettings);
+      } catch (issue) {
+        rememberInputSave(mayHaveCommitted(issue) ? saveIntent : null);
+        throw issue;
+      }
+      rememberInputSave(null);
       if (creating) createdInputIds.current.add(next.input_id);
       setInput(next);
       setInputId(next.input_id);
@@ -309,8 +429,38 @@ export function ManagedSourceWizard({
     });
   const startSample = () =>
     void run(async () => {
-      if (!input || input.state !== "prepared" || input.frozen) return;
-      const result = await managed.sample(input.input_id);
+      if (
+        !input ||
+        input.state !== "prepared" ||
+        input.frozen ||
+        unknownSample?.inputId === input.input_id
+      )
+        return;
+      const inputId = input.input_id;
+      const priorRunId = input.sample_run_id;
+      const sampleIntent = { inputId, priorRunId };
+      writeUnknownDraft(unknownInputSave, sampleIntent);
+      let result: { sample_run_id: string };
+      try {
+        result = await managed.sample(inputId);
+      } catch (issue) {
+        if (!mayHaveCommitted(issue)) {
+          rememberSample(null);
+          throw issue;
+        }
+        rememberSample(sampleIntent);
+        const current = await managed.input(inputId);
+        setInput(current);
+        if (current.sample_run_id !== priorRunId) {
+          rememberSample(null);
+          setNotice(
+            "Проба найдена на сервере; результат появится автоматически.",
+          );
+          return;
+        }
+        throw issue;
+      }
+      rememberSample(null);
       setInput({
         ...input,
         sample_run_id: result.sample_run_id,
@@ -320,17 +470,74 @@ export function ManagedSourceWizard({
       });
       setPreview(null);
       setPreviewIdentity("");
-      setNotice("Проба запущена. Ожидается ответ агента.");
+      setNotice("Проба отправлена. Результат появится здесь автоматически.");
     });
-  const checkSample = () =>
+  const readUnknownInputSave = () =>
     void run(async () => {
-      if (!input) return;
-      const next = await managed.input(input.input_id);
-      if (next.draft_id !== input.draft_id)
-        throw new Error(
-          "Черновик изменился. Старый образец больше не подходит.",
+      if (!unknownInputSave) return;
+      if (unknownInputSave.kind === "update") {
+        const current = await managed.input(unknownInputSave.inputId);
+        setInput(current);
+        setInputId(current.input_id);
+        setAgentId(current.agent_id);
+        setSettings(current.desired_settings);
+        if (
+          current.desired_revision > unknownInputSave.priorRevision &&
+          current.draft_id !== unknownInputSave.priorDraftId &&
+          sameInputSettings(current.desired_settings, unknownInputSave.settings)
+        ) {
+          rememberInputSave(null);
+          setNotice(
+            "Новая редакция с запрошенными настройками найдена. Проверьте её перед следующей операцией.",
+          );
+        } else {
+          setNotice(
+            "Запрошенная редакция пока не подтверждена. Первый запрос ещё может завершиться; не отправляйте сохранение повторно.",
+          );
+        }
+        return;
+      }
+      const detail = await managed.agent(unknownInputSave.agentId);
+      setAgentInputs(detail.inputs || []);
+      const candidates = (detail.inputs || []).filter(
+        (item) =>
+          !unknownInputSave.beforeIds.includes(item.input_id) &&
+          !item.source_id &&
+          !item.frozen &&
+          item.state !== "cancelled" &&
+          sameInputSettings(item.desired_settings, unknownInputSave.settings),
+      );
+      if (candidates.length === 1) {
+        setNotice(
+          `Найден возможный вход ${candidates[0].input_id}. Его связь с потерянным запросом не доказана. Проверьте карточку агента; найденный вход не будет отменён при закрытии этого мастера.`,
         );
-      setInput(next);
+      } else if (candidates.length === 0) {
+        setNotice(
+          "Новый вход пока не виден. Первый запрос ещё может завершиться; не отправляйте создание повторно.",
+        );
+      } else {
+        setNotice(
+          "Найдено несколько новых входов с такими настройками. Проверьте их в карточке агента перед новой попыткой.",
+        );
+      }
+    });
+  const readUnknownSample = () =>
+    void run(async () => {
+      if (!unknownSample) return;
+      const current = await managed.input(unknownSample.inputId);
+      setInput(current);
+      setInputId(current.input_id);
+      setAgentId(current.agent_id);
+      if (current.sample_run_id !== unknownSample.priorRunId) {
+        rememberSample(null);
+        setNotice(
+          "Новая проба найдена на сервере. Дождитесь её подтверждённого итога.",
+        );
+      } else {
+        setNotice(
+          "Проба пока не видна. Первый запрос ещё может завершиться; не запускайте повторную пробу.",
+        );
+      }
     });
   const checkNormalizer = () =>
     void run(async () => {
@@ -381,6 +588,10 @@ export function ManagedSourceWizard({
     });
   const close = () =>
     void run(async () => {
+      if (unknownInputSave || unknownSample) {
+        onClose();
+        return;
+      }
       for (const id of createdInputIds.current) {
         if (savedInputDraft && id === inputId) continue;
         const current =
@@ -389,8 +600,9 @@ export function ManagedSourceWizard({
           !current.source_id &&
           !current.frozen &&
           ["draft", "prepared", "cancelled"].includes(current.state)
-        )
+        ) {
           await managed.inputAction(current.input_id, "cancel");
+        }
       }
       createdInputIds.current.clear();
       if (!savedInputDraft) {
@@ -430,7 +642,19 @@ export function ManagedSourceWizard({
       />
       {notice && <Alert type="info" showIcon message={notice} />}
       {error !== null && (
-        <AppRequestError error={error} onRetry={() => setError(null)} />
+        <AppRequestError
+          error={error}
+          actionLabel="Скрыть"
+          onRetry={() => setError(null)}
+        />
+      )}
+      {step !== 1 && (unknownInputSave || unknownSample) && (
+        <Alert
+          type="warning"
+          showIcon
+          message="Исход операции с входом ещё не уточнён"
+          description="На шаге «Агент и вход» прочитайте серверное состояние перед новой попыткой."
+        />
       )}
       {step === 0 && (
         <section className={styles.tile}>
@@ -473,10 +697,43 @@ export function ManagedSourceWizard({
             Агент может обслуживать несколько источников. Новый вход не меняет
             соседние.
           </p>
+          {unknownInputSave && (
+            <Alert
+              type="warning"
+              showIcon
+              message="Результат сохранения входа неизвестен"
+              description={
+                <span>
+                  Прочитайте состояние входов агента. Если оно не изменилось,
+                  результат остаётся неизвестным и повтор заблокирован.{" "}
+                  <Button loading={pending} onClick={readUnknownInputSave}>
+                    Прочитать состояние входов
+                  </Button>
+                </span>
+              }
+            />
+          )}
+          {unknownSample && (
+            <Alert
+              type="warning"
+              showIcon
+              message="Результат отправки пробы неизвестен"
+              description={
+                <span>
+                  Прочитайте состояние входа. Пока новая проба не видна, повтор
+                  заблокирован.{" "}
+                  <Button loading={pending} onClick={readUnknownSample}>
+                    Прочитать состояние пробы
+                  </Button>
+                </span>
+              }
+            />
+          )}
           <div className={styles.actions}>
             <Select
               aria-label="Агент"
               className={styles.filter}
+              disabled={pending || !!unknownInputSave || !!unknownSample}
               value={agentId || undefined}
               placeholder="Выберите агента"
               onChange={(id) => {
@@ -506,6 +763,7 @@ export function ManagedSourceWizard({
               <Select
                 aria-label="Свободный черновик входа"
                 className={styles.filter}
+                disabled={pending || !!unknownInputSave || !!unknownSample}
                 value={inputId || undefined}
                 placeholder="Создать новый вход"
                 allowClear
@@ -523,7 +781,17 @@ export function ManagedSourceWizard({
                   }))}
               />
               <Form layout="vertical">
-                <Form.Item label="Вид входа">
+                <Form.Item
+                  label={
+                    <span className={styles.fieldLabel}>
+                      Вид входа
+                      <FieldHelp
+                        name="Вид входа"
+                        text="Файл — один точный путь; группа файлов — шаблон. На Linux доступен journald, на Windows — канал журнала событий."
+                      />
+                    </span>
+                  }
+                >
                   <Select
                     value={settings.kind}
                     onChange={(kind) =>
@@ -549,11 +817,17 @@ export function ManagedSourceWizard({
                 </Form.Item>
                 <Form.Item
                   label={
-                    settings.kind === "journald"
-                      ? "Имя службы"
-                      : settings.kind === "winevtlog"
-                        ? "Канал"
-                        : "Абсолютный путь или шаблон"
+                    <span className={styles.fieldLabel}>
+                      {settings.kind === "journald"
+                        ? "Имя службы"
+                        : settings.kind === "winevtlog"
+                          ? "Канал"
+                          : "Абсолютный путь или шаблон"}
+                      <FieldHelp
+                        name="Место чтения"
+                        text="Укажите путь, службу или канал на выбранном хосте. Агент читает доступные ему записи; право настройки такого входа открывает доступ к защищённым журналам хоста."
+                      />
+                    </span>
                   }
                 >
                   <Input
@@ -567,7 +841,17 @@ export function ManagedSourceWizard({
                 </Form.Item>
                 {(settings.kind === "file" || settings.kind === "glob") && (
                   <div className={styles.grid}>
-                    <Form.Item label="Обновление, с">
+                    <Form.Item
+                      label={
+                        <span className={styles.fieldLabel}>
+                          Проверять новые файлы, с
+                          <FieldHelp
+                            name="Проверка новых файлов"
+                            text="Как часто агент ищет новые файлы по пути или шаблону. Допустимо от 1 до 60 секунд."
+                          />
+                        </span>
+                      }
+                    >
                       <InputNumber
                         min={1}
                         max={60}
@@ -580,7 +864,17 @@ export function ManagedSourceWizard({
                         }
                       />
                     </Form.Item>
-                    <Form.Item label="Ожидание ротации, с">
+                    <Form.Item
+                      label={
+                        <span className={styles.fieldLabel}>
+                          Дочитывать после ротации, с
+                          <FieldHelp
+                            name="Ожидание ротации"
+                            text="Время, в течение которого агент дочитывает прежний файл после замены. Слишком короткий срок может оставить непрочитанный хвост."
+                          />
+                        </span>
+                      }
+                    >
                       <InputNumber
                         min={5}
                         max={120}
@@ -593,7 +887,17 @@ export function ManagedSourceWizard({
                   </div>
                 )}
                 {settings.kind === "winevtlog" && (
-                  <Form.Item label="Интервал, с">
+                  <Form.Item
+                    label={
+                      <span className={styles.fieldLabel}>
+                        Интервал, с
+                        <FieldHelp
+                          name="Интервал журнала Windows"
+                          text="Как часто агент проверяет появление новых событий в выбранном канале."
+                        />
+                      </span>
+                    }
+                  >
                     <InputNumber
                       min={1}
                       max={60}
@@ -624,6 +928,8 @@ export function ManagedSourceWizard({
                 <Button
                   loading={pending}
                   disabled={
+                    !!unknownInputSave ||
+                    !!unknownSample ||
                     !selectedAgent?.registered ||
                     !!input?.frozen ||
                     (!!inputId && (!input || input.input_id !== inputId))
@@ -634,39 +940,58 @@ export function ManagedSourceWizard({
                 </Button>
                 <Button
                   disabled={
-                    !input || input.state !== "prepared" || !!input.frozen
+                    !input ||
+                    input.state !== "prepared" ||
+                    !!input.frozen ||
+                    samplePending
                   }
                   loading={pending}
                   onClick={startSample}
                 >
                   Проверить вход
                 </Button>
-                <Button disabled={!input} onClick={() => void checkSample()}>
-                  Обновить результат
-                </Button>
               </div>
               {input && (
-                <p>
-                  Редакция входа: желаемая {input.desired_revision}, применённая{" "}
-                  {input.applied_revision}. Состояние:{" "}
-                  {inputStates[input.state] || "Неизвестно"}.{" "}
-                  {input.warning ? "Проверьте предупреждение входа." : ""}
-                </p>
+                <section className={styles.statusBlock} aria-live="polite">
+                  <p>
+                    <span className={styles.fieldLabel}>Состояние входа</span>{" "}
+                    <strong>{inputStates[input.state] || "Неизвестно"}</strong>
+                  </p>
+                  <p>
+                    <span className={styles.fieldLabel}>Редакции</span> желаемая{" "}
+                    <strong>{input.desired_revision}</strong>, применённая{" "}
+                    <strong>{input.applied_revision}</strong>
+                  </p>
+                  {input.command && input.command.kind !== "sample_source" && (
+                    <Alert
+                      type={inputProgress(input).tone}
+                      showIcon
+                      message={inputProgress(input).label}
+                      description={inputProgress(input).detail}
+                    />
+                  )}
+                  {input.command?.state === "failed" &&
+                    input.command.reason && (
+                      <details className={styles.value}>
+                        <summary>Техническая причина команды</summary>
+                        <code>{input.command.reason}</code>
+                      </details>
+                    )}
+                  {input.warning && (
+                    <p>
+                      Агент сообщил предупреждение о чтении. Проверьте путь,
+                      наличие записей и права чтения на хосте.
+                    </p>
+                  )}
+                </section>
               )}
-              {input?.sample_run_id && (
-                <p>
-                  Проба:{" "}
-                  {input.sample_result?.state
-                    ? sampleStates[input.sample_result.state] ||
-                      "Исход неизвестен"
-                    : "Ожидается подтверждение"}
-                  . Записей: {input.sample_result?.count ?? "неизвестно"}.{" "}
-                  {input.sample_result?.reason === "no_matching_files"
-                    ? "Файлы не найдены."
-                    : input.sample_result?.matches.length && !sample
-                      ? "Совпавшие файлы пусты или пока не содержат записей."
-                      : ""}
-                </p>
+              {input && sampleProgress(input) && (
+                <Alert
+                  type={sampleProgress(input)?.tone}
+                  showIcon
+                  message={`Проба: ${sampleProgress(input)?.label}`}
+                  description={`${sampleProgress(input)?.detail} Записей: ${input.sample_result?.count ?? "неизвестно"}.`}
+                />
               )}
               {input?.sample_result &&
                 input.sample_result.draft_id === input.draft_id &&

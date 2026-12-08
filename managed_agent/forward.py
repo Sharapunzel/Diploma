@@ -52,7 +52,9 @@ def _read_one(connection: socket.socket, *, raw: bool = False) -> Any:
 class MessageReader:
     def __init__(self, connection: socket.socket):
         self.connection = connection
-        self.unpacker = msgpack.Unpacker(raw=False, strict_map_key=False,
+        # Windows Event Log may contain byte values that are not UTF-8.
+        # Decode protocol metadata strictly and event values separately.
+        self.unpacker = msgpack.Unpacker(raw=True, strict_map_key=False,
                                          max_buffer_size=MAX_PACKET_BYTES)
 
     def read(self) -> Any:
@@ -102,18 +104,45 @@ def _timestamp(value: Any) -> str:
     raise ForwardProtocolError("unsupported timestamp")
 
 
+def _protocol_text(value: Any, label: str) -> str:
+    if isinstance(value, bytes):
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ForwardProtocolError(f"invalid {label}") from exc
+    if not isinstance(value, str):
+        raise ForwardProtocolError(f"invalid {label}")
+    return value
+
+
+def _field(body: dict, key: str) -> Any:
+    return body.get(key, body.get(key.encode("ascii")))
+
+
+def _event_value(value: Any) -> Any:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {str(_event_value(key)): _event_value(item)
+                for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_event_value(item) for item in value]
+    return value
+
+
 def decode_packet(packet: Any) -> tuple[str, list[dict[str, str]], str]:
     if not isinstance(packet, list) or len(packet) != 3:
         raise ForwardProtocolError("expected PackedForward array")
     tag, entries, options = packet
-    if (not isinstance(tag, str) or not isinstance(entries, (bytes, list))
-            or not isinstance(options, dict)):
+    if not isinstance(entries, (bytes, list)) or not isinstance(options, dict):
         raise ForwardProtocolError("invalid PackedForward types")
-    chunk = options.get("chunk")
-    if not isinstance(chunk, str) or not chunk:
+    tag = _protocol_text(tag, "Forward tag")
+    chunk_value = _field(options, "chunk")
+    chunk = _protocol_text(chunk_value, "Forward ACK chunk") if chunk_value is not None else ""
+    if not chunk:
         raise ForwardProtocolError("Forward ACK was not requested")
     if isinstance(entries, bytes):
-        unpacker = msgpack.Unpacker(raw=False, strict_map_key=False,
+        unpacker = msgpack.Unpacker(raw=True, strict_map_key=False,
                                     max_buffer_size=MAX_PACKET_BYTES)
         unpacker.feed(entries)
         events = list(unpacker)
@@ -126,22 +155,30 @@ def decode_packet(packet: Any) -> tuple[str, list[dict[str, str]], str]:
         if not isinstance(event, list) or len(event) != 2 or not isinstance(event[1], dict):
             raise ForwardProtocolError("invalid Forward event")
         body = event[1]
-        delivery_id = body.get("delivery_id")
-        if not isinstance(delivery_id, str):
+        delivery_value = _field(body, "delivery_id")
+        if delivery_value is None:
             raise ForwardProtocolError("missing delivery ID")
+        delivery_id = _protocol_text(delivery_value, "delivery ID")
         try:
             UUID(delivery_id)
         except ValueError as exc:
             raise ForwardProtocolError("invalid delivery ID") from exc
-        log = body.get("log")
+        log = _field(body, "log")
+        if isinstance(log, bytes):
+            log = _event_value(log)
         if not isinstance(log, str):
-            log = json.dumps({k: v for k, v in body.items() if k not in (
+            log = json.dumps({k: v for k, v in _event_value(body).items() if k not in (
                 "delivery_id", "__diploma_path", "__diploma_offset")},
                              ensure_ascii=False, sort_keys=True, default=str)
         record = {"timestamp": _timestamp(event[0]), "log": log,
                   "delivery_id": delivery_id}
-        path = body.get("__diploma_path")
-        offset = body.get("__diploma_offset")
+        path = _field(body, "__diploma_path")
+        if isinstance(path, bytes):
+            try:
+                path = path.decode("utf-8")
+            except UnicodeDecodeError:
+                path = None
+        offset = _field(body, "__diploma_offset")
         if (isinstance(path, str) and path and len(path) <= 1024
                 and not any(ord(char) < 32 for char in path)
                 and type(offset) is int and 0 <= offset <= 2**63 - 1):

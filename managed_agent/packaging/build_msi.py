@@ -17,6 +17,8 @@ FLUENT_EXE_SHA256 = "770636cec71cbc150589e9118b35489fd371e216843778ace195d609cb2
 FLUENT_DLL_SHA256 = "1903d14c6a6d27b85eb6181819596a24ef4799f422cafea8d8bef38f59ca58b7"
 VETTED_MSI_SHA256 = {
     "10be67465ec3bc1a5c7c065b3f73e7f3d752848837e59b0262c703a8583264bf",
+    # Native Windows 11 package probe for TASK-54 verified this MSI.
+    "f3df44a1e58804de5ab99f03244f903ff63a54ec1f444eb3b30ae41541802055",
 }
 
 
@@ -69,8 +71,23 @@ def build(*, agent_dir: Path, fluent_zip: Path | None,
     if (sha256(fluent_bin / "fluent-bit.exe") != FLUENT_EXE_SHA256
             or sha256(fluent_bin / "fluent-bit.dll") != FLUENT_DLL_SHA256):
         raise ValueError("pinned Fluent Bit 5.2.1 binary checksum mismatch")
+    temporary = work / "tmp"
+    temporary.mkdir(exist_ok=True)
+    env = {**os.environ, "TEMP": str(temporary), "TMP": str(temporary),
+           "DOTNET_CLI_HOME": str(work / "dotnet-home"),
+           "NUGET_PACKAGES": str(work / "nuget"),
+           "DOTNET_CLI_TELEMETRY_OPTOUT": "1"}
+    compiler = (Path(os.environ.get("SystemRoot", "C:/Windows")) /
+                "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe")
+    if not compiler.is_file():
+        raise ValueError("Windows .NET Framework x64 C# compiler is required")
+    guard_source = Path(__file__).with_name("install_path_guard.cs")
+    guard_binary = payload / "install-path-guard.exe"
+    subprocess.run([str(compiler), "/nologo", "/target:exe", "/platform:x64",
+                    "/optimize+", f"/out:{guard_binary}", str(guard_source)],
+                   check=True, env=env)
     manifest = {
-        "agent_version": "0.1.6", "fluent_bit_version": "5.2.1",
+        "agent_version": "0.1.7", "fluent_bit_version": "5.2.1",
         "fluent_bit_commit": FLUENT_COMMIT,
         "fluent_bit_origin": "https://packages.fluentbit.io/windows/fluent-bit-5.2.1-win64.zip",
         "fluent_bit_archive_sha256": FLUENT_ZIP_SHA256,
@@ -80,6 +97,8 @@ def build(*, agent_dir: Path, fluent_zip: Path | None,
         "fluent_bit_binary_sha256": sha256(fluent_bin / "fluent-bit.exe"),
         "fluent_bit_library_sha256": sha256(fluent_bin / "fluent-bit.dll"),
         "agent_binary_sha256": sha256(payload / "managed-agent.exe"),
+        "install_path_guard_source_sha256": sha256(guard_source),
+        "install_path_guard_binary_sha256": sha256(guard_binary),
         "target": "Windows 11 x64",
     }
     (payload / "BUILD-MANIFEST.json").write_text(
@@ -87,13 +106,8 @@ def build(*, agent_dir: Path, fluent_zip: Path | None,
     output.parent.mkdir(parents=True, exist_ok=True)
     intermediate = work / "wix-intermediate"
     intermediate.mkdir(exist_ok=True)
-    temporary = work / "tmp"
-    temporary.mkdir(exist_ok=True)
-    env = {**os.environ, "TEMP": str(temporary), "TMP": str(temporary),
-           "DOTNET_CLI_HOME": str(work / "dotnet-home"),
-           "NUGET_PACKAGES": str(work / "nuget"),
-           "DOTNET_CLI_TELEMETRY_OPTOUT": "1"}
-    subprocess.run([str(wix), "build", "-arch", "x64", "-b",
+    subprocess.run([str(wix), "build", "-arch", "x64",
+                    "-ext", "WixToolset.UI.wixext", "-b",
                     f"Payload={payload}", "-intermediatefolder", str(intermediate),
                     "-pdbtype", "none", "-o", str(output),
                     str(Path(__file__).with_name("Package.wxs"))],

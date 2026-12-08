@@ -6,6 +6,7 @@ import getpass
 import platform
 import secrets
 import socket
+import ssl
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -42,7 +43,8 @@ def _client(server: str, ca: Path | None, *, timeout: float = 20) -> httpx.Clien
         raise ValueError("control server must be an HTTPS origin without credentials")
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         raise ValueError("control server must be an HTTPS origin")
-    return httpx.Client(base_url=server, verify=str(ca) if ca else True,
+    trust = ssl.create_default_context(cafile=str(ca) if ca else None)
+    return httpx.Client(base_url=server, verify=trust,
                         timeout=timeout, trust_env=False)
 
 
@@ -81,8 +83,7 @@ def enroll(state: State, server: str, ca: Path | None,
             or secret == ingest_secret or int(body["revision"]) != 0):
         raise ControlError("invalid enrollment response")
     state.set("registration_status", "pending")
-    # The running Linux supervisor grants its Fluent Bit group traverse-only
-    # access to the state root. Enrollment must preserve that 0710 mode.
+    # Keep the protected state root unchanged while publishing credentials.
     private_file(secret_path, secret.encode("utf-8"), prepare_parent=False)
     private_file(secret_path.with_name("ingest.secret"), ingest_secret.encode("utf-8"),
                  prepare_parent=False)

@@ -11,8 +11,9 @@ import servicemanager
 import win32service
 import win32serviceutil
 
+from .installation import default_state_dir
 from .runtime import AgentRuntime
-from .windows_security import secure_state_root
+from .windows_security import ensure_secure_install_path, secure_state_root
 
 SERVICE_NAME = "DiplomaManagedAgent"
 
@@ -32,8 +33,13 @@ class ManagedAgentService(win32serviceutil.ServiceFramework):
             self.runtime.stop_event.set()
 
     def SvcDoRun(self) -> None:
-        state = Path(os.environ.get("ProgramData", "C:/ProgramData")) / "DiplomaManagedAgent"
+        ensure_secure_install_path(Path(sys.executable).parent)
+        state = default_state_dir()
         secure_state_root(state)
+        temporary = state / "tmp"
+        secure_state_root(temporary)
+        os.environ.update({"TEMP": str(temporary), "TMP": str(temporary),
+                           "TMPDIR": str(temporary)})
         logging.basicConfig(filename=str(state / "service.log"), level=logging.INFO,
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
         fluent = Path(sys.executable).parent / "fluent-bit" / "bin" / "fluent-bit.exe"

@@ -19,7 +19,6 @@ sys.path.insert(0, str(ROOT / "backend"))
 from app.db import Database
 from app.models import (
     AgentDelivery,
-    ManagedAgent,
     ManagedInput,
     ManagedSample,
     ManagedTopic,
@@ -425,23 +424,31 @@ def run_managed_https_smoke(_compose: list[str], env: dict[str, str],
 
             _wait("removed source has no raw sample or active work topic", removed)
             with database.session_factory() as session:
-                ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).revoke_agent(agent_id)
-            revoke = poll()
-            if revoke["type"] != "stop_all_sources":
+                stop_result = ManagedAgentService(
+                    SqlAlchemyManagedAgentRepository(session)
+                ).stop_agent(agent_id)
+            if stop_result["status"] != "stopping":
+                raise RuntimeError("agent stop was not scheduled")
+            stop_all = poll()
+            if stop_all["type"] != "stop_all_sources":
                 raise RuntimeError("agent stop command mismatch")
-            apply(revoke)
+            apply(stop_all)
 
-            def revoked_after_drain() -> bool:
+            def second_drained() -> bool:
                 with database.session_factory() as session:
                     entry = session.get(ManagedInput, second_input_id)
-                    agent = session.get(ManagedAgent, agent_id)
-                    return (entry.state in {"paused", "paused_with_gap"}
-                            and agent.revoked_at is not None)
+                    return entry.state == "paused" and entry.drain_warning is None
 
-            _wait("agent revoke after second source drain", revoked_after_drain)
+            _wait("second source drained before agent revoke", second_drained)
+            with database.session_factory() as session:
+                ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).revoke_agent(agent_id)
             if client.post("/api/v1/agent-ingest/batches", headers=ingest_headers,
                            json=work([originals["records"][0]])).status_code != 401:
                 raise RuntimeError("revoked ingest secret was accepted")
+            if client.post("/api/v1/agent-control/poll", headers=control_headers,
+                           json={"protocol_version": "agent_control_v1",
+                                 "agent_id": str(agent_id), "revision": revision}).status_code != 401:
+                raise RuntimeError("revoked control secret was accepted")
             print("Managed HTTPS Nginx -> Kafka -> ECS, sample, dedup, marker, drain, remove and revoke passed",
                   flush=True)
     finally:

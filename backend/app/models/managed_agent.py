@@ -23,7 +23,10 @@ from ..db import Base
 
 class ManagedAgent(Base):
     __tablename__ = "managed_agents"
-    __table_args__ = ({"schema": "app"},)
+    __table_args__ = (
+        UniqueConstraint("create_idempotency_key", name="uq_managed_agent_create_key"),
+        {"schema": "app"},
+    )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(Text, nullable=False)
@@ -33,6 +36,9 @@ class ManagedAgent(Base):
         ForeignKey("app.kafka_connections.id", ondelete="RESTRICT"), nullable=False
     )
     registration_code_hash: Mapped[str | None] = mapped_column(Text, unique=True)
+    registration_code_ciphertext: Mapped[str | None] = mapped_column(Text)
+    create_idempotency_key: Mapped[UUID | None] = mapped_column()
+    create_idempotency_actor_id: Mapped[UUID | None] = mapped_column()
     registration_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     registration_verifier_hash: Mapped[str | None] = mapped_column(Text)
     registration_consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
