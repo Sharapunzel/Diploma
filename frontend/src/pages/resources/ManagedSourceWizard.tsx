@@ -28,7 +28,7 @@ import {
 import { AppRequestError } from "../../app/ui/AppRequestError";
 import { ConfirmationDialog } from "../../shared/ui/ConfirmationDialog";
 import { ApiError, errorText } from "../../app/api/client";
-import { AgentInstallWizard } from "../agents/AgentInstallWizard";
+import { AgentInstallWizard } from "../../widgets/ingest/AgentInstallWizard";
 import { NormalizerEditor } from "../../widgets/normalizers/NormalizerEditor";
 import {
   previewReasons,
@@ -40,7 +40,7 @@ import {
   inputNeedsObservation,
   sampleProgress,
 } from "../../features/agents/managedProgress";
-import styles from "./IngestPage.module.css";
+import styles from "../../shared/ui/IngestLayout.module.css";
 
 const draftKey = "diploma:source-wizard";
 const inputStates: Record<string, string> = {

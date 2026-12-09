@@ -9,7 +9,7 @@ import {
 import { ApiError } from "../../app/api/client";
 import { AppRequestError } from "../../app/ui/AppRequestError";
 import { ConfirmationDialog } from "../../shared/ui/ConfirmationDialog";
-import styles from "./IngestPage.module.css";
+import styles from "../../shared/ui/IngestLayout.module.css";
 
 const deletionStatus: Record<string, string> = {
   pending: "Ожидает выполнения",

@@ -15,7 +15,7 @@ import { AppRequestError } from "../../app/ui/AppRequestError";
 import { ApiError } from "../../app/api/client";
 import { ConfirmationDialog } from "../../shared/ui/ConfirmationDialog";
 import { ExternalBreadcrumb } from "../../widgets/ingest/IngestTabs";
-import styles from "./IngestPage.module.css";
+import styles from "../../shared/ui/IngestLayout.module.css";
 
 type Values = {
   name: string;

@@ -470,7 +470,7 @@ test("agent setup, input lifecycle and layouts are readable across viewport and 
     await expect(install.getByText(/SHA-256/)).toBeVisible();
     await expect(
       install.getByText(
-        "1f52df50fbbf4fb993197a8d3aa07d0ee6347f7af02101fb503f95938946bfc6",
+        "77e7a5919ae203e8be9a4f5d4b5c409f3ddc64ebd4c1780da580e625d61fdcd2",
       ),
     ).toBeVisible();
     expect(
@@ -559,7 +559,7 @@ test("agent setup, input lifecycle and layouts are readable across viewport and 
   await expect(install.getByText(/windows11_x64\.msi/)).toBeVisible();
   await expect(
     install.getByText(
-      "aee8889be6e39befb85966f75a1392c3579b6ac2ddbf4e2ed60a3bc9cd52df4c",
+      "e2d5ba3110ceeb2dbf6939d9857fbcdfb6de08f254e81c7f3cbf31fa8b231f84",
     ),
   ).toBeVisible();
   await page.setViewportSize({ width: 360, height: 900 });
@@ -638,9 +638,9 @@ test("agent setup, input lifecycle and layouts are readable across viewport and 
   expect(stopCalls).toBe(1);
   expect(removeCalls).toBe(0);
   await expect(
-    page.getByText(
-      "Удаление доступно после подтверждённой остановки и обработки остатка.",
-    ),
+    page
+      .getByRole("status")
+      .filter({ hasText: "Остановка и обработка остатка" }),
   ).toBeVisible({ timeout: 8000 });
   expect(removeCalls).toBe(0);
   await expect(

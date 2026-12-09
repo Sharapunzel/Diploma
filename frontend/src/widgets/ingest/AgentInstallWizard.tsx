@@ -19,7 +19,7 @@ import {
   managedAgentManifest,
   managedAgentPackages,
 } from "../../features/agents/managedPackages";
-import styles from "../resources/IngestPage.module.css";
+import styles from "../../shared/ui/IngestLayout.module.css";
 
 type UnknownRegistration = {
   key: string;

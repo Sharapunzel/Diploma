@@ -7,7 +7,7 @@ import {
   type RawPayload,
 } from "../../app/api/diagnostics";
 import { AppRequestError } from "../../app/ui/AppRequestError";
-import styles from "./IngestPage.module.css";
+import styles from "../../shared/ui/IngestLayout.module.css";
 
 const stageOptions = [
   { value: "decode", label: "Чтение записи" },

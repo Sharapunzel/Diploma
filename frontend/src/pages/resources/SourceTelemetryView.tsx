@@ -14,7 +14,7 @@ import { ApiError } from "../../app/api/client";
 import { TelemetryTrend } from "../../widgets/ingest/TelemetryTrend";
 import { FieldHelp } from "../../shared/ui/FieldHelp";
 import { SourceErrorsDialog } from "./SourceErrorsDialog";
-import styles from "./IngestPage.module.css";
+import styles from "../../shared/ui/IngestLayout.module.css";
 
 const periods = [
   { value: "1h", label: "Час", hours: 1, granularity: "minute" },

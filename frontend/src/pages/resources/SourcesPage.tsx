@@ -20,7 +20,7 @@ import { FieldHelp } from "../../shared/ui/FieldHelp";
 import { ManagedSourceWizard } from "./ManagedSourceWizard";
 import { SourceTelemetryView } from "./SourceTelemetryView";
 import { SourceDeletion } from "./SourceDeletion";
-import styles from "./IngestPage.module.css";
+import styles from "../../shared/ui/IngestLayout.module.css";
 
 type ManagedLink = { agent: ManagedAgent; input: ManagedInput };
 type ManagedAction = {

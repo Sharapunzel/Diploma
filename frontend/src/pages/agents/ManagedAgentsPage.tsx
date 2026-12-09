@@ -31,8 +31,8 @@ import {
   inputProgress,
   sampleProgress,
 } from "../../features/agents/managedProgress";
-import { AgentInstallWizard } from "./AgentInstallWizard";
-import styles from "../resources/IngestPage.module.css";
+import { AgentInstallWizard } from "../../widgets/ingest/AgentInstallWizard";
+import styles from "../../shared/ui/IngestLayout.module.css";
 
 const at = (value: string | null | undefined) =>
   value ? new Date(value).toLocaleString("ru-RU") : "неизвестно";
