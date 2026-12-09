@@ -90,6 +90,22 @@
 .formField > :global(.ant-input-number) {
   width: min(100%, 12rem);
 }
+.errorList {
+  display: grid;
+  grid-auto-rows: max-content;
+  gap: 0.5rem;
+  max-height: 18rem;
+  overflow: auto;
+}
+.errorList :global(.ant-btn) {
+  height: auto;
+  min-height: 2.5rem;
+  padding-block: 0.5rem;
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .fieldValue {
   opacity: 0.8;
 }
@@ -138,6 +154,34 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
   gap: 1rem;
+}
+.grid > * {
+  min-width: 0;
+}
+.metricButton {
+  display: grid;
+  gap: 0.4rem;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.metricButton strong {
+  font-size: 1.4rem;
+}
+.metricButton:hover span {
+  text-decoration: underline;
+}
+.metricButton:focus-visible {
+  outline: 2px solid var(--color-accent, #64f86a);
+  outline-offset: 3px;
+}
+.metricButton:disabled {
+  cursor: default;
 }
 .value {
   overflow-wrap: anywhere;

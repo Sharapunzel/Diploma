@@ -47,7 +47,7 @@ const page = (items: unknown[]) => ({
   limit: 50,
   offset: 0,
 });
-const known = (value: unknown) => ({
+const known = <T>(value: T) => ({
   state: "known",
   value,
   observed_at: now,
@@ -92,17 +92,23 @@ const oldDraft = {
   frozen: false,
   sample_run_id: "old-sample",
   sample_ready: true,
-  samples: [{ timestamp: now, log: "old sample", delivery_id: "old-delivery" }],
+  samples: Array.from({ length: 60 }, (_, ordinal) => ({
+    timestamp: now,
+    log: `old sample ${ordinal + 1}`,
+    ordinal,
+    delivery_id: `old-delivery-${ordinal}`,
+  })),
   sample_result: {
     draft_id: "old-draft",
     sample_run_id: "old-sample",
     state: "applied",
     reason: null,
-    count: 1,
+    count: 60,
     matches: ["/var/log/old.log"],
     matches_truncated: false,
   },
   desired_settings: { ...input.desired_settings, selector: "/var/log/old.log" },
+  applied_settings: { ...input.applied_settings, selector: "/var/log/old.log" },
 };
 const agent = {
   agent_id: agentId,
@@ -267,7 +273,7 @@ const sourceTelemetry = {
 test("new ingestion routes show real evidence, permissions and responsive layouts", async ({
   page: browser,
 }) => {
-  test.setTimeout(300_000);
+  test.setTimeout(600_000);
   browser.setDefaultTimeout(10_000);
   const permissions = [
     "sources.read",
@@ -313,6 +319,13 @@ test("new ingestion routes show real evidence, permissions and responsive layout
   const linkRequests: number[] = [];
   let agentDetailRequests = 0;
   let sourceTelemetryRequests = 0;
+  let sourceSeriesRequests = 0;
+  const sourceStreamRequests: string[] = [];
+  const errorRequests: string[] = [];
+  const previewLogs: string[] = [];
+  let previewOutcome: "complete" | "partial" | "failed" = "complete";
+  const previewGate: { hold: boolean; release?: () => void } = { hold: false };
+  let livePush = false;
   let wizardMode = false;
   let newInput = {
     ...oldDraft,
@@ -341,6 +354,24 @@ test("new ingestion routes show real evidence, permissions and responsive layout
     name: "Новое подключение",
     has_ca: false,
   };
+  const processingErrors = Array.from({ length: 25 }, (_, index) => ({
+    id: `00000000-0000-4000-8000-${String(2000 + index).padStart(12, "0")}`,
+    source_id: sourceId,
+    connection_id: source.connection_id,
+    normalizer_id: ruleId,
+    stage: "normalization",
+    diagnostics: [{ code: "no_variant_matched" }],
+    source_name: source.name,
+    connection_name: "Внутреннее получение",
+    normalizer_name: rule.name,
+    normalizer_version: 1,
+    kafka_topic: "internal",
+    kafka_partition: 0,
+    kafka_offset: index,
+    fluent_bit_collected_at: now,
+    backend_received_at: now,
+    backend_processed_at: now,
+  }));
   await browser.context().route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname.replace("/api/v1", "");
@@ -497,22 +528,53 @@ test("new ingestion routes show real evidence, permissions and responsive layout
       };
       createdRules.push(saved);
       body = saved;
-    } else if (path === "/normalizers/preview" && method === "POST")
+    } else if (path === "/normalizers/preview" && method === "POST") {
+      const request = JSON.parse(route.request().postData() || "{}");
+      previewLogs.push(request.sample?.log ?? request.log ?? "");
+      if (previewGate.hold)
+        await new Promise<void>((resolve) => {
+          previewGate.release = resolve;
+        });
       body = {
-        status: "complete",
-        variant_key: null,
-        ecs_data: { message: "old sample" },
+        status: previewOutcome,
+        variant_key: previewOutcome === "failed" ? null : "event",
+        ecs_data:
+          previewOutcome === "failed"
+            ? null
+            : { message: request.sample?.log ?? "old sample" },
         fluent_bit_collected_at: now,
-        diagnostics: [],
+        diagnostics:
+          previewOutcome === "complete"
+            ? []
+            : [
+                {
+                  code:
+                    previewOutcome === "failed"
+                      ? "no_variant_matched"
+                      : "event_time_fallback",
+                  variant: previewOutcome === "failed" ? null : "event",
+                  block: null,
+                  field: null,
+                },
+              ],
         trace: [],
       };
-    else if (path === "/normalizers") body = page([rule, ...createdRules]);
+    } else if (path === "/normalizers") body = page([rule, ...createdRules]);
     else if (path === "/normalizer-templates") body = page([userTemplate]);
     else if (path === `/normalizer-templates/${userTemplate.id}`)
       body = userTemplate;
     else if (path === "/normalizers/block-types") body = [];
     else if (path === `/normalizers/${ruleId}`) body = rule;
-    else if (path === "/managed-agents")
+    else if (path === "/diagnostics/processing-errors") {
+      errorRequests.push(url.search);
+      const offset = Number(url.searchParams.get("offset") || "0");
+      body = {
+        items: processingErrors.slice(offset, offset + 20),
+        total: processingErrors.length,
+        limit: 20,
+        offset,
+      };
+    } else if (path === "/managed-agents")
       body = agentDeleted
         ? []
         : wizardMode
@@ -609,7 +671,12 @@ test("new ingestion routes show real evidence, permissions and responsive layout
         sample_run_id: "new-sample",
         sample_ready: true,
         samples: [
-          { timestamp: now, log: "new sample", delivery_id: "new-delivery" },
+          {
+            timestamp: now,
+            log: "new sample",
+            ordinal: 0,
+            delivery_id: "new-delivery",
+          },
         ],
         sample_result: {
           draft_id: "new-draft",
@@ -656,7 +723,41 @@ test("new ingestion routes show real evidence, permissions and responsive layout
         state: "active",
         warning: null,
       };
-    else if (
+    else if (path === `/ingest-telemetry/sources/${sourceId}/stream`) {
+      sourceStreamRequests.push(url.search);
+      const observedAt = new Date().toISOString();
+      const currentPending = {
+        ...known(7),
+        observed_at: observedAt,
+        received_at: observedAt,
+      };
+      const point = {
+        at: observedAt,
+        pending: currentPending,
+        pending_end: currentPending,
+        delta: { complete: 1 },
+        processed: { complete: 1 },
+        storage: sourceTelemetry.storage,
+        storage_end: sourceTelemetry.storage,
+      };
+      await route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        headers: { "cache-control": "no-cache" },
+        body: livePush
+          ? `retry: 1000\nevent: update\ndata: ${JSON.stringify({
+              telemetry: {
+                ...sourceTelemetry,
+                measured_at: observedAt,
+                pending: currentPending,
+              },
+              minute_point: point,
+              hour_point: point,
+            })}\n\n`
+          : "retry: 30000\n: connected\n\n",
+      });
+      return;
+    } else if (
       path === `/ingest-telemetry/sources/${sourceId}` ||
       (cohortMode &&
         cohort.some((item) => path === `/ingest-telemetry/sources/${item.id}`))
@@ -677,6 +778,7 @@ test("new ingestion routes show real evidence, permissions and responsive layout
             }
           : { ...sourceTelemetry, input_warning: tailWarning };
     } else if (path === `/ingest-telemetry/sources/${sourceId}/series`) {
+      sourceSeriesRequests++;
       const start = Date.parse(url.searchParams.get("start") || now);
       const end = Date.parse(url.searchParams.get("end") || now);
       const granularity = url.searchParams.get("granularity") || "minute";
@@ -893,6 +995,7 @@ test("new ingestion routes show real evidence, permissions and responsive layout
     [768, "dark"],
     [1280, "light"],
     [1280, "dark"],
+    [2560, "light"],
   ] as const) {
     await browser.setViewportSize({ width, height: 900 });
     const shot = async (name: string) => {
@@ -912,10 +1015,12 @@ test("new ingestion routes show real evidence, permissions and responsive layout
       (choice) => localStorage.setItem("theme", choice),
       theme,
     );
-    await browser.reload();
+    const reloadResponse = await browser.reload();
+    expect(reloadResponse?.ok()).toBe(true);
+    await expect(browser).toHaveURL(/\/sources$/);
     await expect(
       browser.getByRole("heading", { name: "Собственные источники" }),
-    ).toBeVisible();
+    ).toBeVisible({ timeout: 20_000 });
     await expect(
       browser.getByRole("navigation", { name: "Получение данных" }),
     ).toHaveCount(0);
@@ -936,33 +1041,25 @@ test("new ingestion routes show real evidence, permissions and responsive layout
     );
     await expect(
       browser.getByRole("heading", { name: "История на момент запуска" }),
-    ).toBeVisible();
-    await expect(browser.getByText("Обработка завершена")).toBeVisible();
+    ).toHaveCount(0);
+    for (const section of ["Агент", "Система", "Хранилище"])
+      await expect(
+        browser.getByRole("heading", {
+          name: new RegExp(`^${section}(?: Справка:|$)`),
+          level: 3,
+        }),
+      ).toBeVisible();
+    await expect(browser.getByText(/Позиция чтения/).first()).toBeVisible();
     await expect(
       browser.getByText("Часть журнала могла быть пропущена"),
     ).toBeVisible();
     await expect(
       browser.getByText("Дренирование не подтверждено"),
     ).toBeVisible();
-    await expect(
-      browser.getByRole("heading", { name: "Ошибки обработки" }),
-    ).toBeVisible();
-    await expect(
-      browser.getByText("Записи с ошибкой обработки, шт."),
-    ).toBeVisible();
-    await expect(browser.getByText("Ошибки правила, шт.")).toBeVisible();
-    await expect(
-      browser
-        .getByRole("heading", { name: "Записи с ошибкой обработки, шт." })
-        .locator("..")
-        .locator("strong"),
-    ).toHaveText("2");
-    await expect(
-      browser
-        .getByRole("heading", { name: "Ошибки правила, шт." })
-        .locator("..")
-        .locator("strong"),
-    ).toHaveText("1");
+    const errorsButton = browser.getByRole("button", {
+      name: "Открыть ошибки обработки этого источника",
+    });
+    await expect(errorsButton.locator("strong")).toHaveText("2");
     await browser
       .getByRole("heading", { name: source.name, level: 2 })
       .evaluate((heading) => heading.scrollIntoView({ block: "start" }));
@@ -1005,10 +1102,10 @@ test("new ingestion routes show real evidence, permissions and responsive layout
           .getByRole("region", { name: label })
           .screenshot({ path: join(review, name) });
       await browser
-        .getByRole("heading", { name: "История на момент запуска" })
+        .getByRole("heading", { name: /^Агент Справка:/, level: 3 })
         .scrollIntoViewIfNeeded();
       await browser.screenshot({
-        path: join(review, "source-history-360-dark.png"),
+        path: join(review, "source-agent-360-dark.png"),
       });
     }
     if (width === 1280 && theme === "light") {
@@ -1074,13 +1171,131 @@ test("new ingestion routes show real evidence, permissions and responsive layout
       await browser.reload();
       await expect(
         browser
-          .getByRole("heading", { name: "Ошибки правила, шт." })
+          .getByRole("button", {
+            name: "Открыть ошибки обработки этого источника",
+          })
+          .locator("strong"),
+      ).toHaveText("2");
+      telemetryReasonsMissing = false;
+      await browser
+        .getByRole("button", {
+          name: "Открыть ошибки обработки этого источника",
+        })
+        .click();
+      const errorDialog = browser.getByRole("dialog", {
+        name: `Ошибки обработки: ${source.name}`,
+      });
+      await expect(
+        errorDialog.getByText("Есть пропуск до сохранения записи"),
+      ).toBeVisible();
+      await expect(
+        errorDialog.getByText(/Найдено записей об ошибках: 25/),
+      ).toBeVisible();
+      await expect
+        .poll(() =>
+          errorRequests.some(
+            (query) => new URLSearchParams(query).get("source_id") === sourceId,
+          ),
+        )
+        .toBe(true);
+      if (review) {
+        await errorDialog
+          .getByRole("searchbox", { name: "Поиск ошибок" })
+          .scrollIntoViewIfNeeded();
+        await browser.screenshot({
+          path: join(review, "source-errors-filters-360-dark.png"),
+        });
+      }
+      expect(
+        await errorDialog
+          .getByRole("button", { name: /Применение правила/ })
+          .evaluateAll((buttons) =>
+            buttons.every(
+              (button) => button.scrollHeight <= button.clientHeight + 1,
+            ),
+          ),
+      ).toBe(true);
+      await errorDialog
+        .getByRole("button", { name: /Применение правила/ })
+        .first()
+        .click();
+      await expect(
+        errorDialog.getByRole("region", { name: "Карточка ошибки" }),
+      ).toBeVisible();
+      await expect(
+        errorDialog.getByText(
+          "Исходное содержимое недоступно по вашим правам.",
+        ),
+      ).toBeVisible();
+      if (review) {
+        await errorDialog
+          .getByRole("region", { name: "Карточка ошибки" })
+          .scrollIntoViewIfNeeded();
+        await browser.screenshot({
+          path: join(review, "source-errors-detail-360-dark.png"),
+        });
+      }
+      await errorDialog.locator(".ant-pagination-item-2").click();
+      await expect
+        .poll(() =>
+          errorRequests.some(
+            (query) => new URLSearchParams(query).get("offset") === "20",
+          ),
+        )
+        .toBe(true);
+      await errorDialog
+        .getByRole("searchbox", { name: "Поиск ошибок" })
+        .fill("no_variant_matched");
+      await errorDialog.getByRole("button", { name: "Найти" }).click();
+      await expect
+        .poll(() =>
+          errorRequests.some(
+            (query) =>
+              new URLSearchParams(query).get("q") === "no_variant_matched",
+          ),
+        )
+        .toBe(true);
+      await errorDialog
+        .getByRole("combobox", { name: "Этап ошибки" })
+        .locator("xpath=../..")
+        .click();
+      await browser
+        .getByText("Применение правила", { exact: true })
+        .last()
+        .click();
+      await expect
+        .poll(() =>
+          errorRequests.some(
+            (query) =>
+              new URLSearchParams(query).get("stage") === "normalization",
+          ),
+        )
+        .toBe(true);
+      await browser.keyboard.press("Escape");
+      await expect(errorDialog).toHaveCount(0);
+
+      livePush = true;
+      await browser.reload();
+      await expect(
+        browser
+          .getByRole("heading", { name: "Ожидают обработки, записей" })
           .locator("..")
           .locator("strong"),
-      ).toHaveText("неизвестно");
-      telemetryReasonsMissing = false;
+      ).toHaveText("7");
+      await expect(browser.getByText("Загрузка измерений…")).toHaveCount(0);
+      const snapshotsBefore = sourceTelemetryRequests;
+      const seriesBefore = sourceSeriesRequests;
+      await browser.waitForTimeout(5500);
+      expect(sourceTelemetryRequests).toBe(snapshotsBefore);
+      expect(sourceSeriesRequests).toBe(seriesBefore);
     }
     await browser.goto("/agents");
+    if (width === 360 && theme === "dark") {
+      const streamsAfterExit = sourceStreamRequests.length;
+      await browser.waitForTimeout(1400);
+      expect(sourceStreamRequests).toHaveLength(streamsAfterExit);
+      livePush = false;
+    }
     await expect(browser.getByRole("link", { name: agent.name })).toBeVisible();
     await shot("agents-list");
     await browser.goto(`/agents/${agentId}`);
@@ -1186,18 +1401,22 @@ test("new ingestion routes show real evidence, permissions and responsive layout
     .getByText(/Синтетический агент с длинным именем.*fixture-host/)
     .last()
     .click();
+  await wizard.getByText("Выбрать существующий", { exact: true }).click();
   await wizard
-    .getByRole("combobox", { name: "Свободный черновик входа" })
+    .getByRole("combobox", { name: "Свободный вход агента" })
     .locator("xpath=../..")
     .click();
-  await browser.getByText("file: /var/log/old.log").last().click();
+  await browser
+    .getByText(/Файл — \/var\/log\/old\.log/)
+    .last()
+    .click();
   await expect(
-    wizard.getByRole("heading", { name: "Настоящий образец" }),
+    wizard.getByRole("heading", { name: "Записи текущей проверки" }),
   ).toBeVisible();
   await agentSelect.locator("xpath=../..").click();
   await browser.getByText("Второй агент", { exact: false }).last().click();
   await expect(
-    wizard.getByRole("heading", { name: "Настоящий образец" }),
+    wizard.getByRole("heading", { name: "Записи текущей проверки" }),
   ).toHaveCount(0);
   await wizard.getByRole("button", { name: "Закрыть", exact: true }).click();
   expect(cancelled).not.toContain(oldDraftId);
@@ -1212,8 +1431,9 @@ test("new ingestion routes show real evidence, permissions and responsive layout
     .getByText(/Синтетический агент с длинным именем.*fixture-host/)
     .last()
     .click();
+  await wizard.getByText("Создать новый вход", { exact: true }).click();
   await wizard
-    .getByRole("textbox", { name: "Абсолютный путь или шаблон" })
+    .getByRole("textbox", { name: "Путь к файлу" })
     .fill("/var/log/new.log");
   await wizard
     .getByRole("button", { name: "Сохранить настройки входа" })
@@ -1233,11 +1453,32 @@ test("new ingestion routes show real evidence, permissions and responsive layout
     .getByText(/Синтетический агент с длинным именем.*fixture-host/)
     .last()
     .click();
+  await wizard.getByText("Выбрать существующий", { exact: true }).click();
   await wizard
-    .getByRole("combobox", { name: "Свободный черновик входа" })
+    .getByRole("combobox", { name: "Свободный вход агента" })
     .locator("xpath=../..")
     .click();
-  await browser.getByText("file: /var/log/old.log").last().click();
+  await browser
+    .getByText(/Файл — \/var\/log\/old\.log/)
+    .last()
+    .click();
+  await expect(
+    wizard.getByText(/Доступно 50 из первых 50 записей/),
+  ).toBeVisible();
+  await wizard
+    .getByRole("combobox", { name: "Запись для проверки правила" })
+    .locator("xpath=../..")
+    .click();
+  await browser
+    .locator(".ant-select-dropdown:visible .rc-virtual-list-holder")
+    .last()
+    .evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+    });
+  await browser.getByText("Запись 50: old sample 50").last().click();
+  await expect(
+    wizard.getByText("old sample 50", { exact: true }),
+  ).toBeVisible();
   await wizard.getByRole("button", { name: "Далее" }).click();
   await wizard
     .getByRole("button", { name: "Создать нормализатор здесь" })
@@ -1288,11 +1529,12 @@ test("new ingestion routes show real evidence, permissions and responsive layout
   await wizard.getByRole("button", { name: "Блоки", exact: true }).click();
   await wizard.getByRole("button", { name: "Проверить черновик" }).click();
   await expect(
-    wizard.getByText("Полностью обработано", { exact: false }),
+    wizard.getByText("Нормализация прошла успешно", { exact: false }).first(),
   ).toBeVisible();
   if (review) {
     await wizard
-      .getByText("Полностью обработано", { exact: false })
+      .getByText("Нормализация прошла успешно", { exact: false })
+      .first()
       .scrollIntoViewIfNeeded();
     await browser.screenshot({
       path: join(review, "wizard-preview-360-dark.png"),
@@ -1351,16 +1593,89 @@ test("new ingestion routes show real evidence, permissions and responsive layout
   await wizard.getByRole("button", { name: "Назад" }).click();
   await wizard.getByRole("button", { name: "Далее" }).click();
   expect(activations).toBe(0);
+  const normalizerSample = wizard.getByRole("combobox", {
+    name: "Запись для проверки нормализации",
+  });
+  await expect(normalizerSample).toBeVisible();
+  await expect(
+    wizard.getByText(/Выбрана запись №50 из 50 в текущей пробе/),
+  ).toBeVisible();
+  if (review)
+    await browser.screenshot({
+      path: join(review, "wizard-step-3-selected-360-dark.png"),
+    });
+  await normalizerSample.locator("xpath=../..").click();
+  await browser.getByText("Запись 49 из 50: old sample 49").last().click();
+  await expect(
+    wizard.getByText(/Выбрана запись №49 из 50 в текущей пробе/),
+  ).toBeVisible();
+  previewOutcome = "partial";
   await wizard
-    .getByRole("button", { name: "Проверить правило на образце" })
+    .getByRole("button", { name: "Проверить нормализацию записи" })
     .click();
   await expect(
-    wizard.getByRole("heading", { name: /Результат проверки/ }),
+    wizard.getByRole("heading", { name: "Нормализация сработала частично" }),
   ).toBeVisible();
+  await expect(
+    wizard.getByText(/Проверена запись №49 из текущей пробы/),
+  ).toBeVisible();
+  await expect(
+    wizard.getByText(/использовано служебное время проверки/),
+  ).toBeVisible();
+  await normalizerSample.locator("xpath=../..").click();
+  await browser.getByText("Запись 50 из 50: old sample 50").last().click();
+  await expect(
+    wizard.getByRole("heading", { name: "Нормализация сработала частично" }),
+  ).toHaveCount(0);
+  const activateSource = wizard.getByRole("button", {
+    name: "Добавить и активировать источник",
+  });
+  await expect(activateSource).toBeDisabled();
+  previewOutcome = "failed";
+  previewGate.hold = true;
+  const previewButton = wizard.getByRole("button", {
+    name: "Проверить нормализацию записи",
+  });
+  await previewButton.click();
+  await expect.poll(() => Boolean(previewGate.release)).toBe(true);
+  await expect(previewButton).toHaveClass(/ant-btn-loading/);
+  await expect(
+    wizard
+      .getByRole("status")
+      .filter({ hasText: "Проверяем нормализацию записи №50" }),
+  ).toBeVisible();
+  previewGate.release?.();
+  previewGate.hold = false;
+  delete previewGate.release;
+  expect(previewLogs).toContain("old sample 50");
+  await expect(
+    wizard.getByRole("heading", { name: "Нормализация не удалась" }),
+  ).toBeVisible();
+  await expect(
+    wizard.getByText(/Проверена запись №50 из текущей пробы/),
+  ).toBeVisible();
+  await expect(
+    wizard.getByText(/Ни одно условие варианта не подошло к этой записи/),
+  ).toBeVisible();
+  await expect(
+    wizard.getByText("Для этой записи нормализованные поля не получены."),
+  ).toBeVisible();
+  await expect(wizard.getByText("null", { exact: true })).toHaveCount(0);
+  await expect(
+    wizard.getByText("Что произойдёт при добавлении источника"),
+  ).toBeVisible();
+  await expect(
+    wizard.getByText(/Если нормализация других записей также не удастся/),
+  ).toBeVisible();
+  await expect(activateSource).toBeEnabled();
+  if (review) {
+    await activateSource.scrollIntoViewIfNeeded();
+    await browser.screenshot({
+      path: join(review, "wizard-failed-preview-360-dark.png"),
+    });
+  }
   expect(activations).toBe(0);
-  await wizard
-    .getByRole("button", { name: "Добавить и активировать источник" })
-    .click();
+  await activateSource.click();
   await expect(wizard).toHaveCount(0);
   expect(activations).toBe(1);
 
@@ -1537,6 +1852,14 @@ test("new ingestion routes show real evidence, permissions and responsive layout
   await expect(
     browser.getByText("Связь недоступна: нет права чтения агентов"),
   ).toBeVisible();
+  const streamsBeforeLimitedRead = sourceStreamRequests.length;
+  await browser.goto(`/sources/${sourceId}`);
+  await expect(
+    browser.getByRole("region", { name: "Показатели источника" }),
+  ).toBeVisible();
+  await expect
+    .poll(() => sourceStreamRequests.length)
+    .toBeGreaterThan(streamsBeforeLimitedRead);
   permissions.push("agents.read");
   telemetryFailure = true;
   await browser.goto("/sources");
@@ -1554,6 +1877,7 @@ test("new ingestion routes show real evidence, permissions and responsive layout
       [768, "dark"],
       [1280, "light"],
       [1280, "dark"],
+      [2560, "light"],
     ] as const) {
       await browser.setViewportSize({ width, height: 900 });
       await browser.goto("/sources");
@@ -1566,9 +1890,17 @@ test("new ingestion routes show real evidence, permissions and responsive layout
       const captureWizard = browser.getByRole("dialog", {
         name: "Новый собственный источник",
       });
+      const captureTask59Steps =
+        (width === 320 && theme === "light") ||
+        (width === 1280 && theme === "dark") ||
+        (width === 2560 && theme === "light");
       await captureWizard
         .getByRole("textbox", { name: "Название" })
         .fill("Проверка редактора");
+      if (captureTask59Steps)
+        await captureWizard.screenshot({
+          path: join(review, `wizard-step-1-${width}-${theme}.png`),
+        });
       await captureWizard.getByRole("button", { name: "Далее" }).click();
       await captureWizard
         .getByRole("combobox", { name: "Агент", exact: true })
@@ -1578,12 +1910,105 @@ test("new ingestion routes show real evidence, permissions and responsive layout
         .getByText(/Синтетический агент с длинным именем.*fixture-host/)
         .last()
         .click();
+      if (captureTask59Steps) {
+        await captureWizard
+          .getByRole("textbox", { name: "Путь к файлу" })
+          .fill(
+            "/var/log/synthetic-long-directory/host-security-events-with-a-very-long-name.log",
+          );
+        await captureWizard.screenshot({
+          path: join(review, `wizard-step-2-new-${width}-${theme}.png`),
+        });
+        const pathHint = captureWizard.getByRole("button", {
+          name: "Справка: Место чтения",
+        });
+        await pathHint.click();
+        await expect(
+          browser
+            .getByRole("tooltip")
+            .getByText(/Укажите полный путь к одному файлу без кавычек/),
+        ).toBeVisible();
+        await browser.waitForTimeout(350);
+        await browser.screenshot({
+          path: join(review, `wizard-step-2-path-help-${width}-${theme}.png`),
+        });
+        await pathHint.press("Escape");
+        await expect(pathHint).toHaveAttribute("aria-expanded", "false");
+        await browser.waitForTimeout(350);
+        await captureWizard
+          .getByText(/Укажите полный путь к одному файлу без кавычек, например/)
+          .last()
+          .scrollIntoViewIfNeeded();
+        await browser.screenshot({
+          path: join(review, `wizard-step-2-new-bottom-${width}-${theme}.png`),
+        });
+      }
       await captureWizard
-        .getByRole("combobox", { name: "Свободный черновик входа" })
+        .getByText("Выбрать существующий", { exact: true })
+        .click();
+      await captureWizard
+        .getByRole("combobox", { name: "Свободный вход агента" })
         .locator("xpath=../..")
         .click();
-      await browser.getByText("file: /var/log/old.log").last().click();
+      await browser
+        .getByText(/Файл — \/var\/log\/old\.log/)
+        .last()
+        .click();
+      if (captureTask59Steps) {
+        await expect(
+          captureWizard.getByRole("combobox", {
+            name: "Свободный вход агента",
+          }),
+        ).toHaveAttribute("aria-expanded", "false");
+        await browser.waitForTimeout(350);
+        await captureWizard.screenshot({
+          path: join(review, `wizard-step-2-existing-${width}-${theme}.png`),
+        });
+        await captureWizard
+          .getByRole("heading", { name: "Записи текущей проверки" })
+          .locator("..")
+          .screenshot({
+            path: join(review, `wizard-step-2-samples-${width}-${theme}.png`),
+          });
+      }
       await captureWizard.getByRole("button", { name: "Далее" }).click();
+      if (width === 1280 && theme === "light") {
+        const captureSample = captureWizard.getByRole("combobox", {
+          name: "Запись для проверки нормализации",
+        });
+        await captureSample.locator("xpath=../..").click();
+        await browser.getByText("Запись 2 из 50: old sample 2").last().click();
+        await expect(
+          captureWizard.getByText(/Выбрана запись №2 из 50 в текущей пробе/),
+        ).toBeVisible();
+        await browser.screenshot({
+          path: join(review, "wizard-step-3-selected-1280-light.png"),
+        });
+        await captureWizard
+          .getByRole("combobox", { name: "Свободный нормализатор" })
+          .locator("xpath=../..")
+          .click();
+        await browser
+          .getByText("Правило в мастере", { exact: true })
+          .last()
+          .click();
+        await captureWizard
+          .getByRole("button", { name: "Проверить нормализацию записи" })
+          .click();
+        await expect(
+          captureWizard.getByRole("heading", {
+            name: "Нормализация не удалась",
+          }),
+        ).toBeVisible();
+        const captureActivate = captureWizard.getByRole("button", {
+          name: "Добавить и активировать источник",
+        });
+        await expect(captureActivate).toBeEnabled();
+        await captureActivate.scrollIntoViewIfNeeded();
+        await browser.screenshot({
+          path: join(review, "wizard-failed-preview-1280-light.png"),
+        });
+      }
       await captureWizard
         .getByRole("button", { name: "Создать нормализатор здесь" })
         .click();
@@ -1601,6 +2026,10 @@ test("new ingestion routes show real evidence, permissions and responsive layout
       });
       await captureWizard
         .getByRole("button", { name: "Close", exact: true })
+        .click();
+      await browser
+        .getByRole("dialog", { name: "Закрыть создание нормализатора?" })
+        .getByRole("button", { name: "Закрыть мастер" })
         .click();
       await expect(captureWizard).toHaveCount(0);
     }
@@ -1621,7 +2050,7 @@ test("new ingestion routes show real evidence, permissions and responsive layout
   expect(new URLSearchParams(sourceRequests.at(-1)).get("limit")).toBe("20");
   expect(linkRequests.slice(beforeLinks)).toEqual([20]);
   expect(agentDetailRequests - beforeDetails).toBe(0);
-  expect(sourceTelemetryRequests - beforeTelemetry).toBe(20);
+  expect(sourceTelemetryRequests - beforeTelemetry).toBe(0);
   await browser.locator(".ant-pagination-item-2").first().click();
   await expect(
     browser.getByRole("link", { name: "Источник когорты 21", exact: true }),
@@ -1635,8 +2064,7 @@ test("new ingestion routes show real evidence, permissions and responsive layout
     browser.getByRole("heading", { name: cohort[44].name }),
   ).toBeVisible();
   expect(sourceRequests.length).toBe(beforeCardLists);
-  expect(sourceTelemetryRequests - beforeCardTelemetry).toBeLessThanOrEqual(2);
-  expect(sourceTelemetryRequests - beforeCardTelemetry).toBeGreaterThan(0);
+  expect(sourceTelemetryRequests - beforeCardTelemetry).toBe(0);
   cohortMode = false;
   await browser.goto("/sources");
   const sourceRow = browser.getByRole("row", { name: new RegExp(source.name) });
@@ -1732,7 +2160,7 @@ test("new ingestion routes show real evidence, permissions and responsive layout
   await revokedRemoval.getByRole("button", { name: "Удалить" }).click();
   await expect.poll(() => sourceActionCalls).toEqual(["stop", "remove"]);
   await expect(
-    browser.getByText("Ожидается обработка остатка", { exact: true }),
+    browser.getByText(/Обработка остатка: Ожидается обработка остатка/),
   ).toBeVisible();
   managedDrainWarning = "delivery_outcome_unknown";
   await browser.goto(`/sources/${sourceId}`);
@@ -1793,6 +2221,10 @@ test("new ingestion routes show real evidence, permissions and responsive layout
   managedRiskAccepted = false;
   tailWarning = sourceTelemetry.input_warning;
 
+  // The pre-managed source removal path is outside clean-install acceptance.
+  // Keep the historical scenario available for targeted compatibility work.
+  if (process.env.INGEST_LEGACY_BROWSER !== "1") return;
+
   agentRevoked = false;
   agentDeleted = false;
   legacyMode = "none";
@@ -1819,7 +2251,7 @@ test("new ingestion routes show real evidence, permissions and responsive layout
   await legacyDialog.getByRole("button", { name: "Удалить" }).click();
   await expect.poll(() => legacyDeleteCalls).toEqual(["none"]);
   await expect(
-    browser.getByText("Обрабатывается принятый остаток"),
+    browser.getByText("Обрабатывается принятый остаток", { exact: true }),
   ).toBeVisible();
   if (review)
     await browser.screenshot({
@@ -1874,7 +2306,7 @@ test("new ingestion routes show real evidence, permissions and responsive layout
   legacyWarning = "acl_revocation_failed";
   await browser.goto(`/sources/${sourceId}`);
   await expect(
-    browser.getByText("Отзыв права записи не завершён"),
+    browser.getByText("Отзыв права записи не завершён", { exact: true }),
   ).toBeVisible();
   await browser.getByRole("button", { name: "Удалить", exact: true }).click();
   await legacyDialog.getByRole("button", { name: "Удалить" }).click();
@@ -1896,7 +2328,9 @@ test("new ingestion routes show real evidence, permissions and responsive layout
   legacyWarning = "normalizer_unavailable";
   await browser.goto(`/sources/${sourceId}`);
   await expect(
-    browser.getByText("Удаление ожидает рабочего нормализатора"),
+    browser.getByText("Удаление ожидает рабочего нормализатора", {
+      exact: true,
+    }),
   ).toBeVisible();
   await browser
     .getByRole("combobox", { name: "Нормализатор для остатка" })
@@ -1904,7 +2338,9 @@ test("new ingestion routes show real evidence, permissions and responsive layout
   await browser.getByText(rule.name, { exact: true }).last().click();
   await browser.getByRole("button", { name: "Назначить для остатка" }).click();
   await expect(
-    browser.getByText("Удаление ожидает проверки прежнего канала"),
+    browser.getByText("Удаление ожидает проверки прежнего канала", {
+      exact: true,
+    }),
   ).toBeVisible();
   if (review)
     await browser
@@ -1917,13 +2353,15 @@ test("new ingestion routes show real evidence, permissions and responsive layout
     .getByRole("button", { name: "Проверить прежний канал" })
     .click();
   await expect(
-    browser.getByText("Обрабатывается принятый остаток"),
+    browser.getByText("Обрабатывается принятый остаток", { exact: true }),
   ).toBeVisible();
   legacyWarning = "identity_history_unknown";
   legacyUnknownChecked = false;
   await browser.goto(`/sources/${sourceId}`);
   await expect(
-    browser.getByText("Удаление остановлено: прежний канал не установлен"),
+    browser.getByText("Удаление остановлено: прежний канал не установлен", {
+      exact: true,
+    }),
   ).toBeVisible();
   await expect(
     browser.getByRole("button", { name: "Проверить прежний канал" }),

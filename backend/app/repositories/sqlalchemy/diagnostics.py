@@ -1,7 +1,8 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import Text, cast, func, or_, select
+from sqlalchemy.dialects.postgresql import JSONPATH
 from sqlalchemy.orm import Session
 
 from ...models import (
@@ -55,6 +56,8 @@ class SqlAlchemyDiagnosticsRepository:
         self,
         source_id: UUID | None,
         stage: str | None,
+        reason: str | None,
+        q: str,
         start: datetime | None,
         end: datetime | None,
         limit: int,
@@ -67,6 +70,25 @@ class SqlAlchemyDiagnosticsRepository:
             conditions.append(ProcessingError.source_identity == source_id)
         if stage is not None:
             conditions.append(ProcessingError.stage == stage)
+        if reason is not None:
+            conditions.append(or_(
+                func.jsonb_path_exists(
+                    ProcessingError.diagnostics,
+                    cast('$[*] ? (@.code == $target)', JSONPATH),
+                    func.jsonb_build_object('target', reason),
+                ),
+                func.coalesce(
+                    ProcessingError.diagnostics[0]["code"].astext, ProcessingError.stage,
+                ) == reason,
+            ))
+        if q:
+            escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            pattern = f"%{escaped}%"
+            conditions.append(or_(
+                ProcessingError.stage.ilike(pattern, escape="\\"),
+                ProcessingError.normalizer_name.ilike(pattern, escape="\\"),
+                cast(ProcessingError.diagnostics, Text).ilike(pattern, escape="\\"),
+            ))
         if start is not None:
             conditions.append(ProcessingError.backend_processed_at >= start)
         if end is not None:

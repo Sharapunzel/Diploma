@@ -222,13 +222,21 @@ class ManagedAgentService:
             "resume_source", "remove_source",
         }:
             return None
+        reason = f"{command.kind}_failed" if command.state == "failed" else None
+        if (
+            command.kind == "sample_source"
+            and command.state == "failed"
+            and isinstance(command.outcome, dict)
+            and command.outcome.get("reason") == "source_access_denied"
+        ):
+            reason = "source_access_denied"
         return {
             "kind": command.kind,
             "state": command.state,
             "revision": command.revision,
             "transition_at": command.updated_at or command.created_at,
             # Agent outcomes are untrusted and may contain paths or secrets.
-            "reason": f"{command.kind}_failed" if command.state == "failed" else None,
+            "reason": reason,
         }
 
     def input_command_status(self, input_id: UUID) -> dict | None:
@@ -405,6 +413,7 @@ class ManagedAgentService:
                         break
         reason = outcome.get("reason")
         if reason not in {
+            "source_access_denied",
             "no_matching_files",
             "end_of_available_history",
             "content_limit",
@@ -412,9 +421,10 @@ class ManagedAgentService:
             "time_limit",
             "sample delivery unconfirmed",
             "sample delivery incomplete",
+            "sample_batch_rejected",
         }:
             reason = None
-        if not file_input and reason == "no_matching_files":
+        if not file_input and reason in {"no_matching_files", "source_access_denied"}:
             reason = None
         count = outcome.get("count")
         return {
@@ -803,8 +813,11 @@ class ManagedAgentService:
     def sample(self, input_id: UUID) -> UUID:
         agent, entry = self._agent_and_input(input_id)
         self._active_agent(agent)
-        if entry.first_started_at is not None or entry.state != "prepared":
-            _fail("input_not_prepared")
+        if entry.state not in {"prepared", "active", "paused"}:
+            _fail("input_not_sampleable")
+        if (entry.applied_revision != entry.desired_revision
+                or entry.applied_settings != entry.desired_settings):
+            _fail("input_settings_pending")
         if not self.repository.sample_topic_ready(agent.id):
             _fail("sample_topic_unavailable", 503)
         run_id = uuid4()

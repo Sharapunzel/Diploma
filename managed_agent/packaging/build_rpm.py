@@ -24,8 +24,8 @@ def sha256(path: Path) -> str:
 
 
 def build(agent: Path, fluent: Path, libraries: Path, output: Path,
-          packaging: Path, *, rpm_version: str = "0.1.7") -> None:
-    if rpm_version not in {"0.1.1", "0.1.2", "0.1.3", "0.1.4", "0.1.5", "0.1.6", "0.1.7"}:
+          packaging: Path, *, rpm_version: str = "0.1.8") -> None:
+    if rpm_version not in {"0.1.1", "0.1.2", "0.1.3", "0.1.4", "0.1.5", "0.1.6", "0.1.7", "0.1.8"}:
         raise ValueError("unsupported RPM version")
     top = Path("/build/rpmbuild")
     payload = top / "SOURCES" / "payload"
@@ -118,7 +118,7 @@ if __name__ == "__main__":
     parser.add_argument("fluent", type=Path)
     parser.add_argument("libraries", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--rpm-version", default="0.1.7")
+    parser.add_argument("--rpm-version", default="0.1.8")
     args = parser.parse_args()
     build(args.agent, args.fluent, args.libraries, args.output,
           Path(__file__).resolve().parent, rpm_version=args.rpm_version)

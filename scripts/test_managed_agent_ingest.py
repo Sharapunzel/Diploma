@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import errno
+import io
 import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
 import pytest
 
-from managed_agent import control, ingest
+from managed_agent import control, ingest, sample
 from managed_agent.fluent_config import SourceSpec
 from managed_agent.sample import publish_records
 from managed_agent.state import State as AgentState
@@ -156,7 +161,7 @@ def test_sample_replay_keeps_ids_for_same_run_and_separates_equal_lines():
 
     class Capture:
         def send(self, _source_id, _kind, batch, **_kwargs):
-            sent.append([record["delivery_id"] for record in batch])
+            sent.append([(record["delivery_id"], record["ordinal"]) for record in batch])
             return len(batch)
 
     for _ in range(2):
@@ -166,6 +171,104 @@ def test_sample_replay_keeps_ids_for_same_run_and_separates_equal_lines():
         assert outcome["status"] == "applied"
     assert sent[0] == sent[1]
     assert sent[0][0] != sent[0][1]
+    assert [ordinal for _, ordinal in sent[0]] == [0, 1]
+
+
+def test_sample_batch_preserves_ordinals_across_https_encoding():
+    agent_id, input_id, draft_id, run_id = (str(uuid4()) for _ in range(4))
+    records = [{"delivery_id": str(uuid4()), "timestamp": "2026-12-08T00:00:00Z",
+                "log": f"line {index}", "ordinal": index} for index in range(100)]
+    batches = ingest.split_batches(agent_id, None, "sample", records,
+                                   draft_id=draft_id, sample_run_id=run_id,
+                                   input_id=input_id)
+    assert [record["ordinal"] for _, payload, _ in batches
+            for record in json.loads(payload)["records"]] == list(range(100))
+
+
+def test_sample_http_400_reports_batch_rejection_after_file_read(tmp_path, monkeypatch):
+    agent_id, input_id, draft_id, run_id = (str(uuid4()) for _ in range(4))
+    secret = tmp_path / "ingest.secret"
+    secret.write_text("s" * 40, encoding="utf-8")
+    monkeypatch.setattr(ingest, "_client", lambda *_args, **_kwargs:
+                        httpx.Client(base_url="https://localhost:8443",
+                                     transport=httpx.MockTransport(
+                                         lambda _request: httpx.Response(400))))
+
+    outcome = publish_records(
+        SourceSpec(input_id, "file", "/synthetic.log"), ["first", "second"],
+        11, "end_of_available_history", draft_id=draft_id,
+        sample_run_id=run_id,
+        ingest=ingest.IngestClient(State(agent_id), secret),
+    )
+    assert outcome == {"status": "failed", "reason": "sample_batch_rejected",
+                       "count": 2, "content_bytes": 11}
+    with pytest.raises(ingest.IngestInvalidBatch) as rejected:
+        ingest.IngestClient(State(agent_id), secret).send(input_id, "work", records(1))
+    assert not isinstance(rejected.value, ingest.IngestRejected)
+
+
+def test_agent_glob_patterns_follow_supported_platform_syntax():
+    source_id = str(uuid4())
+    SourceSpec(source_id, "file", r"C:\logs\input.log").validate(windows=True)
+    SourceSpec(source_id, "glob", r"C:\logs\*.log").validate(windows=True)
+    for selector in (r"C:\logs\?.log", r"C:\logs\[ab].log"):
+        with pytest.raises(ValueError):
+            SourceSpec(source_id, "glob", selector).validate(windows=True)
+    for selector in ("/var/log/?.log", "/var/log/[ab].log", "/var/log/*.log"):
+        SourceSpec(source_id, "glob", selector).validate(windows=False)
+
+
+def test_tail_sample_distinguishes_confirmed_denial_from_missing_file(tmp_path, monkeypatch):
+    denied = tmp_path / "denied.log"
+    denied.write_text("record\n", encoding="utf-8")
+    missing = tmp_path / "missing.log"
+
+    class EmptyProbe:
+        def __init__(self):
+            self.stdout = io.BytesIO()
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    class ConfirmedDenied(PermissionError):
+        winerror = 5
+
+    original_open = Path.open
+
+    def open_with_denial(path, mode="r", *args, **kwargs):
+        if path == denied and mode == "rb":
+            raise ConfirmedDenied(errno.EACCES, "access denied", str(path))
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(sample, "MAX_READ_SECONDS", 0)
+    monkeypatch.setattr(sample.subprocess, "Popen", lambda *_args, **_kwargs: EmptyProbe())
+    monkeypatch.setattr(Path, "open", open_with_denial)
+
+    for path, expected in ((denied, "source_access_denied"),
+                           (missing, "no_matching_files")):
+        spec = SourceSpec(str(uuid4()), "file", str(path))
+        records, size, reason, matches = sample.collect_tail(
+            spec, tmp_path / "fluent-bit", tmp_path, tmp_path / "ca.pem")
+        assert (records, size, reason, matches) == ([], 0, expected, [])
+
+    # Tail may discover a file in its cursor before its open is denied.
+    with sqlite3.connect(tmp_path / "cursor.db") as db:
+        db.execute("CREATE TABLE in_tail_files (name TEXT)")
+        db.execute("INSERT INTO in_tail_files (name) VALUES (?)", (str(denied),))
+
+    @contextmanager
+    def retained_probe(_parent):
+        yield tmp_path
+
+    monkeypatch.setattr(sample, "_sample_directory", retained_probe)
+    records, size, reason, matches = sample.collect_tail(
+        SourceSpec(str(uuid4()), "file", str(denied)),
+        tmp_path / "fluent-bit", tmp_path, tmp_path / "ca.pem")
+    assert (records, size, reason, matches) == (
+        [], 0, "source_access_denied", [str(denied)])
 
 
 def test_connection_and_incomplete_confirmation_keep_batch_unconfirmed(tmp_path, monkeypatch):

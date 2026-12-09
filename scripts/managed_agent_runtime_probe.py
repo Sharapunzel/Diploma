@@ -9,8 +9,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import select
 import secrets
+import select
 import signal
 import socket
 import sqlite3
@@ -568,16 +568,26 @@ def run(topic_a: str, topic_b: str, test_topic: str, fault_topic: str) -> None:
 
                 wait_for(faulted_and_stopped, name="Tail child stopped on HTTPS 401")
                 cursor_at_fault = offsets(source_ids[0])
+                queue_storage = (STATE / "fluent" / source_ids[0].replace("-", "") /
+                                 "storage")
                 queued_at_fault = sum(path.stat().st_size for path in
-                                      (STATE / "fluent" / source_ids[0].replace("-", "") /
-                                       "storage").rglob("*.flb"))
-                if queued_at_fault <= 0:
-                    raise AssertionError("401 stopped Tail without retained chunk")
+                                      queue_storage.rglob("*.flb"))
+                if queued_at_fault <= 0 or not cursor_at_fault:
+                    raise AssertionError("401 stopped Tail without a retained chunk and cursor")
                 with files[0].open("a", encoding="utf-8") as handle:
                     handle.write("a-while-faulted\n")
                 time.sleep(1)
                 if offsets(source_ids[0]) != cursor_at_fault or source_ids[0] in children(service):
                     raise AssertionError("faulted Tail kept reading the source")
+                kill_service_tree(service)
+                service = start_service(log)
+                wait_for(receiver_listening, name="Forward receiver after queued restart")
+                wait_for(faulted_and_stopped,
+                         name="faulted Tail remains stopped after queued restart")
+                queued_after_restart = sum(path.stat().st_size for path in
+                                           queue_storage.rglob("*.flb"))
+                if queued_after_restart <= 0 or offsets(source_ids[0]) != cursor_at_fault:
+                    raise AssertionError("queued restart lost the chunk or moved the Tail cursor")
                 with server.state.lock:
                     server.state.ingest_secret = accepted_secret
                 command(server, "resume_source", source_id=source_ids[0])
@@ -598,8 +608,11 @@ def run(topic_a: str, topic_b: str, test_topic: str, fault_topic: str) -> None:
                 print("Managed installed permanent rejection=" + json.dumps({
                     "http_status": 401, "child_stopped": True,
                     "queue_bytes_at_fault": queued_at_fault,
+                    "queue_bytes_after_restart": queued_after_restart,
                     "cursor_stable_while_faulted": True,
+                    "cursor_preserved_after_restart": True,
                     "resume_preserved_delivery_id": True,
+                    "resume_preserved_delivery_id_after_restart": True,
                     "resumed_lines": len(resumed),
                 }), flush=True)
                 # The read Tail line is over the HTTPS record limit but still

@@ -15,6 +15,7 @@ from ...schemas.agent_ingest import MAX_LOG, IngestBatch, IngestRecord
 
 
 class ManagedIngestService:
+    _SAMPLEABLE_STATES = frozenset({"prepared", "active", "paused"})
     def __init__(self, store: ManagedIngestStore, producer: DeliveryProducer):
         self.store = store
         self.producer = producer
@@ -67,13 +68,24 @@ class ManagedIngestService:
             topic = unit.ready_topic(batch.agent_id, batch.source_id)
         else:
             if (entry.draft_id != batch.draft_id or entry.sample_run_id != batch.sample_run_id
-                    or entry.state != "prepared"
+                    or entry.state not in self._SAMPLEABLE_STATES
                     or batch.source_id not in {None, entry.source_id}):
                 raise HTTPException(403, "Sample is unavailable")
             existing = unit.samples(entry.id, batch.sample_run_id)
-            known = {item.delivery_id for item in existing}
+            known = {item.delivery_id: item for item in existing}
+            for record in batch.records:
+                previous = known.get(record.delivery_id)
+                if previous is not None and (
+                    previous.ordinal != record.ordinal
+                    or previous.log != record.log
+                ):
+                    raise HTTPException(409, "Sample delivery ID payload changed")
             additional = {record.delivery_id: record for record in batch.records
                           if record.delivery_id not in known}
+            ordinals = [item.ordinal for item in existing if item.ordinal is not None]
+            ordinals.extend(record.ordinal for record in additional.values())
+            if len(ordinals) != len(set(ordinals)):
+                raise HTTPException(409, "Sample ordinal changed")
             if (len(existing) + len(additional) > 100 or
                     sum(len((item.log or "").encode("utf-8")) for item in existing) +
                     sum(len((item.log or "").encode("utf-8"))
@@ -87,13 +99,14 @@ class ManagedIngestService:
     def _samples(self, batch: IngestBatch) -> None:
         with self.store.open() as unit:
             entry = unit.lock_input(batch.input_id)
-            if (entry is None or entry.state != "prepared" or
+            if (entry is None or entry.state not in self._SAMPLEABLE_STATES or
                     entry.sample_run_id != batch.sample_run_id or
                     entry.draft_id != batch.draft_id):
                 raise HTTPException(503, "Sample state changed")
             for record in batch.records:
                 unit.insert_sample(batch.input_id, batch.draft_id, batch.sample_run_id,
-                                   record.delivery_id, record.timestamp, record.log)
+                                   record.delivery_id, record.ordinal, record.timestamp,
+                                   record.log)
             saved = unit.samples(batch.input_id, batch.sample_run_id)
             if (len(saved) > 100 or
                     sum(len((item.log or "").encode("utf-8")) for item in saved) > MAX_LOG):

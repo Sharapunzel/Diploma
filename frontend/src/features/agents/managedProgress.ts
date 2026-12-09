@@ -69,14 +69,34 @@ export function sampleProgress(input: ManagedInput): Progress | null {
   )
     return commandProgress(null);
   const progress = commandProgress(result?.state ?? "pending");
-  if (result?.state === "failed")
-    return {
-      label: "Проба не выполнена",
-      detail:
-        "Агент не смог прочитать образец. Проверьте путь, наличие записей и права чтения на хосте.",
-      tone: "error",
-      terminal: true,
-    };
+  if (result?.state === "failed") {
+    const recordsRead = typeof result.count === "number" && result.count > 0;
+    let label = "Проба не выполнена";
+    let detail = recordsRead
+      ? "Агент прочитал записи, но проверка не завершилась. Проверьте состояние агента и системы перед новой пробой."
+      : "Проверка не завершилась. Проверьте состояние агента и системы перед новой пробой.";
+    if (result.reason === "source_access_denied") {
+      label = "Нет доступа к файлу";
+      detail =
+        "Агенту отказано в чтении файла. Проверьте права чтения на хосте и запустите проверку снова.";
+    } else if (result.reason === "sample_batch_rejected") {
+      label = "Проба отклонена сервером";
+      detail = recordsRead
+        ? "Агент прочитал записи, но сервер отклонил данные пробы. Проверьте совместимость версий агента и сервера, затем запустите проверку снова."
+        : "Сервер отклонил данные пробы. Проверьте совместимость версий агента и сервера, затем запустите проверку снова.";
+    } else if (result.reason === "sample delivery unconfirmed") {
+      label = "Получение пробы не подтверждено";
+      detail = recordsRead
+        ? "Агент прочитал записи, но получение пробы сервером не подтверждено. Проверьте состояние агента и системы перед новой пробой."
+        : "Получение пробы сервером не подтверждено. Проверьте состояние агента и системы перед новой пробой.";
+    } else if (result.reason === "sample delivery incomplete") {
+      label = "Проба получена не полностью";
+      detail = recordsRead
+        ? "Агент прочитал записи, но сервер подтвердил получение не всех записей пробы. Проверьте состояние системы перед новой пробой."
+        : "Сервер подтвердил получение не всех записей пробы. Проверьте состояние системы перед новой пробой.";
+    }
+    return { label, detail, tone: "error", terminal: true };
+  }
   if (result?.state === "applied" && !input.sample_ready)
     return {
       label: "Проба завершена без образца",
@@ -123,7 +143,8 @@ export function inputProgress(input: ManagedInput): Progress {
       prepare_source:
         "Настройки входа не применены. Проверьте путь и права чтения на хосте.",
       sample_source:
-        "Агент не смог прочитать образец. Проверьте путь, наличие записей и права чтения.",
+        sampleProgress(input)?.detail ??
+        "Проверка входа не завершилась. Проверьте состояние агента и системы.",
       activate_source:
         "Рабочее чтение не запущено. Проверьте состояние агента и источник.",
       stop_source:

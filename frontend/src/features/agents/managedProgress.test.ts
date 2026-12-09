@@ -107,6 +107,69 @@ describe("managed agent progress", () => {
     ).toBe("Проба завершена без образца");
   });
 
+  it.each([
+    ["sample delivery unconfirmed", "Получение пробы не подтверждено"],
+    ["sample_batch_rejected", "Проба отклонена сервером"],
+    ["sample delivery incomplete", "Проба получена не полностью"],
+  ])(
+    "shows that 100 records were read before a failed sample delivery: %s",
+    (reason, label) => {
+      const input = {
+        ...draft,
+        sample_run_id: "sample",
+        sample_ready: false,
+        sample_result: {
+          draft_id: "draft",
+          sample_run_id: "sample",
+          state: "failed",
+          reason,
+          count: 100,
+          matches: ["/protected/source.log"],
+          matches_truncated: false,
+        },
+      } satisfies ManagedInput;
+      const progress = sampleProgress(input);
+      expect(progress?.label).toBe(label);
+      expect(progress?.detail).toContain("Агент прочитал записи");
+      expect(progress?.detail).not.toMatch(/путь|права чтения/i);
+      expect(
+        inputProgress({
+          ...input,
+          command: {
+            kind: "sample_source",
+            state: "failed",
+            revision: 2,
+            transition_at: null,
+            reason: "sample_source_failed",
+          },
+        }).detail,
+      ).toBe(progress?.detail);
+    },
+  );
+
+  it("reports confirmed file access denial only when the agent returned it", () => {
+    const input = {
+      ...draft,
+      sample_run_id: "sample",
+      sample_result: {
+        draft_id: "draft",
+        sample_run_id: "sample",
+        state: "failed",
+        reason: "source_access_denied",
+        count: 0,
+        matches: [],
+        matches_truncated: false,
+      },
+    } satisfies ManagedInput;
+    expect(sampleProgress(input)?.detail).toContain("Проверьте права чтения");
+    expect(
+      sampleProgress({
+        ...input,
+        sample_result: { ...input.sample_result, reason: null },
+      })?.detail,
+    ).not.toMatch(/путь|права чтения/i);
+  });
+
   it("rejects a sample from an older draft or run", () => {
     const input = {
       ...draft,

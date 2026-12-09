@@ -118,6 +118,7 @@ describe("normalizer feedback", () => {
     };
     expect(previewReasons(result)).toHaveLength(2);
     expect(previewReasons(result)[0]).toContain("служебное время");
+    expect(previewReasons(result)[0]).not.toContain("event_time_fallback");
     expect(previewReasons(result)[1]).toContain("user.name");
     expect(
       previewReasons({ ...result, status: "failed", diagnostics: [] })[0],

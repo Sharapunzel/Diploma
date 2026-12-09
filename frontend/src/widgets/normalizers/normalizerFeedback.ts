@@ -205,6 +205,12 @@ export function edgeSpaces(value: string): boolean {
   return value.length > 0 && value !== value.trim();
 }
 
+export const previewStatusLabel: Record<PreviewResult["status"], string> = {
+  complete: "Нормализация прошла успешно",
+  partial: "Нормализация сработала частично",
+  failed: "Нормализация не удалась",
+};
+
 export function previewReasons(result: PreviewResult): string[] {
   if (result.status === "complete")
     return ["Правило обработало пример полностью."];
@@ -229,7 +235,7 @@ export function previewReasons(result: PreviewResult): string[] {
       conversion_failed:
         "Значение не преобразовано в тип ECS. Проверьте формат и преобразование.",
       no_variant_matched:
-        "Ни одно условие не подошло. Проверьте prefix/contains/regex и пробелы по краям условия.",
+        "Ни одно условие варианта не подошло к этой записи. Проверьте условия и пробелы в строке.",
       extraction_missing:
         "Блок извлечения не получил значение. Проверьте вход и кандидатов.",
       empty_ecs: "Не удалось получить поля ECS. Проверьте сопоставления.",
@@ -237,6 +243,6 @@ export function previewReasons(result: PreviewResult): string[] {
       invalid_envelope: "Проверьте строку log и служебное время проверки.",
       log_too_long: "Строка log превышает допустимый размер.",
     };
-    return `${where}${message[item.code] || "Сервер сообщил о проблеме без известного описания."} (${item.code})`;
+    return `${where}${message[item.code] || "Сервер сообщил о проблеме без известного описания."}`;
   });
 }

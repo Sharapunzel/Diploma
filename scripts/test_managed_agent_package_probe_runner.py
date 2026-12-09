@@ -14,11 +14,11 @@ from scripts import managed_agent_package_probe_runner as runner
 
 def test_exact_final_deb_selected_with_old_package_present(tmp_path: Path):
     old = tmp_path / "diploma-managed-agent_0.1.6+ubuntu2404_amd64.deb"
-    final = tmp_path / "diploma-managed-agent_0.1.7+ubuntu2404_amd64.deb"
+    final = tmp_path / "diploma-managed-agent_0.1.8+ubuntu2404_amd64.deb"
     old.write_bytes(b"old")
     final.write_bytes(b"final")
     digest = hashlib.sha256(final.read_bytes()).hexdigest()
-    (tmp_path / "SHA256SUMS-0.1.7.txt").write_text(
+    (tmp_path / "SHA256SUMS-0.1.8.txt").write_text(
         f"{digest}  {final.name}\n", encoding="utf-8")
 
     assert runner.checked_package(tmp_path, "ubuntu2404") == final
@@ -28,8 +28,8 @@ def test_exact_final_deb_selected_with_old_package_present(tmp_path: Path):
 
 
 @pytest.mark.parametrize("target,name", [
-    ("ubuntu2404", "diploma-managed-agent_0.1.7+ubuntu2404_amd64.deb"),
-    ("rocky95", "diploma-managed-agent-0.1.7-1.x86_64.rpm"),
+    ("ubuntu2404", "diploma-managed-agent_0.1.8+ubuntu2404_amd64.deb"),
+    ("rocky95", "diploma-managed-agent-0.1.8-1.x86_64.rpm"),
 ])
 def test_staged_package_excludes_neighbor_file(tmp_path: Path, target: str,
                                                name: str):
@@ -37,7 +37,7 @@ def test_staged_package_excludes_neighbor_file(tmp_path: Path, target: str,
     packages.mkdir()
     final = packages / name
     final.write_bytes(b"final-test-package")
-    (packages / "SHA256SUMS-0.1.7.txt").write_text(
+    (packages / "SHA256SUMS-0.1.8.txt").write_text(
         f"{hashlib.sha256(final.read_bytes()).hexdigest()}  {final.name}\n",
         encoding="utf-8")
     (packages / "unrelated-private-data").write_text("synthetic", encoding="utf-8")
@@ -45,7 +45,7 @@ def test_staged_package_excludes_neighbor_file(tmp_path: Path, target: str,
     result = runner.stage_probe_package(packages, target, stage)
     assert result == stage / final.name
     assert sorted(path.name for path in stage.iterdir()) == sorted(
-        [final.name, "SHA256SUMS-0.1.7.txt"])
+        [final.name, "SHA256SUMS-0.1.8.txt"])
     assert not (stage / "unrelated-private-data").exists()
 
 
@@ -55,14 +55,14 @@ def test_old_release_cannot_substitute_for_final_rpm(tmp_path: Path):
     (tmp_path / "SHA256SUMS-0.1.6.txt").write_text(
         f"{hashlib.sha256(old.read_bytes()).hexdigest()}  {old.name}\n",
         encoding="utf-8")
-    with pytest.raises(FileNotFoundError, match="0.1.7"):
+    with pytest.raises(FileNotFoundError, match="0.1.8"):
         runner.checked_package(tmp_path, "rocky95")
 
 
 def test_rpm_manifest_mismatch_is_rejected(tmp_path: Path):
-    rpm = tmp_path / "diploma-managed-agent-0.1.7-1.x86_64.rpm"
+    rpm = tmp_path / "diploma-managed-agent-0.1.8-1.x86_64.rpm"
     rpm.write_bytes(b"installed-rpm")
-    (tmp_path / "SHA256SUMS-0.1.7.txt").write_text(
+    (tmp_path / "SHA256SUMS-0.1.8.txt").write_text(
         f"{hashlib.sha256(b'other-rpm').hexdigest()}  {rpm.name}\n",
         encoding="utf-8")
     with pytest.raises(ValueError, match="SHA-256"):

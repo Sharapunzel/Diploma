@@ -180,6 +180,9 @@ class ManagedSample(Base):
     __tablename__ = "managed_samples"
     __table_args__ = (
         Index("ix_managed_samples_run", "input_id", "draft_id", "sample_run_id"),
+        Index("uq_managed_sample_ordinal", "input_id", "draft_id", "sample_run_id",
+              "ordinal", unique=True, postgresql_where=text("ordinal IS NOT NULL")),
+        CheckConstraint("ordinal IS NULL OR ordinal BETWEEN 0 AND 99", name="ordinal_valid"),
         UniqueConstraint(
             "input_id",
             "draft_id",
@@ -197,6 +200,7 @@ class ManagedSample(Base):
     draft_id: Mapped[UUID] = mapped_column(nullable=False)
     sample_run_id: Mapped[UUID] = mapped_column(nullable=False)
     delivery_id: Mapped[UUID] = mapped_column(nullable=False)
+    ordinal: Mapped[int | None] = mapped_column(Integer)
     timestamp: Mapped[str] = mapped_column(Text, nullable=False)
     log: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(

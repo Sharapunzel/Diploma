@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Alert, Button, Input, Modal, Select, Table, Tag } from "antd";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Alert, Button, Input, Modal, Select, Spin, Table, Tag } from "antd";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { useStores } from "../../app/providers/StoresProvider";
 import {
@@ -27,6 +27,8 @@ type ManagedAction = {
   label: string;
   input: ManagedInput;
   revoked: boolean;
+  agentId: string;
+  priorAgentRevision: number;
   action: "stop" | "resume" | "remove" | "accept-uncertain";
 };
 type LegacyAction =
@@ -92,6 +94,13 @@ export function SourcesPage() {
   const [telemetryErrors, setTelemetryErrors] = useState<
     Record<string, unknown>
   >({});
+  const [telemetryRetrying, setTelemetryRetrying] = useState<string | null>(
+    null,
+  );
+  const [activeAction, setActiveAction] = useState<{
+    sourceId: string;
+    action: "stop" | "resume" | "remove";
+  } | null>(null);
   const [linkReadState, setLinkReadState] = useState<
     "loaded" | "forbidden" | "error"
   >("loaded");
@@ -102,10 +111,15 @@ export function SourcesPage() {
   const [editDescription, setEditDescription] = useState("");
   const [editLoading, setEditLoading] = useState(false);
   const [normalizerChoice, setNormalizerChoice] = useState<string | null>(null);
+  const [normalizerOpen, setNormalizerOpen] = useState(false);
   const [confirm, setConfirm] = useState<Action | null>(null);
   const [loading, setLoading] = useState(false);
   const [pending, setPending] = useState(false);
   const [unknownOutcome, setUnknownOutcome] = useState(false);
+  const [checkingOutcome, setCheckingOutcome] = useState(false);
+  const checkEpoch = useRef(0);
+  const checkBusy = useRef(false);
+  const checkController = useRef<AbortController | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState("");
   const [removalGuide, setRemovalGuide] = useState<
@@ -114,12 +128,34 @@ export function SourcesPage() {
   const canWrite = session.has("sources.write");
   const linked = selected ? links[selected.id] : undefined;
   const focused = selected ? telemetry[selected.id] : undefined;
+  const latestCardState = useRef<string>("");
+  const checkIdentity = confirm
+    ? "input" in confirm
+      ? `${confirm.action}:${confirm.input.input_id}:${confirm.priorAgentRevision}`
+      : `${confirm.action}:${confirm.sourceId}`
+    : "";
+  const invalidateOutcomeCheck = () => {
+    checkEpoch.current += 1;
+    checkController.current?.abort();
+    checkController.current = null;
+    checkBusy.current = false;
+    setCheckingOutcome(false);
+  };
+  useEffect(
+    () => () => {
+      checkEpoch.current += 1;
+      checkController.current?.abort();
+      checkController.current = null;
+      checkBusy.current = false;
+    },
+    [selectedId, checkIdentity],
+  );
   const requestedInputRemoval = (
     location.state as { requestedInputRemoval?: string } | null
   )?.requestedInputRemoval;
 
   const refresh = useCallback(
-    async (signal?: AbortSignal, quiet = false) => {
+    async (signal?: AbortSignal, quiet = false, light = false) => {
       if (!quiet) {
         setLoading(true);
         setError(null);
@@ -230,20 +266,26 @@ export function SourcesPage() {
         }
         const nextTelemetry: Record<string, SourceTelemetry> = {};
         const nextTelemetryErrors: Record<string, unknown> = {};
-        await Promise.all(
-          nextSources
-            .filter((source) => !source.is_archived)
-            .map(async (source) => {
-              try {
-                nextTelemetry[source.id] = await managed.sourceTelemetry(
-                  source.id,
-                  signal,
-                );
-              } catch (issue) {
-                nextTelemetryErrors[source.id] = issue;
-              }
-            }),
-        );
+        if (!light)
+          await Promise.all(
+            nextSources
+              .filter(
+                (source) =>
+                  !source.is_archived &&
+                  (nextManagedSources[source.id] === true ||
+                    !!nextLinks[source.id]),
+              )
+              .map(async (source) => {
+                try {
+                  nextTelemetry[source.id] = await managed.sourceTelemetry(
+                    source.id,
+                    signal,
+                  );
+                } catch (issue) {
+                  nextTelemetryErrors[source.id] = issue;
+                }
+              }),
+          );
         if (!signal?.aborted) {
           setSources(nextSources);
           setSelected(nextSelected);
@@ -254,8 +296,10 @@ export function SourcesPage() {
           setLegacyLinks(nextLegacyLinks);
           setManagedSources(nextManagedSources);
           setLegacyReadError(nextLegacyReadError);
-          setTelemetry(nextTelemetry);
-          setTelemetryErrors(nextTelemetryErrors);
+          if (!light) {
+            setTelemetry(nextTelemetry);
+            setTelemetryErrors(nextTelemetryErrors);
+          }
           setLinkReadState(nextLinkState);
         }
       } catch (issue) {
@@ -272,40 +316,56 @@ export function SourcesPage() {
     void refresh(controller.signal);
     return () => controller.abort();
   }, [refresh, session.version]);
-  const observingRemoval =
-    !!selectedId &&
-    !selected?.is_archived &&
-    !!linked &&
-    ((["stopping", "draining", "resuming", "removing"].includes(
-      linked.input.state,
-    ) &&
-      (!focused?.command ||
-        ["pending", "accepted", "waiting", "applied"].includes(
-          focused.command.state,
-        ))) ||
-      (linked.agent.revoked && linked.input.state === "draining") ||
-      selected?.removal_state === "draining" ||
-      ["pending", "accepted", "waiting"].includes(
-        focused?.command?.state || "",
-      ));
+  const transitionSignature = sources
+    .filter((source) => {
+      const state = links[source.id]?.input.state;
+      return (
+        !source.is_archived &&
+        (["stopping", "draining", "resuming", "removing"].includes(
+          state || "",
+        ) ||
+          ["revoking", "draining"].includes(source.removal_state || ""))
+      );
+    })
+    .map((source) => source.id)
+    .concat(activeAction ? [activeAction.sourceId] : [])
+    .join(":");
   useEffect(() => {
-    if (!observingRemoval) return;
+    if (!transitionSignature) return;
     const controller = new AbortController();
-    let active = true;
-    let busy = false;
-    const timer = window.setInterval(() => {
-      if (!active || busy) return;
-      busy = true;
-      void refresh(controller.signal, true).finally(() => {
-        busy = false;
-      });
-    }, 4000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      controller.abort();
+    let timer: number;
+    const observe = async () => {
+      await refresh(controller.signal, true, true);
+      if (!controller.signal.aborted)
+        timer = window.setTimeout(() => void observe(), 2500);
     };
-  }, [observingRemoval, refresh]);
+    timer = window.setTimeout(() => void observe(), 2500);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [transitionSignature, refresh]);
+  useEffect(() => {
+    if (!activeAction) return;
+    const source = sources.find((item) => item.id === activeAction.sourceId);
+    const state = links[activeAction.sourceId]?.input.state;
+    if (
+      ["active", "paused", "paused_with_gap"].includes(state || "") ||
+      (activeAction.action === "remove" &&
+        (source?.is_archived || state === "removed"))
+    )
+      setActiveAction(null);
+  }, [activeAction, sources, links]);
+  useEffect(() => {
+    latestCardState.current = "";
+  }, [selectedId]);
+  const receiveCardSnapshot = (value: SourceTelemetry) => {
+    setTelemetry((current) => ({ ...current, [value.source_id]: value }));
+    const marker = `${value.source_id}:${value.input_state}:${value.command?.state ?? ""}:${value.command?.transition_at ?? ""}`;
+    if (latestCardState.current && latestCardState.current !== marker)
+      void refresh(undefined, true);
+    latestCardState.current = marker;
+  };
   useEffect(() => {
     if (!requestedInputRemoval || !selected || !linked || !canWrite) return;
     if (linked.input.input_id !== requestedInputRemoval) return;
@@ -324,6 +384,8 @@ export function SourcesPage() {
         input: linked.input,
         action: "remove",
         revoked: linked.agent.revoked,
+        agentId: linked.agent.agent_id,
+        priorAgentRevision: linked.agent.desired_revision,
       });
     } else {
       setRemovalGuide("waiting");
@@ -354,16 +416,19 @@ export function SourcesPage() {
   }, [removalGuide, selected, linked, focused]);
 
   const retryTelemetry = async (id: string) => {
-    setTelemetryErrors((current) => {
-      const next = { ...current };
-      delete next[id];
-      return next;
-    });
+    setTelemetryRetrying(id);
     try {
       const next = await managed.sourceTelemetry(id);
       setTelemetry((current) => ({ ...current, [id]: next }));
+      setTelemetryErrors((current) => {
+        const remaining = { ...current };
+        delete remaining[id];
+        return remaining;
+      });
     } catch (issue) {
       setTelemetryErrors((current) => ({ ...current, [id]: issue }));
+    } finally {
+      setTelemetryRetrying(null);
     }
   };
 
@@ -455,6 +520,13 @@ export function SourcesPage() {
         }
         setConfirm(null);
         setUnknownOutcome(false);
+        if (nextInput.source_id)
+          setActiveAction({
+            sourceId: nextInput.source_id,
+            action: firstStop
+              ? "stop"
+              : (item.action as "stop" | "resume" | "remove"),
+          });
       },
       item.revoked
         ? "Обработка подтверждённого остатка начата. Остановка хоста и локальная очередь не подтверждены."
@@ -504,6 +576,7 @@ export function SourcesPage() {
           : normalizerChoice || null,
       );
       setNormalizerChoice(null);
+      setNormalizerOpen(false);
     }, "Назначение нормализатора сохранено. Возобновите источник после проверки состояния.");
   };
   const visible = sources;
@@ -558,16 +631,44 @@ export function SourcesPage() {
     input: ManagedInput,
     action: ManagedAction["action"],
   ) => {
+    invalidateOutcomeCheck();
     setUnknownOutcome(false);
     setConfirm({
       label: source.name,
       input,
       action,
       revoked: !!links[source.id]?.agent.revoked,
+      agentId: links[source.id]?.agent.agent_id || "",
+      priorAgentRevision: links[source.id]?.agent.desired_revision ?? -1,
     });
   };
   const actionButtons = (source: KafkaSource) => {
     const item = links[source.id];
+    const inputState = item?.input.state;
+    const transition =
+      !source.is_archived &&
+      (["stopping", "draining", "resuming", "removing"].includes(
+        inputState || "",
+      ) ||
+        ["revoking", "draining"].includes(source.removal_state || ""));
+    if (transition) {
+      const action =
+        activeAction?.sourceId === source.id ? activeAction.action : null;
+      const label =
+        action === "remove" || source.removal_state
+          ? "Удаление и обработка остатка"
+          : inputState === "resuming"
+            ? "Возобновление"
+            : "Остановка и обработка остатка";
+      return (
+        <span className={styles.actionProgress} role="status">
+          <Spin size="small" />{" "}
+          <span className={styles.actionMuted}>
+            {label}: {sourceState(source, item)}.
+          </span>
+        </span>
+      );
+    }
     if (!canWrite) return null;
     if (source.is_archived) return null;
     if (linkReadState === "error")
@@ -799,6 +900,7 @@ export function SourcesPage() {
                           <span>Ошибка телеметрии.</span>{" "}
                           <Button
                             size="small"
+                            loading={telemetryRetrying === source.id}
                             onClick={() => void retryTelemetry(source.id)}
                           >
                             Повторить
@@ -839,7 +941,7 @@ export function SourcesPage() {
       )}
       {selectedId && selected?.id === selectedId && (
         <section className={styles.page}>
-          <section className={styles.tile}>
+          <div className={styles.page}>
             {selected.is_archived && (
               <Alert
                 type={
@@ -944,102 +1046,41 @@ export function SourcesPage() {
               />
             )}
             <header className={styles.heading}>
-              <div>
-                <h2 className={styles.value}>{selected.name}</h2>
-                <p>
-                  {linked?.input.desired_settings.selector ||
-                    (selected.is_archived
-                      ? "Исторический источник"
-                      : "Сведения о входе недоступны")}
-                </p>
-              </div>
-              <Button onClick={() => select("")}>К списку</Button>
-            </header>
-            <div className={styles.grid}>
-              <div className={styles.tile}>
-                <h3>Связанный агент</h3>
-                <strong>
-                  {linked ? (
-                    <Link to={`/agents/${linked.agent.agent_id}`}>
-                      {linked.agent.name}
-                    </Link>
-                  ) : linkReadState === "forbidden" ? (
-                    "Нет права чтения агента"
-                  ) : linkReadState === "error" ? (
-                    "Ошибка чтения связи"
-                  ) : legacyReadError ? (
-                    "Старое назначение не проверено"
-                  ) : legacyLinks[selected.id] ? (
-                    "Прежнее назначение Fluent Bit"
-                  ) : (
-                    "Связь не найдена"
-                  )}
-                </strong>
-              </div>
-              <div className={styles.tile}>
-                <h3>Нормализатор</h3>
-                <strong>{normalizerName(selected.normalizer_id)}</strong>
-              </div>
-            </div>
-            {linked ? (
-              <>
-                <div className={styles.grid}>
-                  <div className={styles.tile}>
-                    <h3>
-                      Вход{" "}
-                      <FieldHelp
-                        name="Настройки входа"
-                        text="После первого рабочего запуска настройки чтения неизменны, включая паузу. Для другого пути создайте новый вход и источник."
-                      />
-                    </h3>
-                    <strong>{processingState(linked)}</strong>
-                    <p>
-                      Редакция: {linked.input.applied_revision} /{" "}
-                      {linked.input.desired_revision} (применена / желаемая)
-                    </p>
-                  </div>
-                  <div className={styles.tile}>
-                    <h3>Команда</h3>
-                    <strong>
-                      {focused?.command
-                        ? commandStates[focused.command.state] ||
-                          "Исход неизвестен"
-                        : "Нет подтверждения"}
-                    </strong>
-                    <p>
-                      Переход:{" "}
-                      {focused?.command?.transition_at
-                        ? new Date(
-                            focused.command.transition_at,
-                          ).toLocaleString("ru-RU")
-                        : "неизвестно"}
-                    </p>
-                  </div>
-                  <div className={styles.tile}>
-                    <h3>Сигнал хоста</h3>
-                    <strong>
-                      {focused?.agent.state === "known"
-                        ? "Свежий"
-                        : focused?.agent.state === "stale"
-                          ? "Устарел"
-                          : "Нет подтверждения"}
-                    </strong>
-                    <p>Отсутствие связи не подтверждает остановку.</p>
-                  </div>
-                </div>
-                {canWrite && (
-                  <div className={styles.actions}>
+              <h2 className={styles.value}>{selected.name}</h2>
+              <div className={styles.actions}>
+                {linked && canWrite && !selected.is_archived && (
+                  <>
                     <Button
                       loading={editLoading}
                       onClick={() => void openEdit()}
                     >
                       Изменить сведения
                     </Button>
-                    {actionButtons(selected)}
-                  </div>
+                    {session.has("normalizers.read") && (
+                      <Button onClick={() => setNormalizerOpen(true)}>
+                        Сменить нормализатор
+                      </Button>
+                    )}
+                  </>
                 )}
-              </>
-            ) : !selected.is_archived ? (
+                {canWrite && !selected.is_archived && actionButtons(selected)}
+                <Button onClick={() => select("")}>К списку</Button>
+              </div>
+            </header>
+            {focused?.command && (
+              <p role="status">
+                Действие источника:{" "}
+                {commandStates[focused.command.state] || "исход неизвестен"}.
+                Переход:{" "}
+                {focused.command.transition_at
+                  ? new Date(focused.command.transition_at).toLocaleString(
+                      "ru-RU",
+                    )
+                  : "неизвестно"}
+                .
+              </p>
+            )}
+            {!linked && !selected.is_archived ? (
               <Alert
                 type="warning"
                 message={
@@ -1052,13 +1093,20 @@ export function SourcesPage() {
                 description="Состояние хоста и дренирование нельзя подтвердить. Повторите чтение или проверьте права."
               />
             ) : null}
-            {!linked && canWrite && !selected.is_archived && (
-              <div className={styles.actions}>{actionButtons(selected)}</div>
+          </div>
+          {!selected.is_archived &&
+            (managedSources[selected.id] === true || !!linked) && (
+              <SourceTelemetryView
+                key={selected.id}
+                sourceId={selected.id}
+                sourceName={selected.name}
+                agentName={linked?.agent.name}
+                agentId={linked?.agent.agent_id}
+                normalizerName={normalizerName(selected.normalizer_id)}
+                onSnapshot={receiveCardSnapshot}
+                onGone={() => void refresh(undefined, true)}
+              />
             )}
-          </section>
-          {!selected.is_archived && (
-            <SourceTelemetryView key={selected.id} sourceId={selected.id} />
-          )}
           {!linked &&
             managedSources[selected.id] === false &&
             canWrite &&
@@ -1187,44 +1235,54 @@ export function SourcesPage() {
               </section>
             )}
           {linked && canWrite && session.has("normalizers.read") && (
-            <section className={styles.tile}>
-              <h3>
-                Назначение нормализатора{" "}
-                <FieldHelp
-                  name="Смена правила"
-                  text="Для смены или удаления правила остановите источник, дождитесь обработки остатка и проверьте состояние агента."
-                />
-              </h3>
-              <div className={styles.actions}>
-                <Select
-                  aria-label="Свободный нормализатор"
-                  className={styles.filter}
-                  allowClear
-                  showSearch
-                  filterOption={false}
-                  onSearch={setNormalizerSearch}
-                  value={
-                    normalizerChoice === null
-                      ? selected.normalizer_id || undefined
-                      : normalizerChoice || undefined
-                  }
-                  onChange={(value) => setNormalizerChoice(value || "")}
-                  options={normalizers.map((item) => ({
-                    value: item.id,
-                    label: item.name,
-                  }))}
-                />
-                <Button
-                  loading={pending}
-                  disabled={
-                    !["paused", "paused_with_gap"].includes(linked.input.state)
-                  }
-                  onClick={changeNormalizer}
-                >
-                  Сохранить назначение
-                </Button>
-              </div>
-            </section>
+            <Modal
+              title="Нормализатор источника"
+              open={normalizerOpen}
+              onCancel={() => !pending && setNormalizerOpen(false)}
+              footer={null}
+              destroyOnHidden
+            >
+              <section className={styles.tile}>
+                <h3>
+                  Выбор свободного правила{" "}
+                  <FieldHelp
+                    name="Смена правила"
+                    text="Для смены или удаления правила остановите источник, дождитесь обработки остатка и проверьте состояние агента."
+                  />
+                </h3>
+                <div className={styles.actions}>
+                  <Select
+                    aria-label="Свободный нормализатор"
+                    className={styles.filter}
+                    allowClear
+                    showSearch
+                    filterOption={false}
+                    onSearch={setNormalizerSearch}
+                    value={
+                      normalizerChoice === null
+                        ? selected.normalizer_id || undefined
+                        : normalizerChoice || undefined
+                    }
+                    onChange={(value) => setNormalizerChoice(value || "")}
+                    options={normalizers.map((item) => ({
+                      value: item.id,
+                      label: item.name,
+                    }))}
+                  />
+                  <Button
+                    loading={pending}
+                    disabled={
+                      !["paused", "paused_with_gap"].includes(
+                        linked.input.state,
+                      )
+                    }
+                    onClick={changeNormalizer}
+                  >
+                    Сохранить назначение
+                  </Button>
+                </div>
+              </section>
+            </Modal>
           )}
           <SourceDeletion
             key={`delete:${selected.id}`}
@@ -1335,6 +1393,7 @@ export function SourcesPage() {
                   : "Возобновить"
         }
         onCancel={() => {
+          invalidateOutcomeCheck();
           setConfirm(null);
           setUnknownOutcome(false);
         }}
@@ -1347,7 +1406,7 @@ export function SourcesPage() {
             <Alert
               type="warning"
               message="Результат команды неизвестен"
-              description="Перед повтором прочитайте текущее состояние источника."
+              description={`Перед повтором прочитайте текущее состояние источника. Сейчас: ${knownStates[confirm && "input" in confirm ? links[confirm.input.source_id || ""]?.input.state || confirm.input.state : ""] || "неизвестно"}.`}
             />
             <Button
               onClick={() => {
@@ -1382,27 +1441,139 @@ export function SourcesPage() {
                     .catch(setError);
                   return;
                 }
+                if (checkBusy.current) checkController.current?.abort();
+                const controller = new AbortController();
+                checkController.current = controller;
+                checkBusy.current = true;
+                const epoch = ++checkEpoch.current;
+                setCheckingOutcome(true);
+                const isCurrent = () => checkEpoch.current === epoch;
                 void managed
-                  .input(confirm.input.input_id)
-                  .then((current) => {
-                    setConfirm(
-                      ["active", "paused", "paused_with_gap"].includes(
-                        current.state,
-                      ) ||
-                        (confirm.action === "accept-uncertain" &&
-                          current.state === "draining" &&
-                          current.drain_warning === "delivery_outcome_unknown")
-                        ? { ...confirm, input: current }
-                        : null,
-                    );
-                    setUnknownOutcome(false);
+                  .input(confirm.input.input_id, controller.signal)
+                  .then(async (current) => {
+                    if (!isCurrent()) return;
+                    if (
+                      confirm.action === "stop" ||
+                      confirm.action === "resume"
+                    ) {
+                      const reached =
+                        confirm.action === "stop"
+                          ? ["paused", "paused_with_gap"].includes(
+                              current.state,
+                            )
+                          : current.state === "active";
+                      const expectedKind =
+                        confirm.action === "stop"
+                          ? "stop_source"
+                          : "resume_source";
+                      const evidenced =
+                        current.command?.kind === expectedKind &&
+                        current.command.revision ===
+                          confirm.priorAgentRevision + 1 &&
+                        !["failed", "superseded"].includes(
+                          current.command.state,
+                        ) &&
+                        current.desired_revision ===
+                          confirm.input.desired_revision;
+                      const inDirection =
+                        confirm.action === "stop"
+                          ? ["stopping", "draining"].includes(current.state)
+                          : current.state === "resuming";
+                      const terminal = [
+                        "active",
+                        "paused",
+                        "paused_with_gap",
+                      ].includes(current.state);
+                      if (reached && evidenced) {
+                        setConfirm(null);
+                        setUnknownOutcome(false);
+                        setActiveAction(null);
+                        setNotice(
+                          confirm.action === "stop"
+                            ? "Остановка завершена; принятый остаток обработан."
+                            : "Возобновление подтверждено.",
+                        );
+                      } else if (inDirection && evidenced) {
+                        setConfirm(null);
+                        setUnknownOutcome(false);
+                        setActiveAction({
+                          sourceId: current.source_id || "",
+                          action: confirm.action,
+                        });
+                      } else {
+                        const agent = confirm.agentId
+                          ? await managed.agent(
+                              confirm.agentId,
+                              controller.signal,
+                            )
+                          : null;
+                        if (!isCurrent()) return;
+                        const unchanged =
+                          agent?.desired_revision ===
+                            confirm.priorAgentRevision &&
+                          current.desired_revision ===
+                            confirm.input.desired_revision;
+                        const initial =
+                          confirm.action === "stop"
+                            ? current.state === "active"
+                            : ["paused", "paused_with_gap"].includes(
+                                current.state,
+                              );
+                        if (initial && unchanged) {
+                          setConfirm({ ...confirm, input: current });
+                          setUnknownOutcome(false);
+                        } else if (terminal && !reached) {
+                          setConfirm(null);
+                          setUnknownOutcome(false);
+                          setActiveAction(null);
+                          setNotice(
+                            `Сейчас источник: ${knownStates[current.state] || "неизвестно"}. Исход вашей команды не подтверждён; состояние мог изменить другой администратор.`,
+                          );
+                        } else {
+                          setConfirm({ ...confirm, input: current });
+                          setActiveAction(null);
+                          setError(
+                            new Error(
+                              `Сейчас источник: ${knownStates[current.state] || "неизвестно"}. Исход вашей команды не доказан. Повтор пока недоступен.`,
+                            ),
+                          );
+                        }
+                      }
+                    } else {
+                      setConfirm(
+                        ["active", "paused", "paused_with_gap"].includes(
+                          current.state,
+                        ) ||
+                          (confirm.action === "accept-uncertain" &&
+                            current.state === "draining" &&
+                            current.drain_warning ===
+                              "delivery_outcome_unknown")
+                          ? { ...confirm, input: current }
+                          : null,
+                      );
+                      setUnknownOutcome(false);
+                    }
                     void refresh();
                   })
-                  .catch(setError);
+                  .catch((issue) => {
+                    if (isCurrent() && !controller.signal.aborted)
+                      setError(issue);
+                  })
+                  .finally(() => {
+                    if (!isCurrent()) return;
+                    checkBusy.current = false;
+                    checkController.current = null;
+                    setCheckingOutcome(false);
+                  });
               }}
             >
               Обновить состояние
             </Button>
+            {checkingOutcome && (
+              <span role="status" aria-label="Проверка состояния">
+                <Spin size="small" />
+              </span>
+            )}
           </div>
         )}
       </ConfirmationDialog>

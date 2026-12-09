@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from uuid import UUID
 
 _UNIT = re.compile(r"[A-Za-z0-9_.@:-]+\.(?:service|scope|socket|timer)")
@@ -43,11 +43,13 @@ class SourceSpec:
                 or type(self.interval_sec) is not int or not 1 <= self.interval_sec <= 60):
             raise ValueError("invalid source reading parameters")
         if self.kind in {"file", "glob"}:
-            path = Path(self.selector)
+            path = PureWindowsPath(self.selector) if windows else PurePosixPath(self.selector)
             if not path.is_absolute():
                 raise ValueError("source path must be absolute")
             has_glob = any(char in self.selector for char in "*?[]")
-            if (self.kind == "file" and has_glob) or (self.kind == "glob" and not has_glob):
+            if ((self.kind == "file" and has_glob)
+                    or (self.kind == "glob" and (not has_glob or
+                        windows and any(char in self.selector for char in "?[]")))):
                 raise ValueError("file/glob selector mismatch")
         elif self.kind == "journald" and not _UNIT.fullmatch(self.selector):
             raise ValueError("invalid systemd unit")

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -19,6 +19,7 @@ class IngestRecord(BaseModel):
     payload_too_large: bool | None = None
     origin_path: str | None = Field(default=None, max_length=1024)
     origin_offset: int | None = Field(default=None, ge=0, le=2**63 - 1)
+    ordinal: int | None = Field(default=None, ge=0, le=99)
 
     @model_validator(mode="after")
     def bounded(self):
@@ -60,12 +61,26 @@ class IngestBatch(BaseModel):
         if self.kind == "work" and (self.source_id is None or self.draft_id is not None
                                     or self.sample_run_id is not None):
             raise ValueError("invalid work target")
-        if self.kind == "sample" and (self.draft_id is None or self.sample_run_id is None):
-            raise ValueError("invalid sample target")
-        if self.kind == "sample" and (len(self.records) > 100 or
-                sum(len((record.log or "").encode("utf-8")) for record in self.records)
-                > MAX_LOG):
-            raise ValueError("sample exceeds limit")
-        if self.kind == "sample" and any(record.log is None for record in self.records):
-            raise ValueError("sample requires readable records")
+        if self.kind == "sample":
+            draft_id, sample_run_id = self.draft_id, self.sample_run_id
+            if draft_id is None or sample_run_id is None:
+                raise ValueError("invalid sample target")
+            if (len(self.records) > 100 or
+                    sum(len((record.log or "").encode("utf-8")) for record in self.records)
+                    > MAX_LOG):
+                raise ValueError("sample exceeds limit")
+            if any(record.log is None for record in self.records):
+                raise ValueError("sample requires readable records")
+            for record in self.records:
+                if record.ordinal is None:
+                    record.ordinal = next((index for index in range(100)
+                        if uuid5(sample_run_id,
+                                 f"{draft_id}:{self.input_id}:{index}:{record.log}")
+                        == record.delivery_id), None)
+                    if record.ordinal is None:
+                        raise ValueError("sample order cannot be verified")
+            if len({record.ordinal for record in self.records}) != len(self.records):
+                raise ValueError("sample requires distinct ordinals")
+        if self.kind == "work" and any(record.ordinal is not None for record in self.records):
+            raise ValueError("work cannot contain sample ordinals")
         return self

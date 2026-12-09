@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import glob
 import json
+import os
 import queue
 import sqlite3
 import subprocess
@@ -13,17 +15,41 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid5
 
 from .fluent_config import SourceSpec, render
-from .ingest import IngestClient, IngestUnavailable
+from .ingest import IngestClient, IngestInvalidBatch, IngestUnavailable
 from .subprocess_env import system_command_env
 
 MAX_RECORDS = 100
 MAX_CONTENT_BYTES = 1024 * 1024
 MAX_READ_SECONDS = 30
+
+
+def _confirmed_file_access_denied(spec: SourceSpec) -> bool:
+    """Only report an OS-confirmed read denial on an identified regular file."""
+    paths = ([spec.selector] if spec.kind == "file"
+             else islice(glob.iglob(spec.selector), 64))
+    for raw_path in paths:
+        path = Path(raw_path)
+        try:
+            if not path.is_file():
+                continue
+        except OSError:
+            continue
+        try:
+            with path.open("rb"):
+                pass
+        except PermissionError as exc:
+            if (getattr(exc, "winerror", None) == 5 if os.name == "nt"
+                    else exc.errno in {errno.EACCES, errno.EPERM}):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 @contextmanager
@@ -126,6 +152,8 @@ def collect_tail(spec: SourceSpec, fluent_bin: Path, probe_parent: Path,
                               "AND name = 'in_tail_files'").fetchone():
                     matches = sorted({row[0] for row in db.execute(
                         "SELECT name FROM in_tail_files")})
+        if not records and _confirmed_file_access_denied(spec):
+            return [], 0, "source_access_denied", matches
         if not matches:
             return [], 0, "no_matching_files", []
         return records, total, reason, matches
@@ -248,17 +276,24 @@ def publish_records(spec: SourceSpec, records: list[str], content_bytes: int,
     UUID(sample_run_id)
     if len(records) > MAX_RECORDS or content_bytes > MAX_CONTENT_BYTES:
         raise ValueError("sample reader exceeded limits")
+    if reason == "source_access_denied":
+        return {"status": "failed", "count": 0, "content_bytes": 0,
+                "reason": reason}
     if not records:
         return {"status": "applied", "count": 0, "content_bytes": 0,
                 "reason": reason, "empty": True}
     namespace = UUID(sample_run_id)
     batch = [{"timestamp": datetime.now(UTC).isoformat(), "log": line,
+              "ordinal": index,
               "delivery_id": str(uuid5(namespace,
                                        f"{draft_id}:{spec.source_id}:{index}:{line}"))}
              for index, line in enumerate(records)]
     try:
         confirmed = ingest.send(None, "sample", batch, input_id=spec.source_id,
                                 draft_id=draft_id, sample_run_id=sample_run_id)
+    except IngestInvalidBatch:
+        return {"status": "failed", "reason": "sample_batch_rejected",
+                "count": len(records), "content_bytes": content_bytes}
     except IngestUnavailable:
         return {"status": "failed", "reason": "sample delivery unconfirmed",
                 "count": len(records), "content_bytes": content_bytes}

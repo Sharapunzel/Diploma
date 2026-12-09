@@ -1,15 +1,19 @@
-import { useEffect, useMemo, useState } from "react";
-import { Alert, Button, Select } from "antd";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Alert, Select } from "antd";
+import { Link } from "react-router-dom";
 import { useStores } from "../../app/providers/StoresProvider";
 import {
   ManagedApi,
   type Evidence,
   type SourceTelemetry,
+  type SourceLiveUpdate,
   type TelemetrySeries,
 } from "../../app/api/managed";
 import { AppRequestError } from "../../app/ui/AppRequestError";
+import { ApiError } from "../../app/api/client";
 import { TelemetryTrend } from "../../widgets/ingest/TelemetryTrend";
 import { FieldHelp } from "../../shared/ui/FieldHelp";
+import { SourceErrorsDialog } from "./SourceErrorsDialog";
 import styles from "./IngestPage.module.css";
 
 const periods = [
@@ -36,14 +40,6 @@ const reasonText: Record<string, string> = {
   read_position_unknown: "Продвижение чтения неизвестно.",
   initial_read_incomplete: "Исходная часть прочитана не полностью.",
 };
-const commandText: Record<string, string> = {
-  pending: "Ожидает отправки",
-  accepted: "Принята агентом",
-  waiting: "Ожидает применения",
-  applied: "Применена агентом",
-  failed: "Отказано",
-  superseded: "Заменена новой командой",
-};
 const readText: Record<string, string> = {
   reading: "Читает",
   paused: "Приостановлено",
@@ -69,10 +65,12 @@ function Metric({
   label,
   evidence,
   value,
+  help,
 }: {
   label: string;
   evidence: Evidence;
   value: unknown;
+  help: string;
 }) {
   const known =
     evidence.state === "known" &&
@@ -80,7 +78,9 @@ function Metric({
     Number.isFinite(value);
   return (
     <div className={styles.tile}>
-      <h4>{label}</h4>
+      <h4>
+        {label} <FieldHelp name={label} text={help} />
+      </h4>
       <strong>{known ? number(value) : "неизвестно"}</strong>
       <p>
         {known
@@ -90,7 +90,8 @@ function Metric({
             : evidence.state === "error"
               ? "Ошибка"
               : "Нет подтверждения"}
-        . Наблюдение: {at(evidence.received_at || evidence.observed_at)}.
+        . Наблюдение: {at(evidence.observed_at)}. Получено:{" "}
+        {at(evidence.received_at)}.
       </p>
       {evidence.reason && (
         <p>
@@ -101,8 +102,40 @@ function Metric({
   );
 }
 
-export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
-  const { api } = useStores();
+function mergePoints(
+  previous: Record<string, unknown>[],
+  incoming: Record<string, unknown>[],
+  earliest: number,
+): Record<string, unknown>[] {
+  const keyed = new Map<string, Record<string, unknown>>();
+  for (const point of [...previous, ...incoming]) {
+    const key = String(point.at ?? "");
+    const time = Date.parse(key);
+    if (Number.isFinite(time) && time >= earliest) keyed.set(key, point);
+  }
+  return [...keyed.entries()]
+    .sort(([left], [right]) => Date.parse(left) - Date.parse(right))
+    .map(([, point]) => point);
+}
+
+export function SourceTelemetryView({
+  sourceId,
+  sourceName,
+  agentName,
+  agentId,
+  normalizerName,
+  onSnapshot,
+  onGone,
+}: {
+  sourceId: string;
+  sourceName: string;
+  agentName?: string;
+  agentId?: string;
+  normalizerName?: string;
+  onSnapshot?: (value: SourceTelemetry) => void;
+  onGone?: () => void;
+}) {
+  const { api, session } = useStores();
   const managed = useMemo(() => new ManagedApi(api), [api]);
   const [telemetry, setTelemetry] = useState<SourceTelemetry | null>(null);
   const [series, setSeries] = useState<TelemetrySeries | null>(null);
@@ -110,7 +143,90 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
   const [reload, setReload] = useState(0);
+  const [connected, setConnected] = useState(false);
+  const [streamStarted, setStreamStarted] = useState(false);
+  const [gone, setGone] = useState(false);
+  const [accessLost, setAccessLost] = useState(false);
+  const [errorsOpen, setErrorsOpen] = useState(false);
+  const snapshotCallback = useRef(onSnapshot);
+  snapshotCallback.current = onSnapshot;
+  const goneCallback = useRef(onGone);
+  goneCallback.current = onGone;
   const selected = periods.find((item) => item.value === period)!;
+  useEffect(() => {
+    if (gone || accessLost) return;
+    setConnected(false);
+    setStreamStarted(false);
+    const stream = new EventSource(managed.sourceStreamUrl(sourceId));
+    const update = (event: Event) => {
+      try {
+        const next = JSON.parse(
+          (event as MessageEvent).data,
+        ) as SourceLiveUpdate;
+        if (next.telemetry.source_id !== sourceId) return;
+        setStreamStarted(true);
+        setConnected(true);
+        setTelemetry(next.telemetry);
+        snapshotCallback.current?.(next.telemetry);
+        const point =
+          selected.granularity === "minute"
+            ? next.minute_point
+            : next.hour_point;
+        if (!point) return;
+        setSeries((current) =>
+          current &&
+          current.source_id === sourceId &&
+          current.granularity === selected.granularity
+            ? {
+                ...current,
+                points: mergePoints(
+                  current.points,
+                  [point],
+                  Date.now() - selected.hours * 3_600_000,
+                ),
+              }
+            : current,
+        );
+      } catch {
+        setConnected(false);
+      }
+    };
+    stream.addEventListener("update", update);
+    stream.addEventListener("unavailable", () => {
+      setStreamStarted(true);
+      setConnected(false);
+    });
+    stream.addEventListener("gone", () => {
+      setConnected(false);
+      setGone(true);
+      stream.close();
+      goneCallback.current?.();
+    });
+    stream.addEventListener("access_lost", () => {
+      setConnected(false);
+      setAccessLost(true);
+      setError(new ApiError(403, "forbidden"));
+      stream.close();
+      void session.refresh();
+    });
+    stream.onerror = () => {
+      setStreamStarted(true);
+      setConnected(false);
+    };
+    return () => {
+      stream.removeEventListener("update", update);
+      stream.onerror = null;
+      stream.close();
+    };
+  }, [
+    sourceId,
+    managed,
+    selected.granularity,
+    selected.hours,
+    session,
+    gone,
+    accessLost,
+  ]);
   useEffect(() => {
     const controller = new AbortController();
     setTelemetry(null);
@@ -122,7 +238,8 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
         sourceId,
         controller.signal,
       );
-      if (!controller.signal.aborted) setTelemetry(current);
+      if (!controller.signal.aborted)
+        setTelemetry((previous) => previous ?? current);
       const end = new Date();
       const start = new Date(end.getTime() - selected.hours * 3_600_000);
       const all: Record<string, unknown>[] = [];
@@ -159,14 +276,20 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
           throw new Error("История телеметрии неполная. Повторите чтение.");
       }
       if (!controller.signal.aborted) {
-        setTelemetry(current);
-        setSeries({
+        setSeries((previous) => ({
           source_id: sourceId,
           granularity: selected.granularity,
           interval_seconds: selected.granularity === "minute" ? 60 : 3600,
-          points: all,
+          points: mergePoints(
+            all,
+            previous?.source_id === sourceId &&
+              previous.granularity === selected.granularity
+              ? previous.points
+              : [],
+            start.getTime(),
+          ),
           next_cursor: null,
-        });
+        }));
       }
     };
     void load()
@@ -185,16 +308,6 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
   const counts = object(processing?.value);
   const totals = object(counts.totals);
   const store = object(storage?.value);
-  const archived =
-    typeof store.archived_copies === "number" ? store.archived_copies : null;
-  const available =
-    typeof store.unique_available_events === "number"
-      ? store.unique_available_events
-      : null;
-  const archiveShare =
-    archived !== null && available !== null && available > 0
-      ? Math.min(100, (archived / available) * 100)
-      : null;
   const agentField = (name: string) => field(agent[name]);
   const evidenceValue = (name: string) => agentField(name)?.value;
   const read = object(evidenceValue("read_boundary"));
@@ -219,12 +332,17 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
             label: item.label,
           }))}
         />
-        <Button
-          loading={loading}
-          onClick={() => setReload((value) => value + 1)}
-        >
-          Обновить
-        </Button>
+        <span role="status">
+          {gone
+            ? "Источник больше не доступен"
+            : accessLost
+              ? "Доступ к источнику утрачен"
+              : connected
+                ? "Поступают обновления"
+                : streamStarted
+                  ? "Связь с показателями потеряна; выполняется восстановление"
+                  : "Подключение к показателям…"}
+        </span>
         <span>
           Минутные измерения хранятся до 7 суток, часовые — до 90 суток.
         </span>
@@ -236,7 +354,7 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
           onRetry={() => setReload((value) => value + 1)}
         />
       )}
-      {telemetry && (
+      {telemetry && !gone && !accessLost && (
         <>
           <section className={styles.tile}>
             <h3>
@@ -246,6 +364,17 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
                 text="Свежий отчёт подтверждает работу агента на хосте. Отсутствие связи не означает завершённую остановку."
               />
             </h3>
+            {agentName && (
+              <p>
+                Агент:{" "}
+                {agentId ? (
+                  <Link to={`/agents/${agentId}`}>{agentName}</Link>
+                ) : (
+                  agentName
+                )}
+                .
+              </p>
+            )}
             <div className={styles.grid}>
               <div className={styles.tile}>
                 <h4>Сигнал</h4>
@@ -257,7 +386,8 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
                       : "Неизвестен"}
                 </strong>
                 <p>
-                  Получен: {at(telemetry.agent.received_at)}.{" "}
+                  Наблюдение: {at(telemetry.agent.observed_at)}. Получен:{" "}
+                  {at(telemetry.agent.received_at)}.{" "}
                   {telemetry.agent.reason &&
                     (reasonText[telemetry.agent.reason] || "Проверьте агента.")}
                 </p>
@@ -268,48 +398,63 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
                   agentField("process_uptime_seconds") || telemetry.agent
                 }
                 value={evidenceValue("process_uptime_seconds")}
+                help="Время работы процесса агента по последнему отчёту хоста. Между отчётами число не увеличивается."
               />
               <Metric
                 label="Очередь доставки, байт"
                 evidence={agentField("queue_bytes") || telemetry.agent}
                 value={evidenceValue("queue_bytes")}
+                help="Объём локальной очереди, сообщённый агентом. Неизвестное значение не означает пустую очередь."
               />
-              <div className={styles.tile}>
-                <h4>Чтение входа</h4>
+            </div>
+            <div className={styles.statusBlock}>
+              <p>
                 <strong>
                   {telemetry.agent.state === "known" &&
                   agentField("read_state")?.state === "known"
                     ? readText[
                         String(object(evidenceValue("read_state")).status)
-                      ] || "Неизвестно"
-                    : "Нет свежего подтверждения"}
+                      ] || "Состояние чтения неизвестно"
+                    : "Чтение не подтверждено свежим отчётом"}
                 </strong>
-                <p>
-                  Путь или канал:{" "}
-                  <span className={styles.value}>
-                    {String(evidenceValue("selector") || "неизвестно")}
-                  </span>
-                </p>
-                <p>
-                  Последнее продвижение: {at(telemetry.last_read_progress_at)}.
-                </p>
-              </div>
+                . Путь или канал:{" "}
+                <span className={styles.value}>
+                  {String(evidenceValue("selector") || "неизвестно")}
+                </span>
+                .
+              </p>
+              <p>
+                Позиция чтения{" "}
+                <FieldHelp
+                  name="Позиция чтения"
+                  text="Последняя позиция, сообщённая агентом для файла. Между отчётами положение не обновляется; неизвестная позиция не означает начало файла."
+                />
+                :{" "}
+                {files.length
+                  ? files
+                      .map(
+                        (file) =>
+                          `${String(file.path || "Файл")}: ${number(file.offset)} байт`,
+                      )
+                      .join("; ")
+                  : "неизвестно"}
+                . Последнее продвижение: {at(telemetry.last_read_progress_at)}.
+                Отчёт получен: {at(telemetry.agent.received_at)}.
+              </p>
             </div>
-            {files.length ? (
-              <div className={styles.tile}>
-                <h4>Позиции файлов</h4>
-                <ul>
-                  {files.map((file, index) => (
-                    <li className={styles.value} key={index}>
-                      {String(file.path || "Файл")}: позиция{" "}
-                      {number(file.offset)}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : (
-              <p>Файлы и позиции не подтверждены.</p>
-            )}
+            {telemetry.history.applicability === "applicable" &&
+              telemetry.history.code !== "complete" && (
+                <Alert
+                  type="info"
+                  message="История на момент запуска ещё не подтверждена полностью"
+                  description={
+                    telemetry.history.reason
+                      ? reasonText[telemetry.history.reason] ||
+                        "Проверьте обработку доступных при запуске записей."
+                      : "Чтение и обработка доступных при запуске записей могут продолжаться."
+                  }
+                />
+              )}
             {telemetry.input_warning && (
               <Alert
                 type="warning"
@@ -341,11 +486,13 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
                 text="Остаток измеряется отдельно от результатов обработки. Пауза или отсутствие связи не превращают неизвестное значение в ноль."
               />
             </h3>
+            {normalizerName && <p>Нормализатор: {normalizerName}.</p>}
             <div className={styles.grid}>
               <Metric
                 label="Ожидают обработки, записей"
                 evidence={pending!}
                 value={pending?.value}
+                help="Принятые системой записи, для которых ещё нет долговечного результата. Измеряется сервером и может обновляться отдельно от отчёта агента."
               />
               <Metric
                 label="Обработано всего"
@@ -359,100 +506,73 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
                       )
                     : null
                 }
+                help="Накопленные долговечные результаты обработки этого источника по последнему серверному измерению."
               />
               <div className={styles.tile}>
-                <h4>Команда источника</h4>
-                <strong>
-                  {telemetry.command
-                    ? commandText[telemetry.command.state] || "Исход неизвестен"
-                    : "Исход неизвестен"}
-                </strong>
-                <p>
-                  Переход: {at(telemetry.command?.transition_at)}.{" "}
-                  {telemetry.command?.reason &&
-                    (reasonText[telemetry.command.reason] ||
-                      "Проверьте состояние команды.")}
-                </p>
-              </div>
-              <div className={styles.tile}>
-                <h4>Редакция агента</h4>
-                <strong>
-                  {telemetry.applied_agent_revision} /{" "}
-                  {telemetry.desired_agent_revision}
-                </strong>
-                <p>Применённая / желаемая</p>
-              </div>
-              <div className={styles.tile}>
-                <h4>Редакция входа</h4>
-                <strong>
-                  {telemetry.applied_input_revision} /{" "}
-                  {telemetry.desired_input_revision}
-                </strong>
-                <p>Применённая / желаемая</p>
+                <h4>
+                  Отклонённые записи{" "}
+                  <FieldHelp
+                    name="Ошибки обработки"
+                    text="Число записей с ошибкой по последнему измерению системы. Поиск может уже содержать новые ошибки и сужаться фильтрами. Ошибка правила не означает потерю ранее сохранённого события."
+                  />
+                </h4>
+                <button
+                  type="button"
+                  className={styles.metricButton}
+                  onClick={() => setErrorsOpen(true)}
+                  disabled={!session.has("events.read")}
+                  aria-label="Открыть ошибки обработки этого источника"
+                >
+                  <strong>
+                    {processing?.state === "known"
+                      ? number(totals.failed)
+                      : "неизвестно"}
+                  </strong>
+                  <span>
+                    Измерено:{" "}
+                    {at(processing?.observed_at || processing?.received_at)}.
+                    Открыть причины.
+                  </span>
+                </button>
               </div>
             </div>
-          </section>
-          <TelemetryTrend
-            title="Остаток обработки"
-            unit="записей"
-            points={seriesPoints}
-            granularity={selected.granularity}
-            extract={(point) => {
-              const item = metric(point, "pending", "pending_end");
-              return item?.state === "known" && typeof item.value === "number"
-                ? item.value
-                : null;
-            }}
-          />
-          <TelemetryTrend
-            title="Динамика обработки"
-            unit={
-              selected.granularity === "minute"
-                ? "записей за минуту"
-                : "записей за час"
-            }
-            points={seriesPoints}
-            granularity={selected.granularity}
-            extract={(point) => {
-              const values = object(
-                point[
-                  selected.granularity === "minute" ? "delta" : "processed"
-                ],
-              );
-              return Object.keys(values).length
-                ? Object.values(values).reduce<number>(
-                    (sum, value) =>
-                      sum + (typeof value === "number" ? value : 0),
-                    0,
-                  )
-                : null;
-            }}
-          />
-          <section className={styles.tile}>
-            <h3>Ошибки обработки</h3>
             <div className={styles.grid}>
-              <Metric
-                label="Записи с ошибкой обработки, шт."
-                evidence={processing!}
-                value={totals.failed}
+              <TelemetryTrend
+                title="Остаток обработки"
+                unit="записей"
+                points={seriesPoints}
+                granularity={selected.granularity}
+                extract={(point) => {
+                  const item = metric(point, "pending", "pending_end");
+                  return item?.state === "known" &&
+                    typeof item.value === "number"
+                    ? item.value
+                    : null;
+                }}
               />
-              <Metric
-                label="Ошибки правила, шт."
-                evidence={processing!}
-                value={
-                  counts.reasons && typeof counts.reasons === "object"
-                    ? [
-                        "no_variant_matched",
-                        "required_mapping_missing",
-                        "conversion_failed",
-                        "empty_ecs",
-                        "normalization_failed",
-                      ].reduce((sum, reason) => {
-                        const value = object(counts.reasons)[reason];
-                        return sum + (typeof value === "number" ? value : 0);
-                      }, 0)
-                    : null
+              <TelemetryTrend
+                title="Динамика обработки"
+                unit={
+                  selected.granularity === "minute"
+                    ? "записей за минуту"
+                    : "записей за час"
                 }
+                points={seriesPoints}
+                granularity={selected.granularity}
+                extract={(point) => {
+                  const values = object(
+                    point[
+                      selected.granularity === "minute" ? "delta" : "processed"
+                    ],
+                  );
+                  return Object.keys(values).length
+                    ? Object.values(values).reduce<number>(
+                        (sum, value) =>
+                          sum + (typeof value === "number" ? value : 0),
+                        0,
+                      )
+                    : null;
+                }}
               />
             </div>
           </section>
@@ -463,40 +583,25 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
                 label="Доступные события"
                 evidence={storage!}
                 value={store.unique_available_events}
+                help="Уникальные события, доступные в рабочей и архивной истории по последнему измерению."
               />
               <Metric
                 label="Горячие копии"
                 evidence={storage!}
                 value={store.hot_copies}
+                help="Копии событий в рабочем хранилище по последнему измерению."
               />
               <Metric
                 label="Архивированные события"
                 evidence={storage!}
                 value={store.archived_copies}
+                help="События, имеющие архивную копию по последнему измерению."
               />
               <Metric
                 label="Ещё не архивировано"
                 evidence={storage!}
                 value={store.unarchived_events}
-              />
-              <Metric
-                label="Доля в архиве, %"
-                evidence={storage!}
-                value={
-                  archiveShare === null
-                    ? null
-                    : Math.round(archiveShare * 10) / 10
-                }
-              />
-              <Metric
-                label="Байты файлов архива"
-                evidence={storage!}
-                value={store.archive_file_bytes}
-              />
-              <Metric
-                label="Оценка байтов вне архива"
-                evidence={storage!}
-                value={store.unarchived_logical_bytes_estimate}
+                help="События без архивной копии по последнему измерению; неизвестное значение не равно нулю."
               />
             </div>
             <div className={styles.grid}>
@@ -565,39 +670,14 @@ export function SourceTelemetryView({ sourceId }: { sourceId: string }) {
               />
             )}
           </section>
-          <section className={styles.tile}>
-            <h3>История на момент запуска</h3>
-            {telemetry.history.applicability === "not_applicable" ? (
-              <p>Для этого вида входа исходная файловая история неприменима.</p>
-            ) : (
-              <>
-                <strong>
-                  {(
-                    {
-                      waiting: "Ожидает начала",
-                      processing: "Обрабатывается",
-                      complete: "Обработка завершена",
-                      unconfirmed: "Полнота не подтверждена",
-                    } as Record<string, string>
-                  )[telemetry.history.code || ""] || "Неизвестно"}
-                </strong>
-                <p>
-                  {telemetry.history.reason
-                    ? reasonText[telemetry.history.reason] ||
-                      "Причина требует проверки."
-                    : "Состояние относится только к файлам, доступным при первом запуске."}
-                </p>
-                {telemetry.history.files.map((file) => (
-                  <p className={styles.value} key={file.path}>
-                    {file.path}: прочитано {number(file.read_offset)} из{" "}
-                    {number(file.initial_size)} байт; доставлено до{" "}
-                    {number(file.confirmed_delivery_offset)}, обработано до{" "}
-                    {number(file.processed_offset)}.
-                  </p>
-                ))}
-              </>
-            )}
-          </section>
+          <SourceErrorsDialog
+            open={errorsOpen}
+            onClose={() => setErrorsOpen(false)}
+            sourceId={sourceId}
+            sourceName={sourceName}
+            reasons={object(counts.reasons)}
+            inputWarning={telemetry.input_warning}
+          />
         </>
       )}
     </section>

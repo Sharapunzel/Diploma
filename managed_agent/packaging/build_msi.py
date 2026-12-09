@@ -87,7 +87,7 @@ def build(*, agent_dir: Path, fluent_zip: Path | None,
                     "/optimize+", f"/out:{guard_binary}", str(guard_source)],
                    check=True, env=env)
     manifest = {
-        "agent_version": "0.1.7", "fluent_bit_version": "5.2.1",
+        "agent_version": "0.1.8", "fluent_bit_version": "5.2.1",
         "fluent_bit_commit": FLUENT_COMMIT,
         "fluent_bit_origin": "https://packages.fluentbit.io/windows/fluent-bit-5.2.1-win64.zip",
         "fluent_bit_archive_sha256": FLUENT_ZIP_SHA256,

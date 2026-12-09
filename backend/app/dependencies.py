@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from fastapi import Depends, Request
 from sqlalchemy.orm import Session
 
@@ -34,6 +36,7 @@ from .repositories.sqlalchemy.external import SqlAlchemyExternalRepository
 from .repositories.sqlalchemy.findings import SqlAlchemyFindingRepository
 from .repositories.sqlalchemy.managed_agents import SqlAlchemyManagedAgentRepository
 from .repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
+from .repositories.sqlalchemy.telemetry import SqlAlchemyTelemetryRepository
 from .services.implementations.administration import (
     MappingAdministration,
     NormalizerAdministration,
@@ -50,6 +53,7 @@ from .services.implementations.diagnostics import DiagnosticsServiceImpl
 from .services.implementations.events import EventQueryServiceImpl, PostgreSqlEventQueryProvider
 from .services.implementations.external import ExternalServiceImpl
 from .services.implementations.findings import FindingServiceImpl
+from .services.implementations.ingest_telemetry import IngestTelemetryReadService
 from .services.implementations.managed_agents import ManagedAgentService
 from .services.implementations.normalization import NormalizerPreviewServiceImpl
 from .services.implementations.opensearch_events import OpenSearchEventQueryProvider
@@ -85,6 +89,25 @@ def get_settings() -> Settings:
 def get_managed_agent_service(
         session: Session = Depends(get_session)) -> ManagedAgentService:
     return ManagedAgentService(SqlAlchemyManagedAgentRepository(session))
+
+
+def read_live_source_telemetry(session_factory, source_id: UUID) -> dict | None:
+    """Use a short independent session for each streaming observation."""
+    with session_factory() as session:
+        return IngestTelemetryReadService(SqlAlchemyTelemetryRepository(session)).live(source_id)
+
+
+def authorize_live_source_telemetry(session_factory, app_settings: Settings,
+                                    token: str | None) -> None:
+    """Recheck a long-lived stream without retaining a request DB session."""
+    from .core.errors import DomainError
+
+    with session_factory() as session:
+        principal = build_auth_service(session, app_settings).inspect_session(token)
+        if principal is None:
+            raise DomainError("authentication_required", "Authentication is required", 401)
+        if "sources.read" not in principal[2].permissions:
+            raise DomainError("permission_denied", "Permission denied", 403)
 
 
 def get_aggregate_service(request: Request, session: Session = Depends(get_session)):

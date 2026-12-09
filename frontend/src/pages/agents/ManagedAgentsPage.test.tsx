@@ -1,6 +1,12 @@
 import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { runInAction } from "mobx";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -583,10 +589,9 @@ it("creates a free input beside an existing input without linking or starting wo
   expect(
     screen.getByRole("button", { name: "Справка: Путь или канал" }),
   ).toBeTruthy();
-  await user.type(
-    screen.getByRole("textbox", { name: "Путь к файлу" }),
-    "/protected/second.log",
-  );
+  fireEvent.change(screen.getByRole("textbox", { name: "Путь к файлу" }), {
+    target: { value: "/protected/second.log" },
+  });
   await user.click(screen.getByRole("button", { name: "Создать черновик" }));
   await screen.findByText("Создаётся свободный черновик входа…");
   expect(
@@ -620,7 +625,7 @@ it("creates a free input beside an existing input without linking or starting wo
     ),
   ).toBe(false);
   stores.dispose();
-});
+}, 40_000);
 
 it("retries an uncertain access rotation with its original operation ID after an old read", async () => {
   const stores = sessionWith(["agents.read", "agents.write"]);

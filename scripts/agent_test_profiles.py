@@ -2129,7 +2129,7 @@ def main() -> None:
     parser.add_argument("--managed-ingest-performance",
         choices=("matrix", "single", "triple", "mixed", "single-archive-control",
                  "single-archive-telemetry"),
-        help="Measure the installed 0.1.7 agent through Nginx HTTPS and durable ECS")
+        help="Measure the installed 0.1.8 agent through Nginx HTTPS and durable ECS")
     parser.add_argument("--managed-forward-remaining-case", choices=("all", "crash", "dual", "speed", "threshold", "secure", "rotation", "drain"),
         default="all", help="Select a remaining Forward gate case for a focused retry")
     parser.add_argument("--ingest-run-dir", help=argparse.SUPPRESS)

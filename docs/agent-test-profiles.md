@@ -20,14 +20,14 @@
 доставку девятого при продолжающейся работе первых восьми и RSS всего
 Python-процесса.
 
-Профиль **установленных** DEB и RPM точного выпуска 0.1.7 с реальным изолированным
+Профиль **установленных** DEB и RPM точного выпуска 0.1.8 с реальным изолированным
 Kafka, тестовым HTTPS-сервером и Secure Forward ACK:
 `python -B scripts/agent_test_profiles.py kafka-integration --managed-agent-package-probe dist/managed-agent`.
 По умолчанию профиль последовательно устанавливает Ubuntu 24.04 DEB и Rocky 9.5 RPM.
 Для отдельной цели указать `--managed-agent-package-target ubuntu2404`,
 `ubuntu2604`, `debian13`, `rocky95` либо `rocky103`; Rocky 9.5 и 10.3 используют
-один RPM. Профиль выбирает только файл версии 0.1.7, сверяет SHA-256 с
-`SHA256SUMS-0.1.7.txt` и запускает бинарник **из установленного пакета**.
+один RPM. Профиль выбирает только файл версии 0.1.8, сверяет SHA-256 с
+`SHA256SUMS-0.1.8.txt` и запускает бинарник **из установленного пакета**.
 Интерактивный `setup` выполняется через терминал; одноразовый код вводится
 после запроса `getpass` и не выводится в отчёт. Служба и её дочерние процессы
 проверяются с UID 0, `NoNewPrivileges=1` и эффективным и граничным набором
@@ -39,6 +39,10 @@ Kafka, тестовым HTTPS-сервером и Secure Forward ACK:
 сдвига курсора, отсутствие Forward ACK при 10/50 и потерянном HTTP-ответе,
 повтор после аварийного перезапуска, стабильные ID и отдельно физические
 дубли Kafka. Установка и удаление установленных DEB/RPM проверяются в Docker.
+При отказе 401 отдельно подтверждаются непустая файловая очередь и сохранённый
+курсор Tail до и после аварийного перезапуска того же установленного агента;
+после восстановления доступа проверяются доставка и прежний `delivery_id`
+уже прочитанной строки. Этот сценарий не проверяет замену версии пакета.
 Временный `systemctl` в контейнере не запускает службу под systemd;
 итоговый unit проверяется статически, а настоящий запуск с systemd PID 1
 остаётся непроверенным ограничением контейнерной пробы. Linux VM не используется.
@@ -95,10 +99,14 @@ MSI прошёл повторный VM-прогон 20/20. На Windows неве
 python -B scripts/agent_test_profiles.py managed-development --managed-archive-e2e
 ```
 
-Он устанавливает проверенный DEB 0.1.7 в собственном контейнере Ubuntu,
-создаёт один Tail-вход и проводит его запись через HTTPS, Kafka и долговечное ECS.
-После остановки входа профиль включает штатный архивный worker, ждёт записи
-архива и освобождения горячей строки, затем читает то же событие через HTTPS API.
+Он устанавливает проверенный DEB 0.1.8 в собственном контейнере Ubuntu,
+регистрирует агент штатным интерактивным `setup`, создаёт один Tail-вход и
+проводит его запись через HTTPS, Kafka, долговечное ECS и карточку HTTPS API.
+Проба активного и приостановленного входа не должна сдвигать рабочий курсор
+или создавать рабочее ECS-событие; после возобновления дописанная строка
+становится ровно одним новым событием. После остановки входа профиль включает
+штатный архивный worker, ждёт записи архива и освобождения горячей строки,
+затем читает то же событие через HTTPS API.
 Сверяются UUID, сырой текст, координаты Kafka и имена происхождения до и
 после release; прежний непрозрачный API-токен остаётся читаемым, а новый токен
 поиска расшифровывается в тот же UUID. Профиль не запускает матрицу скорости,
@@ -117,6 +125,8 @@ python -B scripts/agent_test_profiles.py smoke-production --browser-only --brows
 ```
 
 Development содержит **20 specs**: `auth.spec.ts`, `events.spec.ts`, `resources.spec.ts`, `resources.confirm.spec.ts`, `resources.targets.spec.ts`, `ingest.ui.spec.ts`, `normalizers.spec.ts`, `normalizers.ai.spec.ts`, `normalizers.blocks.spec.ts`, `normalizers.feedback.spec.ts`, `normalizers.fix.spec.ts`, `normalizers.source_debug.spec.ts`, `normalizers.templates.spec.ts`, `normalizers.tree.spec.ts`, `aggregates.live.spec.ts`, `aggregates.ui.spec.ts`, `detectors.ui.spec.ts`, `detectors.live.spec.ts`, `findings.ui.spec.ts` и `findings.live.spec.ts`. Семейства `resources.*` и `normalizers.*` включаются автоматически. Старый `resources.policy.spec.ts` проверял удалённое управление Kafka через `/sources`; жизненный цикл, архивные ограничения и несовместимое legacy-правило действующего Kafka API проверяют `backend/tests/test_auth_foundation.py::test_kafka_connections_topics_and_source_lifecycle`, `test_archived_topic_generation_requires_explicit_new_source` и `test_normalizer_legacy_activation_rejected`. Production содержит **5 specs**: `detectors.live.spec.ts`, `aggregates.live.spec.ts`, `findings.live.spec.ts`, `proxy.session.spec.ts` и `events.spec.ts`. Другие специальные live-пути не включаются discovery всего каталога.
+
+`ingest.ui.spec.ts` по умолчанию проверяет текущий управляемый путь. Исторический сценарий удаления испытательного источника без управляемого входа сохранён в конце того же файла и запускается отдельно с `INGEST_LEGACY_BROWSER=1`; он не входит в критерии чистой установки ответвления 1 и не считается прошедшим в обычном браузерном профиле.
 
 Специальные `agents.live.spec.ts` и `home.live.spec.ts` выполняет профиль `end-to-end`: создание старого Kafka-транспорта идёт через поддерживаемый API, а браузер проверяет действующие страницы агентов, собственных источников, событий и навигацию главной. `external.live.spec.ts` выполняет `external-end-to-end` через страницы `/external-connections` и `/external-sources`.
 
@@ -885,7 +895,7 @@ python -B scripts/agent_test_profiles.py managed-development --managed-ingest-pe
 
 Для диагностики одного типа нагрузки вместо `matrix` можно указать `single`,
 `triple` или `mixed`: каждый селектор всё равно выполняет пару без архива и с
-архивом. Контур устанавливает DEB агента 0.1.7 в Ubuntu 24.04, проводит запись
+архивом. Контур устанавливает DEB агента 0.1.8 в Ubuntu 24.04, проводит запись
 через Tail, локальный приёмник и Nginx HTTPS, затем сверяет Kafka, долговечные
 ECS и API «Событий». Архивный worker включается только в соответствующем
 случае. Между случаями создаются свежие тестовые БД, топики и состояние агента;

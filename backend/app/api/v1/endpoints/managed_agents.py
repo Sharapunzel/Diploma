@@ -231,6 +231,7 @@ def get_input(
             {
                 "timestamp": sample.timestamp,
                 "log": sample.log,
+                "ordinal": sample.ordinal,
                 "delivery_id": str(sample.delivery_id),
             }
             for sample in samples

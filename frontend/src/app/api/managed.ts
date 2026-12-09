@@ -79,7 +79,12 @@ export type ManagedInput = {
   warning: string | null;
   drain_warning: string | null;
   uncertain_delivery_risk_accepted_at: string | null;
-  samples?: { timestamp: string; log: string; delivery_id: string }[];
+  samples?: {
+    timestamp: string;
+    log: string;
+    delivery_id: string;
+    ordinal: number | null;
+  }[];
   sample_result?: {
     draft_id: string;
     sample_run_id: string;
@@ -150,6 +155,12 @@ export type TelemetrySeries = {
   interval_seconds: number;
   points: Record<string, unknown>[];
   next_cursor: string | null;
+};
+
+export type SourceLiveUpdate = {
+  telemetry: SourceTelemetry;
+  minute_point: Record<string, unknown> | null;
+  hour_point: Record<string, unknown> | null;
 };
 
 export type AgentTelemetry = {
@@ -370,6 +381,9 @@ export class ManagedApi {
       undefined,
       signal,
     );
+  }
+  sourceStreamUrl(id: string) {
+    return `/api/v1/ingest-telemetry/sources/${encodeURIComponent(id)}/stream`;
   }
   agentTelemetry(id: string, signal?: AbortSignal, offset = 0) {
     return this.request<AgentTelemetry>(

@@ -241,7 +241,8 @@ class SqlAlchemyManagedAgentRepository:
                     ManagedSample.draft_id == draft_id,
                     ManagedSample.sample_run_id == run_id,
                 )
-                .order_by(ManagedSample.created_at)
+                .order_by(ManagedSample.ordinal.asc().nulls_last(),
+                          ManagedSample.created_at, ManagedSample.id)
             )
         )
 

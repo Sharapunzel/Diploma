@@ -216,8 +216,8 @@ class DiagnosticsServiceImpl:
             raise DomainError("source_not_found", "Kafka source not found", 404)
         return self._states([source])[0]
 
-    def errors(self, source_id, stage, start, end, limit, offset):
-        rows, total = self.repository.errors(source_id, stage, start, end, limit, offset)
+    def errors(self, source_id, stage, reason, q, start, end, limit, offset):
+        rows, total = self.repository.errors(source_id, stage, reason, q, start, end, limit, offset)
         return ProcessingErrorPage(
             items=[ProcessingErrorDTO.from_error(row) for row in rows],
             total=total,

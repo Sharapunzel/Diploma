@@ -53,6 +53,46 @@ def test_current_sample_distinguishes_missing_files_from_empty_matches():
     assert empty["reason"] != missing["reason"]
 
 
+def test_confirmed_file_denial_is_projected_without_agent_details():
+    entry = _entry()
+    command = SimpleNamespace(
+        kind="sample_source",
+        payload={"draft_id": str(entry.draft_id), "sample_run_id": str(entry.sample_run_id)},
+        state="failed",
+        revision=1,
+        created_at=None,
+        updated_at=None,
+        outcome={"count": 0, "matches": [], "reason": "source_access_denied",
+                 "path": "/private/secret.log"},
+    )
+    repository = SimpleNamespace(sample_command=lambda *_: command)
+    service = ManagedAgentService(repository)
+    result = service.sample_result(entry)
+    assert result["reason"] == "source_access_denied"
+    assert result["matches"] == []
+    assert service._safe_input_command(command)["reason"] == "source_access_denied"
+    assert "/private/secret.log" not in str(result) + str(service._safe_input_command(command))
+    entry.desired_settings = {"kind": "journald", "selector": "sshd.service"}
+    assert service.sample_result(entry)["reason"] is None
+
+
+def test_sample_batch_rejection_is_projected_without_server_details():
+    entry = _entry()
+    command = SimpleNamespace(
+        payload={"draft_id": str(entry.draft_id), "sample_run_id": str(entry.sample_run_id)},
+        state="failed",
+        outcome={"count": 100, "reason": "sample_batch_rejected",
+                 "server_response": "private validation detail"},
+    )
+    service = ManagedAgentService(
+        SimpleNamespace(sample_command=lambda *_: command))
+    result = service.sample_result(entry)
+    assert result["state"] == "failed"
+    assert result["count"] == 100
+    assert result["reason"] == "sample_batch_rejected"
+    assert "private validation detail" not in str(result)
+
+
 def test_sample_result_is_scoped_to_current_draft_and_bounded():
     entry = _entry()
     command = SimpleNamespace(
@@ -131,6 +171,9 @@ def test_sample_read_keeps_agents_read_permission():
         def input_samples(self, _input_id):
             return entry, []
 
+        def input_command_status(self, _input_id):
+            return None
+
         def sample_result(self, _entry):
             return {"draft_id": str(entry.draft_id),
                     "sample_run_id": str(entry.sample_run_id),
@@ -168,7 +211,8 @@ def test_agent_endpoint_projection_requires_read_permission_and_excludes_secrets
     command = SimpleNamespace(state="failed", revision=2, created_at=None, updated_at=None,
                               payload={"ca_pem": "SECRET"}, outcome={"error": "SECRET"})
     repository = SimpleNamespace(agent=lambda *_args, **_kwargs: agent,
-                                 inputs=lambda *_: [], endpoint_command=lambda *_: command)
+                                 inputs=lambda *_: [], input_commands=lambda *_: {},
+                                 endpoint_command=lambda *_: command)
     service = ManagedAgentService(repository)
     app = FastAPI()
     app.include_router(router)

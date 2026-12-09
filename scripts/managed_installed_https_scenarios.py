@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import queue
 import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -59,10 +61,68 @@ def _wait(label: str, condition, *, seconds: int = 120) -> None:
     raise RuntimeError(f"installed agent timed out: {label}")
 
 
+def _setup(name: str, server: str, code: str, ca: str | None) -> tuple[int, str]:
+    """Use a guest PTY for the real setup prompts without an argv secret or transcript."""
+    process = subprocess.Popen(
+        ["docker", "exec", "-i", name, "script", "-q", "-e", "-c",
+         "stty -echo; /opt/diploma-managed-agent/managed-agent --state-dir /probe/state setup",
+         "/dev/null"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, bufsize=0,
+    )
+    assert process.stdin is not None and process.stdout is not None
+    output = bytearray()
+    received: queue.Queue[bytes] = queue.Queue()
+
+    def read_output() -> None:
+        while chunk := process.stdout.read(1):
+            received.put(chunk)
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+
+    def answer(prompt: bytes, value: str) -> None:
+        deadline = time.monotonic() + 45
+        while prompt not in output:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("installed setup prompt timed out")
+            try:
+                output.extend(received.get(timeout=remaining))
+            except queue.Empty as exc:
+                raise TimeoutError("installed setup prompt timed out") from exc
+        process.stdin.write((value + "\n").encode("utf-8"))
+        process.stdin.flush()
+
+    try:
+        answer(b": ", server)
+        answer(b"CA PEM]: ", "2" if ca else "1")
+        if ca:
+            answer(b"CA PEM: ", ca)
+        answer(b"One-time registration code: ", code)
+        result = process.wait(timeout=45)
+    except Exception:
+        process.kill()
+        process.wait(timeout=10)
+        raise
+    finally:
+        process.stdin.close()
+        reader.join(timeout=2)
+        while not received.empty():
+            output.extend(received.get_nowait())
+    return result, output.decode("utf-8", errors="replace").replace(code, "[redacted]")
+
+
+def _cursor(name: str, input_id: UUID) -> str:
+    path = f"/probe/state/fluent/{input_id.hex}/cursor.db"
+    return _run("docker", "exec", name, "sqlite3", "-readonly", path,
+                "SELECT name,inode,offset FROM in_tail_files ORDER BY name,inode;")
+
+
 def _package(run: Path) -> Path:
     source = ROOT / "dist" / "managed-agent"
-    name = "diploma-managed-agent_0.1.7+ubuntu2404_amd64.deb"
-    manifest = source / "SHA256SUMS-0.1.7.txt"
+    name = "diploma-managed-agent_0.1.8+ubuntu2404_amd64.deb"
+    manifest = source / "SHA256SUMS-0.1.8.txt"
     checks = {name: digest for digest, name in (
         line.split("  ", 1) for line in manifest.read_text(
             encoding="utf-8").splitlines() if line.strip()
@@ -92,6 +152,60 @@ def _rule() -> dict:
     }]}
 
 
+def _event_codec(env: dict[str, str]) -> LocalEventIdCodec:
+    secret = env.get("OIDC_STATE_SECRET")
+    if not secret and env.get("OIDC_STATE_SECRET_FILE"):
+        secret = Path(env["OIDC_STATE_SECRET_FILE"]).read_text(
+            encoding="utf-8").strip()
+    # Match the isolated development Compose default when no override is set.
+    return LocalEventIdCodec(secret or "development-only-change-me-please-32-bytes")
+
+
+def _https_origin(env: dict[str, str]) -> str:
+    if "HTTPS_BIND" in env:
+        origin = env["PUBLIC_ORIGIN"].rstrip("/")
+    else:
+        origin = "https://localhost:" + env["DEV_HTTPS_BIND"].split(":")[1]
+    if not origin.startswith("https://"):
+        raise ValueError("installed event API requires an HTTPS origin")
+    return origin
+
+
+def _read_installed_event(database: Database, env: dict[str, str], run: Path,
+                          source_id: UUID, event_id: UUID, expected_raw: str,
+                          expected_metadata: dict) -> None:
+    username = f"task59-{uuid4().hex[:12]}"
+    password = secrets.token_urlsafe(24)
+    with database.session_factory() as session:
+        SqlAlchemyUserRepository(session).create_local(
+            username, hash_password(password), "TASK-59 event reader", ADMIN_ROLE_ID)
+        session.commit()
+    origin = _https_origin(env)
+    codec = _event_codec(env)
+    with httpx.Client(base_url=origin, verify=str(run / "ca.pem"),
+                      trust_env=False, timeout=20) as client:
+        login = client.post("/api/v1/auth/local/login", json={
+            "username": username, "password": password})
+        login.raise_for_status()
+        root = f"/api/v1/events/sources/{source_id}"
+        listing = client.post(root + "/search", json={}, headers={
+            "X-CSRF-Token": login.json()["csrf_token"]})
+        listing.raise_for_status()
+        ids = [row["id"] for row in listing.json()["items"]]
+        if len(ids) != 1 or codec.decode(ids[0]) != event_id:
+            raise RuntimeError("Installed event API listing is not exactly one durable UUID")
+        card = client.get(root + "/events/" + ids[0])
+        card.raise_for_status()
+        body = card.json()
+        metadata = body["details"]["metadata"]
+        if (body["id"] != ids[0] or body["source_id"] != str(source_id)
+                or body["details"]["raw"] != expected_raw
+                or any(metadata.get(key) != value
+                       for key, value in expected_metadata.items())):
+            raise RuntimeError("Installed event API card lost raw or Kafka provenance")
+    print("Installed event API card matched durable ECS and Kafka provenance", flush=True)
+
+
 def _archive_and_read_same_event(database: Database, env: dict[str, str],
                                  run: Path, compose: list[str], command,
                                  source_id: UUID, event_id: UUID,
@@ -102,9 +216,9 @@ def _archive_and_read_same_event(database: Database, env: dict[str, str],
         SqlAlchemyUserRepository(session).create_local(
             username, hash_password(password), "TASK-55 archive reader", ADMIN_ROLE_ID)
         session.commit()
-    origin = "https://localhost:" + env["DEV_HTTPS_BIND"].split(":")[1]
+    origin = _https_origin(env)
     root = f"/api/v1/events/sources/{source_id}"
-    codec = LocalEventIdCodec(env["OIDC_STATE_SECRET"])
+    codec = _event_codec(env)
     with httpx.Client(base_url=origin, verify=str(run / "ca.pem"),
                       trust_env=False, timeout=20) as client:
         login = client.post("/api/v1/auth/local/login", json={
@@ -175,19 +289,19 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
         _run("docker", "exec", name, "sh", "-c",
              "apt-get update -qq >/tmp/apt.log 2>&1 && "
              "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
-             "--no-install-recommends passwd socat systemd >/tmp/apt.log 2>&1 && "
+             "--no-install-recommends passwd socat systemd util-linux sqlite3 >/tmp/apt.log 2>&1 && "
              "install -d /probe/bin && install -d -m 700 /probe/state && "
              "install -m 755 /probe/packages/systemctl /probe/bin/systemctl && "
              "PATH=/probe/bin:$PATH dpkg -i "
-             "/probe/packages/diploma-managed-agent_0.1.7+ubuntu2404_amd64.deb "
+             "/probe/packages/diploma-managed-agent_0.1.8+ubuntu2404_amd64.deb "
              ">/tmp/dpkg.log 2>&1 && "
              "printf 'ok installed HTTPS Tail\\n' > /tmp/managed-agent.log",
              timeout=300)
         version = _run("docker", "exec", name,
                        "/opt/diploma-managed-agent/managed-agent", "version")
-        if "0.1.7" not in version:
+        if "0.1.8" not in version:
             raise RuntimeError("installed agent version mismatch")
-        print("Installed 0.1.7 DEB and bundled Fluent Bit", flush=True)
+        print("Installed 0.1.8 DEB and bundled Fluent Bit", flush=True)
         _run("docker", "exec", "-d", name, "sh", "-c",
              "socat TCP-LISTEN:443,bind=127.0.0.1,fork,reuseaddr "
              f"TCP:proxy:{proxy_port} >/tmp/relay.log 2>&1")
@@ -207,24 +321,20 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
             session.add(normalizer)
             session.commit()
             normalizer_id = normalizer.id
-        untrusted = subprocess.run(
-            ["docker", "exec", "-i", name,
-             "/opt/diploma-managed-agent/managed-agent",
-             "--state-dir", "/probe/state", "enroll", "--server", origin],
-            input=(created["registration_code"] + "\n").encode("utf-8"),
-            capture_output=True, check=False, timeout=45,
-        )
-        untrusted_error = untrusted.stderr.decode("utf-8", errors="replace")
-        if (untrusted.returncode == 0
-                or "certificate verify failed" not in untrusted_error.lower()):
+        untrusted_code, untrusted_error = _setup(
+            name, origin, created["registration_code"], None)
+        # Current CLI intentionally reports a safe generic enrollment error;
+        # the same one-time code must succeed below only after CA is supplied.
+        if (untrusted_code == 0
+                or "Регистрация не подтверждена" not in untrusted_error):
             raise RuntimeError("installed agent untrusted HTTPS result: "
-                               f"code={untrusted.returncode}, "
-                               f"stderr={untrusted_error[-600:]!r}")
-        enrolled = _run("docker", "exec", "-i", name,
-                        "/opt/diploma-managed-agent/managed-agent",
-                        "--state-dir", "/probe/state", "enroll", "--server", origin,
-                        "--ca", "/probe/ca.pem",
-                        input_text=created["registration_code"] + "\n", timeout=45)
+                               f"code={untrusted_code}, "
+                               f"output={untrusted_error[-600:]!r}")
+        enrolled_code, enrolled = _setup(
+            name, origin, created["registration_code"], "/probe/ca.pem")
+        if enrolled_code:
+            raise RuntimeError("installed agent trusted setup failed: "
+                               + enrolled[-600:])
         if str(agent_id) not in enrolled:
             raise RuntimeError("installed agent enrollment identity mismatch")
         print("Installed agent enrolled over Nginx HTTPS", flush=True)
@@ -267,6 +377,32 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
 
         _wait("installed Tail sample", sampled)
         print("Installed Tail sample persisted", flush=True)
+        _run("docker", "exec", name, "sh", "-c",
+             "printf 'probe second ordinal\\n' >> /tmp/managed-agent.log")
+        with database.session_factory() as session:
+            ordered_run = ManagedAgentService(
+                SqlAlchemyManagedAgentRepository(session)).sample(input_id)
+
+        def ordered_sampled() -> bool:
+            with database.session_factory() as session:
+                item = session.get(ManagedInput, input_id)
+                count = session.scalar(select(func.count()).select_from(ManagedSample).where(
+                    ManagedSample.input_id == input_id,
+                    ManagedSample.sample_run_id == ordered_run))
+                return (item.sample_ready and item.sample_run_id == ordered_run
+                        and count == 2)
+
+        _wait("installed ordered Tail sample", ordered_sampled)
+        with database.session_factory() as session:
+            rows = list(session.scalars(select(ManagedSample).where(
+                ManagedSample.input_id == input_id,
+                ManagedSample.sample_run_id == ordered_run).order_by(ManagedSample.ordinal)))
+            if ([(row.ordinal, row.log) for row in rows] !=
+                    [(0, "ok installed HTTPS Tail"), (1, "probe second ordinal")]):
+                raise RuntimeError("Installed agent lost sample ordinals or record order")
+        print("Installed Tail sample preserved ordinals 0 and 1", flush=True)
+        _run("docker", "exec", name, "sh", "-c",
+             "printf 'ok installed HTTPS Tail\\n' > /tmp/managed-agent.log")
         with database.session_factory() as session:
             source = ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).activate(
                 input_id, "installed HTTPS source", normalizer_id)
@@ -316,6 +452,29 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
             agent = session.get(ManagedAgent, agent_id)
             if not agent.last_seen_at or not agent.observations:
                 raise RuntimeError("installed agent did not report observations")
+        _read_installed_event(
+            database, env, run, source_id, event_id,
+            "ok installed HTTPS Tail", expected_metadata)
+        cursor_before_sample = _cursor(name, input_id)
+        if not cursor_before_sample:
+            raise RuntimeError("Installed work Tail cursor was not persisted")
+        with database.session_factory() as session:
+            active_sample = ManagedAgentService(
+                SqlAlchemyManagedAgentRepository(session)).sample(input_id)
+
+        def active_sampled() -> bool:
+            with database.session_factory() as session:
+                entry = session.get(ManagedInput, input_id)
+                return entry.sample_ready and entry.sample_run_id == active_sample
+
+        _wait("active installed Tail sample", active_sampled)
+        if _cursor(name, input_id) != cursor_before_sample:
+            raise RuntimeError("Active sample advanced the work Tail cursor")
+        with database.session_factory() as session:
+            if session.scalar(select(func.count()).select_from(ParsedLog).where(
+                    ParsedLog.source_id == source_id)) != 1:
+                raise RuntimeError("Active sample created a duplicate work ECS event")
+        with database.session_factory() as session:
             ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).stop_input(input_id)
 
         def paused() -> bool:
@@ -327,7 +486,38 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
             _archive_and_read_same_event(
                 database, env, run, compose, command, source_id, event_id,
                 "ok installed HTTPS Tail", expected_metadata)
-        print("Installed 0.1.7 DEB: HTTPS Nginx enrollment, Tail sample, work ECS, drain passed",
+        _run("docker", "exec", name, "sh", "-c",
+             "printf 'ok installed HTTPS Tail resumed\\n' >> /tmp/managed-agent.log")
+        cursor_before_paused_sample = _cursor(name, input_id)
+        with database.session_factory() as session:
+            paused_sample = ManagedAgentService(
+                SqlAlchemyManagedAgentRepository(session)).sample(input_id)
+
+        def paused_sampled() -> bool:
+            with database.session_factory() as session:
+                entry = session.get(ManagedInput, input_id)
+                return entry.sample_ready and entry.sample_run_id == paused_sample
+
+        _wait("paused installed Tail sample", paused_sampled)
+        if _cursor(name, input_id) != cursor_before_paused_sample:
+            raise RuntimeError("Paused sample advanced the work Tail cursor")
+        with database.session_factory() as session:
+            if session.scalar(select(func.count()).select_from(ParsedLog).where(
+                    ParsedLog.source_id == source_id)) != (0 if archive else 1):
+                raise RuntimeError("Paused sample created a work ECS event")
+            ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).resume_input(input_id)
+
+        def resumed() -> bool:
+            with database.session_factory() as session:
+                entry = session.get(ManagedInput, input_id)
+                logs = list(session.scalars(select(ParsedLog).where(
+                    ParsedLog.source_id == source_id)))
+                return (entry.state == "active"
+                        and len(logs) == (1 if archive else 2)
+                        and sum(log.raw == "ok installed HTTPS Tail resumed" for log in logs) == 1)
+
+        _wait("installed Tail resume without duplicate", resumed, seconds=180)
+        print("Installed 0.1.8 DEB: setup, HTTPS, Tail, ECS, API card, active/paused samples and resume passed",
               flush=True)
     except Exception:
         if container_started:

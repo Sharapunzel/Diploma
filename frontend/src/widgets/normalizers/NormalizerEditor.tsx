@@ -49,6 +49,7 @@ import { ContextHelp, helpTopicForLabel } from "./NormalizerHelp";
 import {
   edgeSpaces,
   previewReasons,
+  previewStatusLabel,
   ruleIssues,
   type RuleIssue,
 } from "./normalizerFeedback";
@@ -81,11 +82,6 @@ const diagnosticText: Record<string, string> = {
   event_time_fallback: "Время события взято из служебного времени проверки.",
   empty_ecs: "Не удалось сопоставить ни одного ECS-поля.",
   extraction_missing: "Извлечение не нашло значение.",
-};
-const previewStatus: Record<PreviewResult["status"], string> = {
-  complete: "Полностью обработано",
-  partial: "Частично обработано",
-  failed: "Не обработано",
 };
 const traceResult: Record<string, string> = {
   matched: "Условие выполнено",
@@ -1058,6 +1054,7 @@ export function NormalizerEditor({
     sample: { timestamp: string; log: string };
     onSaved: (item: Normalizer) => void;
     onCancel: () => void;
+    onSavingChange?: (busy: boolean) => void;
   };
 } = {}) {
   const { id } = useParams();
@@ -1455,6 +1452,7 @@ export function NormalizerEditor({
     else action();
   }
   function leave() {
+    if (saveRef.current) return;
     if (embedded) {
       embedded.onCancel();
       return;
@@ -1527,6 +1525,7 @@ export function NormalizerEditor({
     setSaving(true);
     setError(null);
     try {
+      embedded?.onSavingChange?.(true);
       const payload = {
         name: name.trim(),
         description: description.trim() || null,
@@ -1563,6 +1562,7 @@ export function NormalizerEditor({
     } finally {
       setSaving(false);
       saveRef.current = false;
+      embedded?.onSavingChange?.(false);
     }
   }
   async function runPreview() {
@@ -2382,7 +2382,9 @@ export function NormalizerEditor({
             />
           )}
           <div className={styles.row}>
-            <Button onClick={leave}>Отмена</Button>
+            <Button disabled={saving} onClick={leave}>
+              Отмена
+            </Button>
             {canWrite && (
               <Button
                 type="primary"
@@ -2424,12 +2426,12 @@ export function NormalizerEditor({
               >
                 Свой лог
               </Button>
-              {canWrite && (
+              {canWrite && !embedded && (
                 <Button
                   type={debugMode === "source" ? "primary" : "default"}
                   onClick={() => setDebugMode("source")}
                 >
-                  Лог из источника
+                  Проба входа агента
                 </Button>
               )}
             </div>
@@ -2495,7 +2497,7 @@ export function NormalizerEditor({
                             : "red"
                       }
                     >
-                      {previewStatus[preview.status]} ({preview.status})
+                      {previewStatusLabel[preview.status]}
                     </Tag>
                     {stale && <Tag color="orange">Результат устарел</Tag>}
                   </div>
@@ -2511,7 +2513,7 @@ export function NormalizerEditor({
                     message={
                       stale
                         ? "Причины относятся к предыдущему черновику."
-                        : "Причина результата"
+                        : previewStatusLabel[preview.status]
                     }
                     description={
                       <ul className={styles.reasonList}>
@@ -2526,31 +2528,42 @@ export function NormalizerEditor({
                     Служебное время ручной проверки: {previewTime}
                   </div>
                   <h3>ECS</h3>
-                  <pre className={styles.preview}>
-                    {JSON.stringify(preview.ecs_data, null, 2)}
-                  </pre>
-                  <h3>Диагностика</h3>
-                  {preview.diagnostics.length ? (
-                    preview.diagnostics.map((item, index) => (
-                      <Alert
-                        key={index}
-                        type="warning"
-                        message={`${item.variant || "Правило"}${item.block ? ` / ${item.block}` : ""}${item.field ? ` / ${item.field}` : ""}: ${diagnosticText[item.code] || "Проверьте данные и правило."} (${item.code})`}
-                      />
-                    ))
+                  {preview.ecs_data === null ? (
+                    <p>Поля ECS для этой записи не получены.</p>
                   ) : (
-                    <span>Диагностик нет.</span>
+                    <pre className={styles.preview}>
+                      {JSON.stringify(preview.ecs_data, null, 2)}
+                    </pre>
                   )}
-                  <h3>Трассировка</h3>
-                  {preview.trace.map((step, index) => (
-                    <div key={index}>
-                      {step.variant} / {step.block}:{" "}
-                      {traceResult[step.result] || "Результат"} ({step.result})
-                      {step.candidate !== null
-                        ? `, кандидат ${step.candidate + 1}`
-                        : ""}
-                    </div>
-                  ))}
+                  {(preview.diagnostics.length > 0 ||
+                    preview.trace.length > 0) && (
+                    <details>
+                      <summary>Технические подробности проверки</summary>
+                      <h3>Диагностика</h3>
+                      {preview.diagnostics.length ? (
+                        preview.diagnostics.map((item, index) => (
+                          <Alert
+                            key={index}
+                            type="warning"
+                            message={`${item.variant || "Правило"}${item.block ? ` / ${item.block}` : ""}${item.field ? ` / ${item.field}` : ""}: ${diagnosticText[item.code] || "Проверьте данные и правило."} (${item.code})`}
+                          />
+                        ))
+                      ) : (
+                        <span>Диагностик нет.</span>
+                      )}
+                      <h3>Трассировка</h3>
+                      {preview.trace.map((step, index) => (
+                        <div key={index}>
+                          {step.variant} / {step.block}:{" "}
+                          {traceResult[step.result] || "Результат"} (
+                          {step.result})
+                          {step.candidate !== null
+                            ? `, кандидат ${step.candidate + 1}`
+                            : ""}
+                        </div>
+                      ))}
+                    </details>
+                  )}
                 </div>
               )}
             </>

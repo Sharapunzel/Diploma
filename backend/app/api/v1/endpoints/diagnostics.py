@@ -64,6 +64,8 @@ def source_state(
 def processing_errors(
     source_id: UUID | None = None,
     stage: Literal["decode", "envelope", "normalization"] | None = None,
+    reason: str | None = Query(None, pattern=r"^[a-z][a-z0-9_]{0,63}$"),
+    q: str = Query("", max_length=100),
     start: datetime | None = None,
     end: datetime | None = None,
     limit: int = Query(50, ge=1, le=100),
@@ -72,7 +74,9 @@ def processing_errors(
     service: DiagnosticsService = Service,
 ):
     check_interval(start, end)
-    return service.errors(source_id, stage, start, end, limit, offset)
+    if source_id is None and (reason is not None or q):
+        raise DomainError("source_required", "Search requires a source", 422)
+    return service.errors(source_id, stage, reason, q, start, end, limit, offset)
 
 
 @router.get("/processing-errors/{error_id}/raw", response_model=RawPayloadDTO, responses=READ)

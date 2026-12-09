@@ -618,7 +618,7 @@ class IngestTelemetryCollector:
             if state is None:
                 continue
             minute = now.replace(second=0, microsecond=0)
-            if state.measured_at is not None and now - state.measured_at < timedelta(seconds=10):
+            if state.measured_at is not None and now - state.measured_at < timedelta(seconds=2):
                 continue
             self._collect(source_id, entry, agent, source, state, now, minute)
             self.repository.commit()
@@ -1143,6 +1143,25 @@ class IngestTelemetryReadService:
                 if old["state"] == "known":
                     current[name] = {**old, "state": "stale", "reason": "measurement_stale"}
         return current
+
+    def live(self, source_id: UUID, now: datetime | None = None) -> dict | None:
+        """Current source evidence and only the two mutable graph buckets."""
+        now = now or datetime.now(UTC)
+        telemetry = self.source(source_id, now)
+        if telemetry is None:
+            return None
+        minute = now.replace(second=0, microsecond=0)
+        hour = minute.replace(minute=0)
+        points = {}
+        for granularity, bucket, span in (
+            ("minute", minute, timedelta(minutes=1)),
+            ("hour", hour, timedelta(hours=1)),
+        ):
+            rows = self.repository.series(source_id, granularity, bucket, bucket + span, None, 1)
+            points[f"{granularity}_point"] = (
+                {"at": _time(rows[0].bucket), **rows[0].values} if rows else None
+            )
+        return {"telemetry": telemetry, **points}
 
     def agent_summary(self, now: datetime | None = None) -> dict:
         now = now or datetime.now(UTC)

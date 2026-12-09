@@ -61,11 +61,11 @@ class SqlAlchemyManagedIngestUnit:
         self.session.delete(marker)
 
     def insert_sample(self, input_id: UUID, draft_id: UUID, run_id: UUID,
-                      delivery_id: UUID, timestamp: str, log: str) -> None:
+                      delivery_id: UUID, ordinal: int, timestamp: str, log: str) -> None:
         self.session.execute(insert(ManagedSample).values(
             id=uuid4(), input_id=input_id, draft_id=draft_id,
             sample_run_id=run_id, delivery_id=delivery_id,
-            timestamp=timestamp, log=log,
+            ordinal=ordinal, timestamp=timestamp, log=log,
         ).on_conflict_do_nothing(constraint="uq_managed_sample_delivery"))
 
     def commit(self) -> None:

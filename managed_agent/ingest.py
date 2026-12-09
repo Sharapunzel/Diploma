@@ -29,6 +29,10 @@ class IngestRejected(IngestUnavailable):
         self.status = status
 
 
+class IngestInvalidBatch(IngestUnavailable):
+    """The server confirmed that the submitted batch is invalid."""
+
+
 def _bounded_record(record: dict[str, Any]) -> dict[str, Any]:
     delivery_id = str(UUID(record["delivery_id"]))
     timestamp = record["timestamp"]
@@ -36,6 +40,11 @@ def _bounded_record(record: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(timestamp, str) or not isinstance(log, str):
         raise TypeError("invalid ingest record")
     result: dict[str, Any] = {"delivery_id": delivery_id, "timestamp": timestamp}
+    if "ordinal" in record:
+        ordinal = record["ordinal"]
+        if type(ordinal) is not int or not 0 <= ordinal < 100:
+            raise TypeError("invalid sample ordinal")
+        result["ordinal"] = ordinal
     if "origin_path" in record or "origin_offset" in record:
         path, offset = record.get("origin_path"), record.get("origin_offset")
         if (not isinstance(path, str) or not path or len(path) > 1024
@@ -154,6 +163,8 @@ class IngestClient:
                                                 body.get("sample_run_id"))
                 self._post(client, agent_id, child_id, child_payload, len(part))
             return
+        if response.status_code == 400:
+            raise IngestInvalidBatch("ingest HTTP 400")
         if response.status_code in {401, 403, 413}:
             raise IngestRejected(response.status_code)
         if response.status_code != 200:

@@ -76,6 +76,8 @@ export type RawPayload = {
 export type HistoryQuery = {
   sourceId?: string;
   type?: string;
+  reason?: string;
+  q?: string;
   start?: string;
   end?: string;
   offset: number;
@@ -87,6 +89,8 @@ function query(filters: HistoryQuery, typeKey: string) {
   });
   if (filters.sourceId) params.set("source_id", filters.sourceId);
   if (filters.type) params.set(typeKey, filters.type);
+  if (filters.reason) params.set("reason", filters.reason);
+  if (filters.q) params.set("q", filters.q);
   if (filters.start) params.set("start", new Date(filters.start).toISOString());
   if (filters.end) params.set("end", new Date(filters.end).toISOString());
   return params.toString();
@@ -116,15 +120,22 @@ export class DiagnosticsApi {
       { signal },
     );
   }
+  error(id: string, signal?: AbortSignal) {
+    return this.api.request<ProcessingError>(
+      `/diagnostics/processing-errors/${id}`,
+      { signal },
+    );
+  }
   events(filters: HistoryQuery, signal?: AbortSignal) {
     return this.api.request<Page<KafkaEvent>>(
       `/diagnostics/kafka-events?${query(filters, "kind")}`,
       { signal },
     );
   }
-  raw(id: string) {
+  raw(id: string, signal?: AbortSignal) {
     return this.api.request<RawPayload>(
       `/diagnostics/processing-errors/${id}/raw`,
+      { signal },
     );
   }
 }

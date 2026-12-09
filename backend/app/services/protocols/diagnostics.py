@@ -20,6 +20,8 @@ class DiagnosticsService(Protocol):
         self,
         source_id: UUID | None,
         stage: str | None,
+        reason: str | None,
+        q: str,
         start: datetime | None,
         end: datetime | None,
         limit: int,
