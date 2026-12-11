@@ -44,9 +44,13 @@ with db.session_factory.begin() as s:
   normalizer=Normalizer(id=uuid4(),name='Aggregate browser normalizer',rule=rule)
   s.add(normalizer);s.flush()
   normalizer_id=str(normalizer.id)
-  for identity in sources:
-   s.get(Source,UUID(identity)).normalizer_id=normalizer.id
-  empty=Source(id=uuid4(),name='No events '+str(uuid4()),connection_id=connection.id,topic_name=str(uuid4()),is_enabled=False,normalizer_id=normalizer.id)
+  for index,identity in enumerate(sources):
+   own=normalizer if index==0 else Normalizer(id=uuid4(),name='Aggregate browser normalizer '+str(index),rule=rule)
+   if index:s.add(own);s.flush()
+   s.get(Source,UUID(identity)).normalizer_id=own.id
+  empty_normalizer=Normalizer(id=uuid4(),name='Aggregate browser empty normalizer',rule=rule)
+  s.add(empty_normalizer);s.flush()
+  empty=Source(id=uuid4(),name='No events '+str(uuid4()),connection_id=connection.id,topic_name=str(uuid4()),is_enabled=False,normalizer_id=empty_normalizer.id)
   s.add(empty);empty_source=str(empty.id)
  progress=s.get(ReplicationProgress,1)
  print(json.dumps({'sources':sources[:2],'saved_window_sources':sources[2:],'empty_source':empty_source,'normalizer':normalizer_id,'connection':str(connection.id),'verified_from':progress.availability_verified_from_at.isoformat()}))

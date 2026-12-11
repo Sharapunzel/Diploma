@@ -266,13 +266,10 @@ it("reads a possible registered agent after the one-time code becomes unavailabl
       name: "Открыть карточку возможного агента",
     }),
   ).toHaveProperty("href", "http://localhost:3000/agents/new-agent");
-  expect(
-    (
-      screen.getByRole("button", {
-        name: "Создать регистрацию",
-      }) as HTMLButtonElement
-    ).disabled,
-  ).toBe(true);
+  const createButton = await screen.findByRole("button", {
+    name: "Создать регистрацию",
+  });
+  expect((createButton as HTMLButtonElement).disabled).toBe(true);
   expect(createCalls).toBe(2);
   expect(screen.queryByText(/one-time-code|recovered-code/)).toBeNull();
   expect(

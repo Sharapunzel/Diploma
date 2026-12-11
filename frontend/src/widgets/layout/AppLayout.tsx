@@ -31,9 +31,15 @@ export const AppLayout = observer(({ children }: { children: ReactNode }) => {
         ? "Редактор нормализатора"
         : "Просмотр нормализатора"
     : location.pathname.startsWith("/aggregates/")
-      ? location.pathname === "/aggregates/new"
-        ? "Новый агрегат"
-        : "Карточка агрегата"
+      ? location.pathname === "/aggregates/entities"
+        ? "Агрегаты сущностей"
+        : location.pathname === "/aggregates/new"
+          ? new URLSearchParams(location.search).get("kind") === "entity"
+            ? new URLSearchParams(location.search).has("copy")
+              ? "Копия агрегата сущностей"
+              : "Новый агрегат сущностей"
+            : "Новый агрегат"
+          : "Карточка агрегата"
       : location.pathname.startsWith("/detectors/")
         ? location.pathname === "/detectors/new"
           ? "Новый детектор"

@@ -17,6 +17,10 @@ from ....schemas.aggregates import (
     CleanupProtection,
     CleanupRequest,
     CreateAggregateRequest,
+    EntityPointCard,
+    EntityPreviewResult,
+    EntitySeriesPage,
+    EntityValuePage,
     HistoricalRequest,
     OperatorCard,
     PointCard,
@@ -58,9 +62,11 @@ def validate(body: ValidateRequest, service: Service, _: Write):
     return service.validate(body)
 
 
-@router.post("/preview", response_model=PreviewResult)
-def preview(body: AggregatePreviewRequest, service: Service, _: Write):
-    return service.preview(body)
+@router.post("/preview", response_model=EntityPreviewResult | PreviewResult)
+def preview(body: AggregatePreviewRequest, service: Service, _: Write,
+            entity_limit: int = Query(50, ge=1, le=100),
+            entity_offset: int = Query(0, ge=0, le=100000)):
+    return service.preview(body, entity_limit, entity_offset)
 
 
 @router.post("", response_model=AggregateCard, status_code=201)
@@ -73,13 +79,9 @@ def create(body: CreateAggregateRequest, service: Service, principal: Write,
 def list_aggregates(service: Service, _: Read, limit: int = Query(50, ge=1, le=100),
                     offset: int = Query(0, ge=0, le=100000),
                     q: str | None = Query(None, max_length=200),
-                    state: Literal["active", "archived"] | None = None):
-    return service.list(limit, offset, q, state)
-
-
-@router.get("/{aggregate_id}", response_model=AggregateCard)
-def card(aggregate_id: UUID, service: Service, _: Read):
-    return service.card(aggregate_id)
+                    state: Literal["active", "archived"] | None = None,
+                    kind: Literal["general", "entity"] = "general"):
+    return service.list(limit, offset, q, state, kind)
 
 
 @router.patch("/{aggregate_id}/auto-cleanup", response_model=AggregateCard)
@@ -87,10 +89,23 @@ def set_auto_cleanup(aggregate_id: UUID, body: AutoCleanupSetting, service: Serv
     return service.set_auto_cleanup(aggregate_id, body.enabled)
 
 
-@router.get("/{aggregate_id}/points", response_model=PointPage)
+@router.get("/{aggregate_id}/points", response_model=EntitySeriesPage | PointPage)
 def points(aggregate_id: UUID, service: Service, _: Read, limit: int = Query(50, ge=1, le=100),
-           offset: int = Query(0, ge=0, le=100000)):
-    return service.points(aggregate_id, limit, offset)
+           offset: int = Query(0, ge=0, le=100000),
+           entity_key: str | None = Query(None, pattern=r"^[0-9a-f]{64}$")):
+    return service.points(aggregate_id, limit, offset, entity_key)
+
+
+@router.get("/{aggregate_id}/entities", response_model=EntityValuePage)
+def entities(aggregate_id: UUID, service: Service, _: Read,
+             q: str | None = Query(None, max_length=200),
+             limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0, le=100000)):
+    return service.entities(aggregate_id, q, limit, offset)
+
+
+@router.get("/{aggregate_id}", response_model=AggregateCard)
+def card(aggregate_id: UUID, service: Service, _: Read):
+    return service.card(aggregate_id)
 
 
 @router.get("/{aggregate_id}/copy", response_model=ValidateRequest)
@@ -98,9 +113,10 @@ def copy(aggregate_id: UUID, service: Service, _: Write):
     return service.copy(aggregate_id)
 
 
-@router.post("/{aggregate_id}/historical-points", response_model=PointCard)
-def historical(aggregate_id: UUID, body: HistoricalRequest, service: Service, _: Write):
-    return service.historical(aggregate_id, body)
+@router.post("/{aggregate_id}/historical-points", response_model=EntityPointCard | PointCard)
+def historical(aggregate_id: UUID, body: HistoricalRequest, service: Service, _: Write,
+               entity_key: str | None = Query(None, pattern=r"^[0-9a-f]{64}$")):
+    return service.historical(aggregate_id, body, entity_key)
 
 
 @router.post("/{aggregate_id}/archive", response_model=AggregateCard)
@@ -157,11 +173,12 @@ def retry_cleanup(aggregate_id: UUID, operation_id: UUID, service: Service, prin
     return service.aggregate_command(aggregate_id, principal[1].id, idempotency_key, "cleanup_retry", operation_id=operation_id)
 
 
-@router.get("/{aggregate_id}/points/by-index/{index}", response_model=PointCard)
-def point_at(aggregate_id: UUID, index: int, service: Service, _: Read):
-    return service.point_at(aggregate_id, index)
+@router.get("/{aggregate_id}/points/by-index/{index}", response_model=EntityPointCard | PointCard)
+def point_at(aggregate_id: UUID, index: int, service: Service, _: Read,
+             entity_key: str | None = Query(None, pattern=r"^[0-9a-f]{64}$")):
+    return service.point_at(aggregate_id, index, entity_key)
 
 
-@router.get("/{aggregate_id}/points/{point_id}", response_model=PointCard)
+@router.get("/{aggregate_id}/points/{point_id}", response_model=EntityPointCard | PointCard)
 def point_by_id(aggregate_id: UUID, point_id: UUID, service: Service, _: Read):
     return service.point_by_id(aggregate_id, point_id)

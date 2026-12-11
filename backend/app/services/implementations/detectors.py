@@ -75,7 +75,7 @@ def public_transaction(method):
             code = str(error)
             if code == "detector_context_not_found":
                 raise DomainError("detector_not_found", "Детектор или агрегат не найден.", 404) from None
-            if code in {"aggregate_inactive", "aggregate_deleted", "aggregate_time_semantics_retired", "cleanup_in_progress"}:
+            if code in {"aggregate_inactive", "aggregate_deleted", "aggregate_time_semantics_retired", "cleanup_in_progress", "detector_kind_mismatch"}:
                 raise DomainError(code, REASONS[code], 409) from None
             if isinstance(error, StaleCandidate):
                 raise DomainError("detector_conflict", "Состояние детектора изменилось. Прочитайте карточку перед новым действием.", 409) from None
@@ -574,6 +574,8 @@ class DetectorService:
         context = self.repository.aggregate_context(aggregate_id, True)
         active(context)
         aggregate = context["aggregate"]
+        if aggregate.get("kind", "general") != "general":
+            raise DetectionError("detector_kind_mismatch")
         features = aggregate["rule"]["features"]
         config, keys, step = self.history.settings(context, config, accelerated, step)
         if not isinstance(name, str) or not name.strip() or len(name) > 200:

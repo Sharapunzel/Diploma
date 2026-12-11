@@ -8,9 +8,10 @@ from .aggregate_history import (
     AggregateMembership,
     AggregateSnapshot,
     AggregateTimeExclusion,
+    EntityAggregateMembership,
 )
 from .aggregate_retention import AggregateRetentionState
-from .aggregates import Aggregate, HistoricalAggregatePoint
+from .aggregates import Aggregate, AggregateEntity, EntityAggregatePoint, HistoricalAggregatePoint
 from .app import (
     AggregateSchedule,
     AppSetting,
@@ -20,8 +21,8 @@ from .app import (
     KafkaConnection,
     KafkaProvisioningOperation,
     Normalizer,
-    NormalizerTemplate,
     NormalizerSplitHistory,
+    NormalizerTemplate,
     OidcRoleMapping,
     Role,
     Source,
@@ -83,6 +84,7 @@ __all__ = [
     "AggregateCleanupOperation",
     "AggregateClosure",
     "AggregateCommand",
+    "AggregateEntity",
     "AggregateHistorySpan",
     "AggregateLateEvent",
     "AggregateMembership",
@@ -100,6 +102,8 @@ __all__ = [
     "DetectorOutcome",
     "DetectorRecovery",
     "DetectorWarmup",
+    "EntityAggregateMembership",
+    "EntityAggregatePoint",
     "EventArchiveDeletion",
     "EventArchiveDeletionMember",
     "EventArchiveEpoch",
@@ -126,8 +130,8 @@ __all__ = [
     "ManagedSample",
     "ManagedTopic",
     "Normalizer",
-    "NormalizerTemplate",
     "NormalizerSplitHistory",
+    "NormalizerTemplate",
     "OidcProvider",
     "OidcRoleMapping",
     "ParsedLog",

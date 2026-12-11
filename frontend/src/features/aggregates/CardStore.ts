@@ -645,7 +645,7 @@ export class CardStore {
     this.historyError = null;
     if (this.success === historicalSuccess) this.success = "";
   }
-  async history(start: string) {
+  async history(start: string, entityKey?: string) {
     return this.lifecycle.once("history", async () => {
       const r = this.lifecycle.begin("history-request");
       const revision = this.historyRevision;
@@ -653,7 +653,12 @@ export class CardStore {
       this.success = "";
       this.historicalResult = null;
       try {
-        const point = await this.api.historical(this.id, start, r.signal);
+        const point = await this.api.historical(
+          this.id,
+          start,
+          r.signal,
+          entityKey,
+        );
         if (r.current() && revision === this.historyRevision)
           runInAction(() => {
             this.historicalResult = point ?? null;

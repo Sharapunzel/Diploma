@@ -3,7 +3,7 @@
 from copy import deepcopy
 from datetime import datetime
 
-from sqlalchemy import Text, func, select
+from sqlalchemy import Text, func, or_, select
 
 from ...aggregation.event_time import MAX_SNAPSHOT_BYTES, EventTimeBudgetError
 from ...models import (
@@ -12,7 +12,15 @@ from ...models import (
     AggregateCommand,
     Detector,
     DetectorWarmup,
+    EntityAggregatePoint,
 )
+
+
+def calculated_window():
+    return or_(AggregateClosure.point_kind != "entity_window",
+        select(EntityAggregatePoint.id).where(
+            EntityAggregatePoint.closure_id == AggregateClosure.origin_point_id,
+            EntityAggregatePoint.features.is_not(None)).exists())
 
 
 def document(row):
@@ -97,14 +105,15 @@ class SqlAlchemyAggregateCleanupQueries:
     def cleanup_count(self, aggregate_id, earliest=None):
         query = select(func.count()).select_from(AggregateClosure).where(
             AggregateClosure.aggregate_id == aggregate_id, AggregateClosure.payload_state == "present",
-            AggregateClosure.calculation_status == "computed")
+            AggregateClosure.calculation_status == "computed", calculated_window())
         if earliest is not None:
             query = query.where(AggregateClosure.window_index >= earliest)
         return self.session.scalar(query)
 
     def cleanup_tail(self, aggregate_id, offset=0):
         row = self.session.scalar(select(AggregateClosure).where(AggregateClosure.aggregate_id == aggregate_id,
-            AggregateClosure.payload_state == "present", AggregateClosure.calculation_status == "computed").order_by(
+            AggregateClosure.payload_state == "present", AggregateClosure.calculation_status == "computed",
+            calculated_window()).order_by(
             AggregateClosure.start_utc.desc(), AggregateClosure.origin_point_id,
             AggregateClosure.point_kind).offset(offset).limit(1))
         return identity(row) if row else None
@@ -172,7 +181,7 @@ class SqlAlchemyAggregateCleanupQueries:
         self.read_budget(min(1000, budget.milliseconds()))
         return list(self.session.scalars(select(AggregateClosure).where(
             AggregateClosure.aggregate_id == aggregate_id, AggregateClosure.payload_state == "present",
-            AggregateClosure.calculation_status == "computed",
+            AggregateClosure.calculation_status == "computed", calculated_window(),
             or_(AggregateClosure.start_utc < at,
                 and_(AggregateClosure.start_utc == at, AggregateClosure.origin_point_id >= point_id))
             ).order_by(AggregateClosure.start_utc, AggregateClosure.origin_point_id.desc()).limit(256)))

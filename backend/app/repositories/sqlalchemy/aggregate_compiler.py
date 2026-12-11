@@ -165,9 +165,10 @@ def compile_condition(node: AggregateCondition | None, data, fields, prepared=No
     return func.coalesce(and_(present, valid, matches), false()), invalid
 
 
-def aggregate_statement(base, compiled: CompiledRule):
+def aggregate_statement(base, compiled: CompiledRule, *, group_column: str | None = None):
     data = base.c.ecs_data
     occurred = base.c.get("event_time")
+    group = base.c[group_column] if group_column is not None else None
     if occurred is None:
         # Membership/reference callers without a projection retain the exact guard.
         _, _, occurred = _scalar(data["@timestamp"], EcsField("@timestamp", "date", "", "", False, "", False, ()))
@@ -181,11 +182,15 @@ def aggregate_statement(base, compiled: CompiledRule):
     # retain the previous direct expressions when the helper CTE would be wider.
     if shared_input_columns(compiled) <= 1664:
         typed = [data, occurred.label("event_time")]
+        if group is not None:
+            typed.append(group.label(group_column))
         for index, (name, definition) in enumerate(compiled.fields.items()):
             typed.extend(value.label(f"f{index}_{part}") for part, value in
                 enumerate(_field(data, name, definition)))
         base = select(*typed).select_from(base).cte("aggregate_typed").prefix_with("MATERIALIZED")
         data, occurred = base.c.ecs_data, base.c.event_time
+        if group is not None:
+            group = base.c[group_column]
         prepared = {name: tuple(base.c[f"f{index}_{part}"] for part in range(4))
             for index, name in enumerate(compiled.fields)}
         predicates = list(base.c)
@@ -194,6 +199,8 @@ def aggregate_statement(base, compiled: CompiledRule):
                 enumerate(compile_condition(node, data, compiled.fields, prepared)))
         base = select(*predicates).select_from(base).cte("aggregate_predicates").prefix_with("MATERIALIZED")
         data, occurred = base.c.ecs_data, base.c.event_time
+        if group is not None:
+            group = base.c[group_column]
         prepared = {name: tuple(base.c[f"f{index}_{part}"] for part in range(4))
             for index, name in enumerate(compiled.fields)}
 
@@ -262,6 +269,10 @@ def aggregate_statement(base, compiled: CompiledRule):
                              "stddev": func.stddev_pop}[feature.op](scalar).filter(eligible)
         columns.extend([value.label(f"v{i}"), valid_count.label(f"n{i}"),
                         func.count().filter(bad).label(f"b{i}")])
+    if group is not None:
+        columns.insert(0, group.cast(Text).label("entity_value_json"))
+        columns.insert(1, func.jsonb_typeof(group).label("entity_value_type"))
+        return select(*columns).select_from(base).group_by(group)
     return select(*columns).select_from(base)
 
 

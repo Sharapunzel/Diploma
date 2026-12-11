@@ -26,7 +26,7 @@ from ...aggregation.time_policy import (
 from ...aggregation.worker_admission import FOREGROUND_BURST
 from ...core.errors import DomainError
 from ...db_deadline import DatabaseDeadlineExceeded, database_deadline
-from ...models import AggregateClosure, WorkingWindowPoint
+from ...models import AggregateClosure, EntityAggregatePoint, WorkingWindowPoint
 from .aggregate_attempts import (
     AggregateAttemptService,
     CommitResolutionError,
@@ -243,13 +243,16 @@ class AggregateExecutionService:
             self.uow.commit()
             return {"state": "waiting_close_deadline", "close_not_before_at": deadline, "work_available": available}
         rule, duration = deepcopy(aggregate.rule), schedule.duration_seconds
+        entity_field = aggregate.entity_field
         attempt = attempts.reserve(aggregate, schedule, index, origin, span_key, start, end, budget)
         self.current_window = (attempt.schedule_id, attempt.window_index)
         self.repository.read_budget(budget.milliseconds())
         self.uow.commit()
-        return self._calculate(attempt, budget, started, rule=rule, source=source, duration=duration, cohort=cohort)
+        return self._calculate(attempt, budget, started, rule=rule, source=source,
+            duration=duration, cohort=cohort, entity_field=entity_field)
 
-    def _calculate(self, attempt, budget, started, *, rule=None, source=None, duration=None, cohort=None):
+    def _calculate(self, attempt, budget, started, *, rule=None, source=None, duration=None,
+                   cohort=None, entity_field=None):
         attempts = AggregateAttemptService(self.repository, self.uow, self._locked)
         try:
             if rule is None:
@@ -258,11 +261,13 @@ class AggregateExecutionService:
                 self.repository.read_budget(budget.milliseconds())
                 schedule = self.repository.schedule(attempt.schedule_id)
                 rule, source, duration = deepcopy(aggregate.rule), aggregate.source_identity, schedule.duration_seconds
+                entity_field = aggregate.entity_field
                 if attempt.origin == "initial_history":
                     cohort = self.repository.history_context(attempt.aggregate_id, attempt.cohort_key, budget)
                 self.uow.rollback()
             candidate = AggregateSnapshotService(self.repository, self.uow, self.catalog, self.limits).build(
-                source, rule, attempt.start_utc, attempt.end_utc, duration, attempt.origin, cohort, budget)
+                source, rule, attempt.start_utc, attempt.end_utc, duration, attempt.origin,
+                cohort, budget, **({"entity_field": entity_field} if entity_field else {}))
             return self._publish(attempt, candidate, budget, started)
         except CommitResolutionError as error:
             raise error.original
@@ -326,6 +331,8 @@ class AggregateExecutionService:
             self.uow.rollback()
             return {"state": "candidate_cancelled"}
         values = {k: v for k, v in candidate["values"].items() if k != "observed_rows"}
+        if aggregate.kind == "entity":
+            values["features"] = None  # The canonical window is not a fictitious entity point.
         point = WorkingWindowPoint(id=point_id, schedule_id=attempt.schedule_id, window_index=attempt.window_index,
             start_utc=attempt.start_utc, end_utc=attempt.end_utc, scheduled_at=attempt.end_utc, actual_started_at=candidate["reference"],
             actual_completed_at=now, **values, completeness=candidate["completeness"],
@@ -339,8 +346,18 @@ class AggregateExecutionService:
             window_index=attempt.window_index, start_utc=attempt.start_utc, end_utc=attempt.end_utc,
             time_basis="event_time", origin=attempt.origin, snapshot_reference_at=candidate["reference"], closed_at=now,
             close_not_before_at=close_at,
-            payload_state="present", point_kind="working", calculation_status="computed", execution=diagnostic)
+            payload_state="present", point_kind="entity_window" if aggregate.kind == "entity" else "working",
+            calculation_status="computed", execution=diagnostic)
         self.repository.add_event_point(point, closure, candidate["manifest"], candidate["metadata"], budget)
+        if aggregate.kind == "entity":
+            points = [EntityAggregatePoint(id=uuid5(point_id, item["entity_key"]),
+                closure_id=point_id, aggregate_id=aggregate.id, window_index=attempt.window_index,
+                entity_key=item["entity_key"], value_type=item["value_type"],
+                value_json=item["value_json"], event_count=item["event_count"],
+                event_time_min=item["event_time_min"], event_time_max=item["event_time_max"],
+                features=item["features"]) for item in candidate["entities"]]
+            self.repository.add_entity_points(points, point_id,
+                candidate["entity_membership"], budget)
         attempts.clear(schedule, attempt, budget)
         aggregate.last_error, aggregate.last_error_at = None, attempt.started_at + timedelta(seconds=elapsed)
         schedule.last_execution = diagnostic

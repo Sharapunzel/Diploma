@@ -13,6 +13,7 @@ from sqlalchemy import (
     column,
     func,
     literal,
+    not_,
     or_,
     select,
     true,
@@ -20,6 +21,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ...aggregation.event_time import (
     MAX_EVENTS,
@@ -29,8 +31,11 @@ from ...aggregation.event_time import (
 )
 from ...models import (
     AggregateClosure,
+    AggregateEntity,
     AggregateMembership,
     AggregateSnapshot,
+    EntityAggregateMembership,
+    EntityAggregatePoint,
     EventArchiveEvent,
     KafkaCheckpoint,
     KafkaOperationalEvent,
@@ -38,7 +43,7 @@ from ...models import (
     ProcessedKafkaRecord,
     SourceInterruption,
 )
-from .aggregate_compiler import aggregate_statement, read_statistics
+from .aggregate_compiler import aggregate_statement, compile_condition, read_statistics
 
 
 def archive_backed_rows(source_id, records):
@@ -142,6 +147,64 @@ def eligible_events(source_id, start, end, reference_at, event_rows=None):
 
 
 class SqlAlchemyEventTimeQueries:
+    def entity_statistics(self, source_id, start, end, reference_at, compiled, field_path, budget,
+                          memory_limit):
+        """Stream grouped statistics and exact membership from one RR snapshot."""
+        event_rows = self._event_rows(source_id, start, end, reference_at, budget)
+        eligible = eligible_events(source_id, start, end, reference_at, event_rows)
+        raw = func.jsonb_extract_path(eligible.c.ecs_data, *field_path.split("."), type_=JSONB)
+        value_type = func.jsonb_typeof(raw)
+        matches, invalid = compile_condition(compiled.rule.where, eligible.c.ecs_data, compiled.fields)
+        filtered = select(eligible.c.event_id, eligible.c.ecs_data,
+            eligible.c.event_time, raw.label("entity_value"),
+            value_type.label("value_type")).where(matches, not_(invalid)).subquery()
+        self.read_budget(budget.milliseconds())
+        excluded = dict(self.session.execute(select(
+            func.coalesce(filtered.c.value_type, "missing"), func.count()).where(
+                or_(filtered.c.value_type.is_(None),
+                    filtered.c.value_type.not_in(["string", "number", "boolean"]))
+            ).group_by(filtered.c.value_type)).all())
+        usable = select(filtered).where(filtered.c.value_type.in_(
+            ["string", "number", "boolean"])).subquery()
+        statement = aggregate_statement(usable, compiled, group_column="entity_value")
+        self.read_budget(budget.milliseconds())
+        statistics = []
+        group_bytes = 0
+        cursor = self.session.execute(statement.execution_options(yield_per=256)).mappings()
+        try:
+            while True:
+                self.read_budget(budget.milliseconds())
+                page = cursor.fetchmany(256)
+                if not page:
+                    break
+                for row in page:
+                    group_bytes += (4096 + len(row["entity_value_json"].encode("utf-8")) +
+                        512 * len(compiled.calculation_features))
+                    if group_bytes > memory_limit:
+                        raise EventTimeBudgetError("total_memory")
+                    statistics.append((row["entity_value_type"], row["entity_value_json"],
+                        read_statistics(row, compiled)))
+                budget.check()
+        finally:
+            cursor.close()
+        self.read_budget(budget.milliseconds())
+        membership = []
+        cursor = self.session.execute(select(usable.c.event_id,
+            usable.c.entity_value.cast(Text).label("entity_value_json"),
+            usable.c.value_type).order_by(usable.c.event_id)
+            .execution_options(yield_per=500)).mappings()
+        try:
+            while True:
+                self.read_budget(budget.milliseconds())
+                page = cursor.fetchmany(500)
+                if not page:
+                    break
+                membership.extend(dict(row) for row in page)
+                budget.check()
+        finally:
+            cursor.close()
+        return statistics, membership, excluded
+
     def event_cohorts(self, source_id, start, end, reference_at, budget, memory_limit):
         """Offsets describe delivery, never the chronological order of events."""
         events = classified_events(source_id, reference_at,
@@ -328,7 +391,7 @@ class SqlAlchemyEventTimeQueries:
 
     def payload(self, closure):
         from ...models import HistoricalAggregatePoint, WorkingWindowPoint
-        model = WorkingWindowPoint if closure.point_kind == "working" else HistoricalAggregatePoint
+        model = WorkingWindowPoint if closure.point_kind in {"working", "entity_window"} else HistoricalAggregatePoint
         rows = self._point_rows(select(model).where(model.id == closure.origin_point_id), model)
         return rows[0] if rows else None
 
@@ -350,4 +413,27 @@ class SqlAlchemyEventTimeQueries:
             for offset in range(0, len(membership), 500):
                 self.read_budget(budget.milliseconds())
                 self.session.execute(statement, membership[offset:offset + 500])
+        budget.check()
+
+    def add_entity_points(self, points, closure_id, membership, budget):
+        if points:
+            identities = [{"aggregate_id": point.aggregate_id, "entity_key": point.entity_key,
+                "value_type": point.value_type, "value_json": point.value_json} for point in points]
+            statement = pg_insert(AggregateEntity).on_conflict_do_nothing(
+                index_elements=[AggregateEntity.aggregate_id, AggregateEntity.entity_key])
+            for offset in range(0, len(identities), 256):
+                self.read_budget(budget.milliseconds())
+                self.session.execute(statement, identities[offset:offset + 256])
+            statement = EntityAggregatePoint.__table__.insert()
+            for offset in range(0, len(points), 256):
+                self.read_budget(budget.milliseconds())
+                page = points[offset:offset + 256]
+                self.session.execute(statement, [{column.key: getattr(point, column.key)
+                    for column in EntityAggregatePoint.__table__.columns} for point in page])
+        if membership:
+            statement = EntityAggregateMembership.__table__.insert()
+            for offset in range(0, len(membership), 500):
+                self.read_budget(budget.milliseconds())
+                self.session.execute(statement, [{"closure_id": closure_id, **item}
+                    for item in membership[offset:offset + 500]])
         budget.check()

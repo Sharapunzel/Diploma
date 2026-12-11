@@ -12,6 +12,44 @@ import {
 
 afterEach(cleanup);
 
+it("shows the selected entity feature table without a false empty output", () => {
+  render(
+    <ResultView
+      zone="UTC"
+      result={previewFixture({
+        kind: "entity",
+        entity_field: "user.name",
+        features: [],
+        entity_total: 1,
+        selected_entity: {
+          entity_key: "a".repeat(64),
+          value_type: "string",
+          value_json: '"alice"',
+          event_count: 2,
+          event_time_min: null,
+          event_time_max: null,
+          features: [
+            {
+              key: "invalid_rate",
+              value: null,
+              reason: "no_valid_values",
+              valid_count: 1,
+              invalid_count: 1,
+            },
+          ],
+        },
+      })}
+    />,
+  );
+  const result = screen.getByRole("region", {
+    name: "Предварительный результат",
+  });
+  expect(result.textContent).toContain('Выбрана сущность "alice"');
+  expect(result.textContent).toContain("invalid_rate");
+  expect(result.textContent).toContain("1");
+  expect(result.textContent).not.toContain("Выходные значения отсутствуют");
+});
+
 it("updates draft thresholds without inventing a measured duration", () => {
   const view = render(
     <BudgetView duration="5" budget={{ estimated_rows: 0 }} />,

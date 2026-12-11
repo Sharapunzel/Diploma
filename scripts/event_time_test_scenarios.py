@@ -148,6 +148,19 @@ def aggregate_event_time_smoke(compose, env, production, command, lifecycle):
                 assert card["semantic_basis"] == "event_time"
                 ids.append(card["id"])
 
+            entity_body = {"source_id": seeded["entity_source"], "kind": "entity",
+                "entity_field": "user.name",
+                "aggregate_rule": {"features": [{"key": "n", "name": "Events", "op": "count"}]},
+                "schedule": {"boundary": seeded["anchor"], "timezone": "UTC", "duration_seconds": 5},
+                "window_start_utc": seeded["anchor"], "time_basis": "event_time"}
+            validated = request("POST", "aggregates/validate",
+                {key: entity_body[key] for key in ("source_id", "kind", "entity_field", "aggregate_rule", "schedule")})
+            request("POST", "aggregates/preview", entity_body)
+            entity_card = request("POST", "aggregates", entity_body | {
+                "name": "Runtime grouped", "rule_hash": validated["rule_hash"]},
+                status=201, key=str(uuid4()))
+            assert entity_card["kind"] == "entity" and entity_card["entity_field"] == "user.name"
+
             def wait(predicate, seconds=45, pump=True):
                 deadline = time.monotonic() + seconds
                 while True:
@@ -161,6 +174,42 @@ def aggregate_event_time_smoke(compose, env, production, command, lifecycle):
 
             def points(identity):
                 return request("GET", f"aggregates/{identity}/points?limit=100")["items"]
+
+            def grouped_points_ready():
+                catalog = request("GET", f"aggregates/{entity_card['id']}/entities?limit=10")
+                if catalog["total"] != 2 or len(catalog["items"]) != 2:
+                    return False
+                values = {row["value_json"]: row for row in catalog["items"]}
+                if set(values) != {'"alice"', '"bob"'}:
+                    return False
+                point_ids = set()
+                for value in ('"alice"', '"bob"'):
+                    entry = values[value]
+                    assert entry["value_type"] == "string" and entry["entity_key"]
+                    series = request("GET", f"aggregates/{entity_card['id']}/points"
+                        f"?entity_key={entry['entity_key']}&limit=100")
+                    if series["total"] < 1:
+                        return False
+                    if series["total"] > 100:
+                        series = request("GET", f"aggregates/{entity_card['id']}/points"
+                            f"?entity_key={entry['entity_key']}&limit=100&offset={series['total'] - 100}")
+                    saved = next((row for row in series["items"] if row["window_index"] == 0), None)
+                    if saved is None or saved["state"] != "computed":
+                        return False
+                    point = saved["point"]
+                    assert point is not None and saved["point_id"] == point["id"]
+                    point_ids.add(point["id"])
+                    assert saved["entity_key"] == point["entity_key"] == entry["entity_key"]
+                    assert saved["origin"] == point["origin"] == "initial_history"
+                    assert point["entity_field"] == "user.name" and point["value_json"] == value
+                    assert point["value_type"] == "string" and point["event_count"] == 1
+                    assert len(point["features"]) == 1 and point["features"][0]["key"] == "n"
+                    assert point["features"][0]["value"] == 1
+                assert len(point_ids) == 2, "Two entity groups reused one saved point"
+                return True
+
+            wait(grouped_points_ready, seconds=90, pump=False)
+            print("Grouped live worker/API smoke passed: two stored entity points in one window", flush=True)
 
             archives = {identity: {} for identity in ids}
 

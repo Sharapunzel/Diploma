@@ -66,6 +66,19 @@ class AggregateMembership(Base):
     fingerprint: Mapped[str | None] = mapped_column(Text)
 
 
+class EntityAggregateMembership(Base):
+    """Permanent per-value provenance, independent of removable point payload."""
+
+    __tablename__ = "entity_aggregate_memberships"
+    __table_args__ = (
+        Index("ix_entity_membership_value", "closure_id", "entity_key"),
+        {"schema": "logs"},
+    )
+    closure_id: Mapped[UUID] = mapped_column(ForeignKey("logs.aggregate_closures.origin_point_id", ondelete="RESTRICT"), primary_key=True)
+    event_id: Mapped[UUID] = mapped_column(primary_key=True)
+    entity_key: Mapped[str] = mapped_column(Text)
+
+
 class AggregateSnapshot(Base):
     __tablename__ = "aggregate_snapshots"
     __table_args__ = ({"schema": "logs"},)

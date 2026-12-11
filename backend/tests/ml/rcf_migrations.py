@@ -16,6 +16,8 @@ def test_detector_upgrade_check_downgrade_upgrade():
     engine = create_engine(url)
     try:
         with engine.connect() as connection:
+            head = connection.scalar(text("SELECT version_num FROM alembic_version"))
+            assert head
             before = connection.execute(text("SELECT id,checkpoint,active_attempt_id,consumed_index,execution_state,execution_generation,last_consumed_projection,last_evaluated_projection FROM logs.detectors ORDER BY id")).all()
             counts = connection.execute(text("SELECT (SELECT count(*) FROM logs.detector_warmups),(SELECT count(*) FROM logs.detector_outcomes),(SELECT count(*) FROM logs.findings)")).one()
             aggregates = connection.scalar(text("SELECT count(*) FROM logs.aggregates"))
@@ -48,7 +50,7 @@ def test_detector_upgrade_check_downgrade_upgrade():
             assert connection.execute(text("SELECT (SELECT count(*) FROM logs.detector_warmups),(SELECT count(*) FROM logs.detector_outcomes),(SELECT count(*) FROM logs.findings)")).one()==counts
             assert connection.execute(text("SELECT aggregate_id,policy_version,status,history_revision,auto_cleared_total,pending_closure_id,pending_phase,pending_cursor,last_cleared_at FROM logs.aggregate_retention_state ORDER BY aggregate_id")).all()==retention
             assert connection.scalar(text("SELECT count(*) FROM pg_statistic_ext WHERE stxnamespace='logs'::regnamespace AND stxname='st_outcome_retention_compacted'")) == 1
-            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0031_event_archive"
+            assert connection.scalar(text("SELECT version_num FROM alembic_version")) == head
     finally:
         engine.dispose()
     subprocess.run([sys.executable,"-B","-m","alembic","check"],env=env,check=True)

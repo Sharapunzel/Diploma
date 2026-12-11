@@ -9,7 +9,10 @@ export class ListStore {
   filters: AggregateFilters = { q: "", state: "" };
   error: unknown = null;
   lifecycle = new RequestLifecycle();
-  constructor(private api: AggregatesApi) {
+  constructor(
+    private api: AggregatesApi,
+    readonly kind: "general" | "entity" = "general",
+  ) {
     makeAutoObservable(this, { api: false, items: observable.ref } as never, {
       autoBind: true,
     });
@@ -29,6 +32,7 @@ export class ListStore {
         const page = await this.api.list(offset, r.signal, {
           q: filters.q,
           ...(filters.state ? { state: filters.state } : {}),
+          kind: this.kind,
         });
         if (r.current()) {
           runInAction(() => {

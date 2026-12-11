@@ -7,6 +7,7 @@ from app.models import (
     AggregateCleanupOperation,
     AggregateClosure,
     AggregateCommand,
+    AggregateEntity,
     AggregateHistorySpan,
     AggregateLateEvent,
     AggregateMembership,
@@ -19,6 +20,8 @@ from app.models import (
     DetectorOutcome,
     DetectorRecovery,
     DetectorWarmup,
+    EntityAggregateMembership,
+    EntityAggregatePoint,
     Finding,
     HistoricalAggregatePoint,
     WorkingWindowPoint,
@@ -40,8 +43,10 @@ def delete_aggregate(session, identity):
     closure_ids = select(AggregateClosure.origin_point_id).where(AggregateClosure.aggregate_id == identity)
     session.execute(delete(Finding).where(Finding.working_point_id.in_(closure_ids)))
     session.execute(delete(AggregateRetentionState).where(AggregateRetentionState.aggregate_id == identity))
-    for model in (AggregateMembership, AggregateSnapshot, AggregateLateEvent):
+    for model in (AggregateMembership, EntityAggregateMembership, EntityAggregatePoint,
+                  AggregateSnapshot, AggregateLateEvent):
         session.execute(delete(model).where(model.closure_id.in_(closure_ids)))
+    session.execute(delete(AggregateEntity).where(AggregateEntity.aggregate_id == identity))
     session.execute(delete(AggregateClosure).where(AggregateClosure.aggregate_id == identity))
     session.execute(delete(WorkingWindowPoint).where(WorkingWindowPoint.schedule_id == aggregate.schedule_id))
     session.execute(delete(HistoricalAggregatePoint).where(HistoricalAggregatePoint.aggregate_id == identity))

@@ -157,6 +157,69 @@ def test_failed_builder_removes_only_its_new_untagged_image(monkeypatch):
     assert present == set(before["images"])
 
 
+@pytest.mark.parametrize("had_prior_tag", [True, False])
+def test_buildkit_tag_replacement_restores_original_inventory(monkeypatch, had_prior_tag):
+    original, created = "sha256:original-buildkit", "sha256:run-buildkit"
+    old_entry = f"{original} {profiles.BUILDKIT_IMAGE if had_prior_tag else '<none>:<none>'}"
+    before = {kind: [] for kind in (
+        "containers", "networks", "volumes", "images", "builders", "default_cache"
+    )}
+    before["images"] = [old_entry]
+    present = {f"{original} <none>:<none>" if had_prior_tag else old_entry,
+               f"{created} {profiles.BUILDKIT_IMAGE}"}
+    tagged, removed = [], []
+
+    def inventory(_env):
+        return {**before, "images": sorted(present)}
+
+    def command(args, **_kwargs):
+        if args == ["docker", "image", "tag", original, profiles.BUILDKIT_IMAGE]:
+            assert had_prior_tag
+            present.remove(f"{original} <none>:<none>")
+            present.remove(f"{created} {profiles.BUILDKIT_IMAGE}")
+            present.add(old_entry)
+            present.add(f"{created} <none>:<none>")
+            tagged.append(original)
+            return ""
+        if args == ["docker", "ps", "-a", "--filter", f"ancestor={created}", "--format", "{{.ID}}"]:
+            return ""
+        if args == ["docker", "image", "rm", created]:
+            present.remove(f"{created} {'<none>:<none>' if had_prior_tag else profiles.BUILDKIT_IMAGE}")
+            removed.append(created)
+            return ""
+        raise AssertionError(args)
+
+    monkeypatch.setattr(profiles, "inventory", inventory)
+    monkeypatch.setattr(profiles, "command", command)
+    profiles.restore_buildkit_image_tag(before, {}, {created})
+    profiles.remove_new_images(before, {}, "diploma_t61_test", "smoke-development", {created})
+    profiles.compare_inventory(before, inventory({}), "diploma_t61_test")
+    assert tagged == ([original] if had_prior_tag else [])
+    assert removed == [created]
+    assert present == {old_entry}
+
+
+def test_buildkit_tag_replacement_refuses_unproven_image(monkeypatch):
+    original, foreign = "sha256:original-buildkit", "sha256:foreign-buildkit"
+    before = {"images": [f"{original} {profiles.BUILDKIT_IMAGE}"]}
+    monkeypatch.setattr(profiles, "inventory", lambda _env: {
+        "images": [f"{original} <none>:<none>", f"{foreign} {profiles.BUILDKIT_IMAGE}"]
+    })
+    monkeypatch.setattr(profiles, "command", lambda args, **_kwargs: pytest.fail(f"Must not mutate {args}"))
+    with pytest.raises(RuntimeError, match="unclear ownership"):
+        profiles.restore_buildkit_image_tag(before, {}, set())
+
+
+def test_new_buildkit_tag_without_prior_image_requires_builder_ownership(monkeypatch):
+    candidate = "sha256:unproven-buildkit"
+    monkeypatch.setattr(profiles, "inventory", lambda _env: {
+        "images": [f"{candidate} {profiles.BUILDKIT_IMAGE}"]
+    })
+    monkeypatch.setattr(profiles, "command", lambda args, **_kwargs: pytest.fail(f"Must not mutate {args}"))
+    with pytest.raises(RuntimeError, match="unclear ownership"):
+        profiles.remove_new_images({"images": []}, {}, "diploma_t61_test", "smoke-development")
+
+
 def test_rebuilt_compose_image_without_tag_is_removed_only_by_exact_project_identity(monkeypatch):
     project = "diploma_t21_image_test"
     previous, candidate = "sha256:previous", "sha256:rebuilt"

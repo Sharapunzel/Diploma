@@ -903,7 +903,7 @@ test("extended vector, separate catalog/prompt, lossless file exchange and produ
     );
   const previewResponse = page.waitForResponse(
     (r) =>
-      r.url().endsWith("/api/v1/aggregates/preview") &&
+      new URL(r.url()).pathname === "/api/v1/aggregates/preview" &&
       r.request().method() === "POST",
   );
   await checkPreview(page);

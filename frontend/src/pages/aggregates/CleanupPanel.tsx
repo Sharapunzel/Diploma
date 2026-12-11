@@ -34,6 +34,8 @@ export const CleanupPanel = observer(
     } | null>(null);
     const plan = store.cleanupPlan;
     const operation = store.cleanupOperation;
+    const entity = store.card?.kind === "entity";
+    const unit = entity ? "окон" : "точек";
     const open =
       confirmation?.owner === store &&
       confirmation.plan === plan &&
@@ -43,19 +45,20 @@ export const CleanupPanel = observer(
       <section className={styles.modalTile} aria-label="Ручная очистка истории">
         <h3>Ручная очистка истории</h3>
         <p>
-          Оставить последние N точек, удалить более старые значения. N=0
+          Оставить последние N {unit}, удалить более старые значения. N=0
           означает всё, когда защита разрешает. Исходные события, правило,
           модели и находки сохраняются. Это разовое действие; минимальные
           служебные сведения о закрытых окнах остаются, чтобы не создавать их
           заново. Окна «Не рассчитано» сохраняются как диагностика и не входят в
-          счётчик удаляемых данных рассчитанных точек.
+          счётчик удаляемых данных рассчитанных {unit}.
+          {entity && " В удаляемых окнах очищаются все точки сущностей."}
         </p>
         <div className={styles.field}>
           <FieldLabel help="Десятичное целое от 0 до 9223372036854775807. Сервер учитывает все связанные модели, включая непрочитанные точки и прогрев. Все возобновляемые детекторы должны быть остановлены явно; необратимо остановленные прежние модели не требуют хвоста.">
-            Оставить последние N точек
+            Оставить последние N {unit}
           </FieldLabel>
           <Input
-            aria-label="Оставить последние N точек"
+            aria-label={`Оставить последние N ${unit}`}
             inputMode="numeric"
             value={store.cleanupKeepLast}
             status={store.cleanupInputError ? "error" : undefined}
@@ -104,13 +107,13 @@ export const CleanupPanel = observer(
         {plan && (
           <div aria-label="План защиты истории">
             <dl>
-              <dt>Сохранённых точек</dt>
+              <dt>Сохранённых {unit}</dt>
               <dd>{exact(plan.total_points)}</dd>
-              <dt>Минимум сохранить</dt>
+              <dt>Минимум сохранить, {unit}</dt>
               <dd>{exact(plan.minimum_keep)}</dd>
-              <dt>Максимум удалить</dt>
+              <dt>Максимум удалить, {unit}</dt>
               <dd>{exact(plan.maximum_delete)}</dd>
-              <dt>Будет удалено</dt>
+              <dt>Будет удалено, {unit}</dt>
               <dd>{exact(plan.planned_delete)}</dd>
             </dl>
             {!plan.can_cleanup && (
@@ -151,9 +154,9 @@ export const CleanupPanel = observer(
                   {statuses[operation.status]} · {operation.id}
                 </p>
                 <p>
-                  Удалено точек: {exact(operation.deleted_points)};
-                  запланировано: {exact(operation.planned_delete)}. Освобождено
-                  байт:{" "}
+                  Удалено {unit}: {exact(operation.deleted_points)};
+                  запланировано {unit}: {exact(operation.planned_delete)}.
+                  Освобождено байт:{" "}
                   {operation.deleted_bytes_if_measured === null
                     ? "не измерено"
                     : exact(operation.deleted_bytes_if_measured)}
@@ -161,8 +164,10 @@ export const CleanupPanel = observer(
                 </p>
                 {operation.status === "succeeded" && (
                   <p role="status">
-                    Очистка завершена. Список и количество точек обновлены;
+                    Очистка завершена. Список и количество {unit} обновлены;
                     очищенные окна не рассчитываются повторно.
+                    {entity &&
+                      " Все точки сущностей в удалённых окнах очищены."}
                   </p>
                 )}
                 {operation.status === "failed" && (
@@ -207,7 +212,7 @@ export const CleanupPanel = observer(
           confirmText="Очистить"
           danger
           pending={store.commandBusy}
-          message={`Агрегат «${store.card?.name}» (${store.id}): оставить ${confirmation?.keep ?? ""}, удалить ${confirmation ? exact(confirmation.plan.planned_delete) : ""} старых точек. Правило, события, модели и находки сохранятся. Значения очищенных окон не восстанавливаются.`}
+          message={`Агрегат «${store.card?.name}» (${store.id}): оставить ${confirmation?.keep ?? ""} последних ${unit}, удалить ${confirmation ? exact(confirmation.plan.planned_delete) : ""} старых ${unit}.${entity ? " Все точки сущностей в удаляемых окнах будут очищены." : ""} Правило, события, модели и находки сохранятся. Значения очищенных окон не восстанавливаются.`}
           onCancel={() => setConfirmation(null)}
           onConfirm={() => {
             if (open) {

@@ -92,6 +92,8 @@ export function aggregateFixture(
   return {
     id: aggregateId,
     name: "Агрегат",
+    kind: "general",
+    entity_field: null,
     source_id: "00000000-0000-4000-8000-000000000001",
     source_name: "Источник",
     source_type: "kafka",

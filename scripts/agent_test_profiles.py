@@ -257,7 +257,7 @@ def remove_new_images(before: dict, env: dict[str, str], project: str,
                       extra_allowed_tags: tuple[str, ...] = ()) -> None:
     prior = set(before["images"])
     prior_ids = {entry.split(" ", 1)[0] for entry in prior}
-    allowed = (f"{project}-", "fluent/fluent-bit:4.2.3", "fluent/fluent-bit:5.2.1", "moby/buildkit:buildx-stable-1",
+    allowed = (f"{project}-", "fluent/fluent-bit:4.2.3", "fluent/fluent-bit:5.2.1",
                "node:20.19.5-bookworm-slim",
                "mcr.microsoft.com/playwright:v1.63.0-noble",
                "python:3.12-slim", "node:20.19.5-alpine", "nginx:1.30.5-alpine",
@@ -270,6 +270,8 @@ def remove_new_images(before: dict, env: dict[str, str], project: str,
         image_id, tag = entry.split(" ", 1)
         if image_id in prior_ids:
             continue
+        if tag == BUILDKIT_IMAGE and image_id not in (builder_images or set()):
+            raise RuntimeError(f"New image has unclear ownership: {tag}")
         if (not tag.startswith(allowed) and tag not in extra_allowed_tags
                 and image_id not in (builder_images or set())):
             owned_dangling = False
@@ -303,6 +305,30 @@ def builder_image_ids(builder: str, env: dict[str, str]) -> set[str]:
         result.add(command(["docker", "inspect", "--type", "container", "--format", "{{.Image}}",
                             container_id], env=env, capture=True).strip())
     return result
+
+
+def restore_buildkit_image_tag(before: dict, env: dict[str, str], builder_images: set[str]) -> None:
+    """Restore the prior tag after this run's builder pulled a replacement image."""
+    original_ids = {image_id for entry in before["images"]
+                    for image_id, tag in [entry.split(" ", 1)] if tag == BUILDKIT_IMAGE}
+    if not original_ids:
+        return
+    if len(original_ids) != 1:
+        raise RuntimeError(f"Ambiguous prior {BUILDKIT_IMAGE} image")
+    original_id = original_ids.pop()
+    current = [entry.split(" ", 1) for entry in inventory(env)["images"]]
+    if original_id not in {image_id for image_id, _ in current}:
+        raise RuntimeError(f"Prior {BUILDKIT_IMAGE} image is missing: {original_id}")
+    tagged_ids = {image_id for image_id, tag in current if tag == BUILDKIT_IMAGE}
+    if tagged_ids == {original_id}:
+        return
+    if tagged_ids and not tagged_ids <= builder_images:
+        raise RuntimeError(f"Current {BUILDKIT_IMAGE} image has unclear ownership")
+    command(["docker", "image", "tag", original_id, BUILDKIT_IMAGE], env=env)
+    restored_ids = {image_id for entry in inventory(env)["images"]
+                    for image_id, tag in [entry.split(" ", 1)] if tag == BUILDKIT_IMAGE}
+    if restored_ids != {original_id}:
+        raise RuntimeError(f"Could not restore prior {BUILDKIT_IMAGE} image")
 
 
 def record_compose_volumes(project: str, env: dict[str, str], run: Path) -> None:
@@ -2094,6 +2120,8 @@ def main() -> None:
     parser.add_argument("--pytest", nargs="*", help="Specific backend test nodes for a focused retry")
     parser.add_argument("--managed-archive-e2e", action="store_true",
                         help="One installed managed agent event through HTTPS, archive release, and API read")
+    parser.add_argument("--stage2-merged-path-e2e", action="store_true",
+                        help="Installed Tail event through archive, aggregate, detector, and finding")
     parser.add_argument("--check-only", action="store_true", help="Resolve and validate Compose without starting containers")
     parser.add_argument("--aggregate-only", action="store_true", help="Run the aggregate end-to-end scenario without unrelated UI scenarios")
     parser.add_argument("--aggregate-performance", action="store_true", help="Measure controlled aggregate load using the same isolated smoke services")
@@ -2167,14 +2195,20 @@ def main() -> None:
         parser.error("--managed-forward-remaining-case requires --managed-forward-remaining-gate")
     if args.managed_ingest_performance and (args.profile != "managed-development" or managed_probe
             or args.ingest_baseline or args.archive_only or args.archive_performance
-            or args.managed_archive_e2e or args.pytest):
+            or args.managed_archive_e2e or args.stage2_merged_path_e2e or args.pytest):
         parser.error("--managed-ingest-performance requires managed-development alone")
     if args.managed_archive_e2e and (args.profile != "managed-development" or managed_probe
-            or args.managed_ingest_performance or args.ingest_baseline or args.archive_only
+            or args.stage2_merged_path_e2e or args.managed_ingest_performance or args.ingest_baseline or args.archive_only
             or args.archive_performance or args.aggregate_only or args.aggregate_performance
             or args.detector_only or args.browser_only or args.browser_spec or args.rcf
             or args.wal or args.pytest):
         parser.error("--managed-archive-e2e requires managed-development alone")
+    if args.stage2_merged_path_e2e and (args.profile != "managed-development" or managed_probe
+            or args.managed_ingest_performance or args.ingest_baseline or args.archive_only
+            or args.archive_performance or args.aggregate_only or args.aggregate_performance
+            or args.detector_only or args.browser_only or args.browser_spec or args.rcf
+            or args.wal or args.pytest):
+        parser.error("--stage2-merged-path-e2e requires managed-development alone")
     if args.detector_only and args.profile not in {"smoke-development", "smoke-production"}:
         parser.error("--detector-only requires a smoke profile")
     if args.wal and (args.profile != "backend-db" or args.rcf):
@@ -2272,7 +2306,7 @@ def main() -> None:
             env, compose, project = prepare(run, args.profile, include_oidc=False)
         else:
             env, compose, project = prepare(run, args.profile)
-        if args.managed_archive_e2e:
+        if args.managed_archive_e2e or args.stage2_merged_path_e2e:
             env["OIDC_STATE_SECRET"] = secrets.token_urlsafe(40)
         if args.aggregate_performance or args.browser_only and "detectors.live.spec.ts" in selected_browsers:
             from aggregate_performance import controlled_clock_overlay
@@ -2322,7 +2356,7 @@ def main() -> None:
                 encoding="utf-8",
             )
             compose += ["-f", str(overlay)]
-        if args.managed_archive_e2e:
+        if args.managed_archive_e2e or args.stage2_merged_path_e2e:
             overlay = run / "managed-archive-e2e.yml"
             overlay.write_text(
                 "services:\n  frontend:\n    image: nginx:1.30.5-alpine\n"
@@ -2406,15 +2440,19 @@ def main() -> None:
         elif args.profile in {"managed-development", "managed-production"}:
             services = ["postgres", "kafka", "kafka-acls", "migrate", "api",
                         "provisioner", "agent-ingest", "ingest-telemetry-worker", "proxy"]
-            if args.managed_ingest_performance or args.managed_archive_e2e:
+            if args.managed_ingest_performance or args.managed_archive_e2e or args.stage2_merged_path_e2e:
                 command([*compose, "build", "archive-worker"], env=env)
+            if args.stage2_merged_path_e2e:
+                command([*compose, "build", "aggregate-worker", "detector-worker"], env=env)
+                services.append("archive-worker")
             command([*compose, "up", "--build", "-d", "--wait", *services], env=env)
-            if args.managed_archive_e2e:
+            if args.managed_archive_e2e or args.stage2_merged_path_e2e:
                 verify_kafka_metadata(compose, env)
                 verify_api_metadata(compose, env)
                 from managed_installed_https_scenarios import run_installed_https_smoke
                 run_installed_https_smoke(env, project, run, production=False,
-                                          archive=True, compose=compose, command=command)
+                                          archive=True, compose=compose, command=command,
+                                          merged_path=args.stage2_merged_path_e2e)
             elif args.managed_ingest_performance:
                 verify_kafka_metadata(compose, env)
                 verify_api_metadata(compose, env)
@@ -2652,7 +2690,8 @@ def main() -> None:
                         print("\n".join(selected[-25:]).replace(env["POSTGRES_PASSWORD"], "[REDACTED]"), file=sys.stderr)
                     record_compose_volumes(project, env, run)
                     cleanup_compose = ([*compose, "--profile", "archive"]
-                                       if args.archive_only or args.managed_archive_e2e else compose)
+                                       if args.archive_only or args.managed_archive_e2e
+                                       or args.stage2_merged_path_e2e else compose)
                     command([*cleanup_compose, "down", "--volumes", "--remove-orphans"], env=env)
                     remove_recorded_volumes(project, env, run, before)
                     for service in ("kafka", "kafka-acls", "migrate", "api", "agent-ingest", "archive-worker", "provisioner", "wal-bootstrap", "wal-decoder", "aggregate-worker", "detector-worker", "frontend", "proxy", "browser", "oidc-browser", "oidc-idp", "ml-verification"):
@@ -2664,9 +2703,12 @@ def main() -> None:
                 if builder:
                     command(["docker", "buildx", "rm", "--force", builder], env=env)
                     env.pop("BUILDX_BUILDER", None)
+                restore_buildkit_image_tag(before, env, owned_builder_images)
                 if args.managed_agent_package_probe:
-                    from managed_agent_package_probe_runner import (DEFAULT_TARGETS,
-                                                                     PACKAGE_IMAGES)
+                    from managed_agent_package_probe_runner import (
+                        DEFAULT_TARGETS,
+                        PACKAGE_IMAGES,
+                    )
                     selected = (DEFAULT_TARGETS if args.managed_agent_package_target == "all"
                                 else (args.managed_agent_package_target,))
                     package_bases = tuple(PACKAGE_IMAGES[item] for item in selected)

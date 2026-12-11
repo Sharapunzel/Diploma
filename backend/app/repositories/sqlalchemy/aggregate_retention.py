@@ -14,6 +14,7 @@ from ...models import (
     Detector,
     DetectorOutcome,
     DetectorWarmup,
+    EntityAggregatePoint,
     HistoricalAggregatePoint,
     WorkingWindowPoint,
 )
@@ -170,7 +171,11 @@ class SqlAlchemyAggregateRetentionQueries:
         self.maintenance_budget(budget) if automatic else self.read_budget(min(1000, budget.milliseconds()))
         self.session.execute(delete(AggregateSnapshot).where(AggregateSnapshot.closure_id == closure.origin_point_id))
         self.maintenance_budget(budget) if automatic else self.read_budget(min(1000, budget.milliseconds()))
-        model = WorkingWindowPoint if closure.point_kind == "working" else HistoricalAggregatePoint
+        if closure.point_kind == "entity_window":
+            self.session.execute(update(EntityAggregatePoint).where(
+                EntityAggregatePoint.closure_id == closure.origin_point_id).values(
+                    event_count=None, event_time_min=None, event_time_max=None, features=None))
+        model = WorkingWindowPoint if closure.point_kind in {"working", "entity_window"} else HistoricalAggregatePoint
         self.session.execute(delete(model).where(model.id == closure.origin_point_id))
         self.maintenance_budget(budget) if automatic else self.read_budget(min(1000, budget.milliseconds()))
         at = self.now()

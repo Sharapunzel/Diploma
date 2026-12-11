@@ -53,8 +53,10 @@ database = api_database
 
 
 def save_archive_finding(session, aggregate_id, detector_id, point_id, finding_id):
-    aggregate = session.get(Aggregate, aggregate_id)
-    schedule = session.get(AggregateSchedule, aggregate.schedule_id)
+    aggregate = session.execute(select(Aggregate.schedule_id, Aggregate.source_identity,
+        Aggregate.source_name, Aggregate.name).where(Aggregate.id == aggregate_id)).one()
+    schedule = session.execute(select(AggregateSchedule.id, AggregateSchedule.anchor_utc,
+        AggregateSchedule.duration_seconds).where(AggregateSchedule.id == aggregate.schedule_id)).one()
     start = schedule.anchor_utc
     end = start + timedelta(seconds=schedule.duration_seconds)
     session.add(AggregateClosure(origin_point_id=point_id, aggregate_id=aggregate_id, schedule_id=schedule.id,

@@ -4,6 +4,8 @@ type ProcessFields = {
   duration: string;
   timezone: string;
   boundary: string;
+  kind?: "general" | "entity";
+  entityField?: string;
 };
 
 export function timezoneError(zone: string): string {
@@ -67,6 +69,8 @@ export function processIssues(
       "Укажите имя агрегата: от 1 до 200 символов, не только пробелы.";
   if (!fields.source.trim())
     errors.source = "Выберите собственный источник событий.";
+  if (fields.kind === "entity" && !fields.entityField?.trim())
+    errors.entityField = "Выберите одиночное ECS-поле для сущностей.";
   if (
     !/^[0-9]+$/.test(fields.duration) ||
     Number(fields.duration) < 1 ||

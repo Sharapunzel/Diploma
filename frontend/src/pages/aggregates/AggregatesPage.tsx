@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Button, Empty, Input, Modal, Pagination, Select, Table } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { observer } from "mobx-react-lite";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import {
   ListStore,
   type AggregateFilters,
@@ -14,7 +14,12 @@ import { AggregateError } from "./AggregateError";
 import { FieldLabel } from "./AggregateHelp";
 import styles from "./Aggregates.module.css";
 export const AggregatesPage = observer(() => {
-  const { store, session } = useAggregateScope((api) => new ListStore(api));
+  const { pathname } = useLocation();
+  const kind = pathname === "/aggregates/entities" ? "entity" : "general";
+  const { store, session } = useAggregateScope(
+    (api) => new ListStore(api, kind),
+    kind,
+  );
   const [filters, setFilters] = useState<AggregateFilters | null>(null);
   useEffect(() => {
     setFilters(null);
@@ -76,7 +81,9 @@ export const AggregatesPage = observer(() => {
       width: 150,
       render: (_, a) =>
         session.has("aggregates.write") && (
-          <Link to={`/aggregates/new?copy=${encodeURIComponent(a.id)}`}>
+          <Link
+            to={`/aggregates/new?copy=${encodeURIComponent(a.id)}${a.kind === "entity" ? "&kind=entity" : ""}`}
+          >
             Копировать
           </Link>
         ),
@@ -84,12 +91,38 @@ export const AggregatesPage = observer(() => {
   ];
   return (
     <div className={styles.page}>
+      <nav aria-label="Виды агрегатов" className={styles.aggregateBreadcrumbs}>
+        <ol>
+          <li>
+            {kind === "general" ? (
+              <span aria-current="page">Агрегаты</span>
+            ) : (
+              <Link to="/aggregates">Агрегаты</Link>
+            )}
+          </li>
+          <li>
+            {kind === "entity" ? (
+              <span aria-current="page">Агрегаты сущностей</span>
+            ) : (
+              <Link to="/aggregates/entities">Агрегаты сущностей</Link>
+            )}
+          </li>
+        </ol>
+      </nav>
       <section className={styles.panel} aria-label="Список агрегатов">
         <div className={styles.sectionBar}>
           <div className={styles.toolbar}>
             {session.has("aggregates.write") && (
-              <Link to="/aggregates/new">
-                <Button type="primary">Создать агрегат</Button>
+              <Link
+                to={
+                  kind === "entity"
+                    ? "/aggregates/new?kind=entity"
+                    : "/aggregates/new"
+                }
+              >
+                <Button type="primary">
+                  Создать {kind === "entity" ? "агрегат сущностей" : "агрегат"}
+                </Button>
               </Link>
             )}
             <Button onClick={() => setFilters({ ...store.filters })}>
@@ -123,7 +156,9 @@ export const AggregatesPage = observer(() => {
                     ? "Список недоступен"
                     : store.filters.q || store.filters.state
                       ? "По фильтрам ничего не найдено"
-                      : "Агрегатов пока нет"
+                      : kind === "entity"
+                        ? "Агрегатов сущностей пока нет"
+                        : "Агрегатов пока нет"
                 }
               />
             ),

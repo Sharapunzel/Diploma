@@ -152,6 +152,25 @@ def _rule() -> dict:
     }]}
 
 
+def _merged_path_rule() -> dict:
+    """Use each installed Tail line's own time for the event-time aggregate."""
+    return {"format_version": 1, "variants": [{
+        "key": "stage2", "priority": 1,
+        "when": {"kind": "prefix", "value": "20"},
+        "blocks": [
+            {"key": "columns", "kind": "columns", "candidates": [{
+                "delimiter": " ", "columns": ["date", "time", "label"],
+            }]},
+            {"key": "message", "kind": "map_ecs", "target": "message",
+             "source": {"ref": "columns.label"}, "required": True},
+            {"key": "event_time", "kind": "map_ecs", "target": "@timestamp",
+             "source": {"refs": ["columns.date", "columns.time"], "join": " "},
+             "transform": {"date_format": "%Y-%m-%d %H:%M:%S", "timezone": "UTC"},
+             "required": True},
+        ],
+    }]}
+
+
 def _event_codec(env: dict[str, str]) -> LocalEventIdCodec:
     secret = env.get("OIDC_STATE_SECRET")
     if not secret and env.get("OIDC_STATE_SECRET_FILE"):
@@ -267,9 +286,12 @@ def _archive_and_read_same_event(database: Database, env: dict[str, str],
 
 def run_installed_https_smoke(env: dict[str, str], project: str,
                               run: Path, *, production: bool, archive: bool = False,
-                              compose: list[str] | None = None, command=None) -> None:
+                              compose: list[str] | None = None, command=None,
+                              merged_path: bool = False) -> None:
     if archive and (production or compose is None or command is None):
         raise ValueError("Archive E2E requires the isolated managed development Compose")
+    if merged_path and not archive:
+        raise ValueError("Merged path requires the isolated archive profile")
     staged = _package(run)
     name = f"{project}-installed-https"
     # A test-local TCP relay preserves the public hostname in TLS and Host while
@@ -317,7 +339,8 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
         with database.session_factory() as session:
             created = ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).create_agent("installed HTTPS edge", "linux")
             agent_id = UUID(created["agent_id"])
-            normalizer = Normalizer(name=f"installed-rule-{uuid4()}", rule=_rule())
+            normalizer = Normalizer(name=f"installed-rule-{uuid4()}",
+                                    rule=_merged_path_rule() if merged_path else _rule())
             session.add(normalizer)
             session.commit()
             normalizer_id = normalizer.id
@@ -402,12 +425,18 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
                 raise RuntimeError("Installed agent lost sample ordinals or record order")
         print("Installed Tail sample preserved ordinals 0 and 1", flush=True)
         _run("docker", "exec", name, "sh", "-c",
-             "printf 'ok installed HTTPS Tail\\n' > /tmp/managed-agent.log")
+             (": > /tmp/managed-agent.log" if merged_path else
+              "printf 'ok installed HTTPS Tail\\n' > /tmp/managed-agent.log"))
         with database.session_factory() as session:
             source = ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).activate(
                 input_id, "installed HTTPS source", normalizer_id)
             source_id = source.id
         _wait("work topic", lambda: topic_ready(source_id))
+        if merged_path:
+            from stage2_merged_path_scenarios import run_stage2_merged_path
+            run_stage2_merged_path(database, env, run, compose, command,
+                                   name, agent_id, input_id, source_id)
+            return
 
         def durable() -> bool:
             with database.session_factory() as session:

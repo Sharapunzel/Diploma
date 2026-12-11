@@ -501,25 +501,48 @@ def test_event_time_snapshot_keeps_membership_after_release(context):
                 stamp, stamp + timedelta(minutes=1), 60, origin, None,
                 OperationBudget(30), preview=preview)
 
+        def entity_calculation(origin, *, preview=False):
+            session.rollback()
+            return snapshot_service.build(source_id,
+                {"features": [{"key": "n", "name": "Count", "op": "count"}]},
+                stamp, stamp + timedelta(minutes=1), 60, origin, None,
+                OperationBudget(30), preview=preview, entity_field="source.ip")
+
         modes = (("initial_history", False), ("online", False), ("preview", True))
         hot_calculations = {(origin, preview): calculation(origin, preview=preview)
                             for origin, preview in modes}
+        hot_entities = {(origin, preview): entity_calculation(origin, preview=preview)
+                        for origin, preview in modes}
+        for mode in modes:
+            groups = hot_entities[mode]["entities"]
+            memberships = hot_entities[mode]["entity_membership"]
+            assert len(groups) == 1 and groups[0]["event_count"] == 3
+            assert {row["event_id"] for row in memberships} == expected
+            assert {row["entity_key"] for row in memberships} == {groups[0]["entity_key"]}
         assert copy_all(archive, source_id) == 3
         mixed = snapshot()
         assert mixed == hot
         mixed_calculations = {(origin, preview): calculation(origin, preview=preview)
                               for origin, preview in modes}
+        mixed_entities = {(origin, preview): entity_calculation(origin, preview=preview)
+                          for origin, preview in modes}
         for mode in modes:
             assert mixed_calculations[mode]["values"] == hot_calculations[mode]["values"]
             assert mixed_calculations[mode]["manifest"] == hot_calculations[mode]["manifest"]
+            assert mixed_entities[mode]["entities"] == hot_entities[mode]["entities"]
+            assert mixed_entities[mode]["entity_membership"] == hot_entities[mode]["entity_membership"]
         assert archive.release_hot(source_id) == 3
         cold = snapshot()
         assert cold == hot
         cold_calculations = {(origin, preview): calculation(origin, preview=preview)
                              for origin, preview in modes}
+        cold_entities = {(origin, preview): entity_calculation(origin, preview=preview)
+                         for origin, preview in modes}
         for mode in modes:
             assert cold_calculations[mode]["values"] == hot_calculations[mode]["values"]
             assert cold_calculations[mode]["manifest"] == hot_calculations[mode]["manifest"]
+            assert cold_entities[mode]["entities"] == hot_entities[mode]["entities"]
+            assert cold_entities[mode]["entity_membership"] == hot_entities[mode]["entity_membership"]
     finally:
         session.close()
 

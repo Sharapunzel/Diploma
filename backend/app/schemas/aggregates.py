@@ -48,10 +48,19 @@ class ValidateRequest(Node):
     source_id: UUID
     aggregate_rule: AggregateRule
     schedule: ScheduleInput
+    kind: Literal["general", "entity"] = "general"
+    entity_field: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def valid_entity_field(self):
+        if (self.kind == "entity") != (self.entity_field is not None):
+            raise ValueError("entity_field_required_for_entity_kind")
+        return self
 
 
 class AggregatePreviewRequest(ValidateRequest):
     window_start_utc: AwareDatetime
+    entity_key: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     # Legacy forms are accepted by transport only for exact create replay.
     time_basis: Literal["event_time", "availability_at", "backend_processed_at_historical"] | None = None
 
@@ -142,6 +151,8 @@ class ExecutionDiagnostics(ExecutionPolicy, UTCResponse):
 
 
 class ValidationResult(UTCResponse):
+    kind: Literal["general", "entity"] = "general"
+    entity_field: str | None = None
     rule_hash: str
     anchor_utc: datetime
     duration_seconds: int
@@ -154,6 +165,7 @@ class NamedFeatureResult(FeatureResult):
 
 
 class PreviewResult(UTCResponse):
+    kind: Literal["general", "entity"] = "general"
     calculation_status: Literal["computed"] = "computed"
     calculation_reason: None = None
     execution: ExecutionDiagnostics
@@ -175,6 +187,34 @@ class PreviewResult(UTCResponse):
     origin: str = "preview"
     in_process: bool = True
     snapshot_metadata: dict = Field(default_factory=dict)
+
+
+class EntityPreviewEntry(Node):
+    entity_key: str
+    value_type: Literal["string", "number", "boolean"]
+    value_json: str
+    event_count: int
+
+
+class EntityPointPreview(Node):
+    entity_key: str
+    value_type: Literal["string", "number", "boolean"]
+    value_json: str
+    event_count: int
+    event_time_min: datetime | None
+    event_time_max: datetime | None
+    features: list[NamedFeatureResult]
+
+
+class EntityPreviewResult(PreviewResult):
+    kind: Literal["entity"]
+    entity_field: str
+    entity_total: int
+    entity_limit: int
+    entity_offset: int
+    entities: list[EntityPreviewEntry]
+    excluded_values: dict[str, int]
+    selected_entity: EntityPointPreview | None
 
 
 class AutoCleanupProtector(Node):
@@ -210,6 +250,8 @@ class AggregateCard(UTCResponse):
     last_execution: ExecutionDiagnostics | None
     id: UUID
     name: str
+    kind: Literal["general", "entity"] = "general"
+    entity_field: str | None = None
     source_id: UUID
     source_name: str
     source_type: str
@@ -299,6 +341,41 @@ class ComputedPointCard(PointIdentity):
         return self
 
 
+class EntityPointCard(ComputedPointCard):
+    entity_key: str
+    entity_field: str
+    value_type: Literal["string", "number", "boolean"]
+    value_json: str
+
+
+class EntitySeriesWindow(UTCResponse):
+    """One canonical window of the selected value, including explicit gaps."""
+
+    closure_id: UUID
+    point_id: UUID | None
+    aggregate_id: UUID
+    entity_key: str
+    window_index: int
+    start_utc: datetime
+    end_utc: datetime
+    origin: str
+    state: Literal["computed", "cleared", "absent", "uncomputed"]
+    calculation_reason: str | None
+    completeness: str | None
+    completeness_reason: str | None
+    cleared_at: datetime | None
+    clear_reason: str | None
+    point: EntityPointCard | None
+
+    @model_validator(mode="after")
+    def consistent_state(self):
+        if (self.state == "computed") != (self.point is not None):
+            raise ValueError("entity_series_point_state_mismatch")
+        if (self.state in {"computed", "cleared"}) != (self.point_id is not None):
+            raise ValueError("entity_series_point_identity_mismatch")
+        return self
+
+
 class UncomputedPointCard(PointIdentity):
     calculation_status: Literal["uncomputed"]
     calculation_reason: Literal["execution_budget_exceeded"]
@@ -375,7 +452,23 @@ class CleanupOperation(UTCResponse):
 
 
 class PointPage(Node):
-    items: list[PointCard]
+    items: list[EntityPointCard | PointCard]
+    total: int
+
+
+class EntitySeriesPage(Node):
+    items: list[EntitySeriesWindow]
+    total: int
+
+
+class EntityValueCard(Node):
+    entity_key: str
+    value_type: Literal["string", "number", "boolean"]
+    value_json: str
+
+
+class EntityValuePage(Node):
+    items: list[EntityValueCard]
     total: int
 
 

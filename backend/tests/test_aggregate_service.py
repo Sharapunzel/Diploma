@@ -590,7 +590,8 @@ def test_legacy_create_digest_survives_optional_operator_parameters(database, ca
     import json
     key = 'legacy-digest'
     card, body = create(database, catalog, source, key=key)
-    legacy = body.model_dump(mode='json', exclude={'auto_cleanup_enabled'})
+    legacy = body.model_dump(mode='json', exclude={'auto_cleanup_enabled',
+        'kind', 'entity_field', 'entity_key'})
     legacy['aggregate_rule']['features'] = [
         {name: getattr(f, name) for name in ('key', 'name', 'op', 'field', 'where', 'expr')}
         for f in body.aggregate_rule.features]

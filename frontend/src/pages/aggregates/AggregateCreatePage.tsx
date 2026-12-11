@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Button, Input, Radio, Spin, Switch } from "antd";
+import { Button, Input, Pagination, Radio, Select, Spin, Switch } from "antd";
 import { observer } from "mobx-react-lite";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { DraftStore } from "../../features/aggregates/DraftStore";
@@ -16,6 +16,7 @@ import { ConfirmationDialog } from "../../shared/ui/ConfirmationDialog";
 import { AggregateError } from "./AggregateError";
 import { CalendarTime } from "./CalendarTime";
 import { SourcePicker } from "./SourcePicker";
+import { EntityFieldPicker } from "./EntityFieldPicker";
 import { RuleExchange } from "./RuleExchange";
 import { RuleEditor } from "./RuleEditor";
 import { ResultView, Time } from "./ResultView";
@@ -25,12 +26,13 @@ import { AggregateNotice } from "./AggregateNotice";
 import styles from "./Aggregates.module.css";
 export const AggregateCreatePage = observer(() => {
   const [params] = useSearchParams(),
-    from = params.get("copy") || "";
+    from = params.get("copy") || "",
+    requestedKind = params.get("kind") === "entity" ? "entity" : "general";
   const navigate = useNavigate(),
     { api } = useStores();
   const { store, service, session } = useAggregateScope(
-    (service) => new DraftStore(service, from),
-    from,
+    (service) => new DraftStore(service, from, requestedKind),
+    `${from}|${requestedKind}`,
   );
   const resources = useMemo(() => new ResourcesApi(api), [api]);
   const { leaving, cancelLeave, confirmLeave } = useDraftGuard(store);
@@ -86,7 +88,11 @@ export const AggregateCreatePage = observer(() => {
       className={styles.page}
       key={`${session.version}|${session.data?.permissions.join("|")}|${from}`}
     >
-      <Link to="/aggregates">← К агрегатам</Link>
+      <Link
+        to={store.kind === "entity" ? "/aggregates/entities" : "/aggregates"}
+      >
+        ← К {store.kind === "entity" ? "агрегатам сущностей" : "агрегатам"}
+      </Link>
 
       {catalogError !== null && (
         <AggregateError
@@ -153,6 +159,16 @@ export const AggregateCreatePage = observer(() => {
                 required
                 onChange={(v) => store.setField("source", v)}
               />
+              {store.kind === "entity" && (
+                <EntityFieldPicker
+                  key={store.source}
+                  api={service}
+                  source={store.source}
+                  value={store.entityField}
+                  disabled={creating}
+                  onChange={(value) => store.setField("entityField", value)}
+                />
+              )}
               <div className={styles.field}>
                 <FieldLabel
                   required
@@ -413,7 +429,8 @@ export const AggregateCreatePage = observer(() => {
                   }
                   onClick={create}
                 >
-                  Создать агрегат
+                  Создать{" "}
+                  {store.kind === "entity" ? "агрегат сущностей" : "агрегат"}
                 </Button>
               )}
             </div>
@@ -427,11 +444,54 @@ export const AggregateCreatePage = observer(() => {
               </>
             )}
             {store.preview && (
-              <ResultView
-                result={store.preview}
-                zone={zone}
-                showBudget={false}
-              />
+              <>
+                {store.preview.kind === "entity" && (
+                  <div className={styles.stack}>
+                    <p>
+                      Найдено значений: {store.preview.entity_total}. Исключено
+                      по полю:{" "}
+                      {Object.entries(store.preview.excluded_values ?? {})
+                        .map(([reason, count]) => `${reason}: ${String(count)}`)
+                        .join(", ") || "0"}
+                      .
+                    </p>
+                    <Select
+                      aria-label="Значение сущности для предварительного просмотра"
+                      className={styles.fullWidth}
+                      value={store.selectedEntityKey || undefined}
+                      placeholder="Выберите значение сущности"
+                      disabled={store.busy}
+                      onChange={store.selectEntity}
+                      options={(store.preview.entities ?? []).map((item) => ({
+                        value: item.entity_key,
+                        label: `${item.value_json} · ${item.value_type} · ${String(item.event_count)} событий`,
+                      }))}
+                    />
+                    {store.preview.entity_total === 0 && (
+                      <p>
+                        В этом окне нет пригодных значений группировки. Точки
+                        сущностей не создаются.
+                      </p>
+                    )}
+                    {(store.preview.entity_total ?? 0) > 50 && (
+                      <Pagination
+                        current={store.entityOffset / 50 + 1}
+                        pageSize={50}
+                        total={store.preview.entity_total}
+                        showSizeChanger={false}
+                        onChange={(page) =>
+                          store.selectEntityPage((page - 1) * 50)
+                        }
+                      />
+                    )}
+                  </div>
+                )}
+                <ResultView
+                  result={store.preview}
+                  zone={zone}
+                  showBudget={false}
+                />
+              </>
             )}
             <BudgetView
               budget={budget}

@@ -11,6 +11,30 @@
   margin: 0 auto;
   overflow-wrap: anywhere;
 }
+.aggregateBreadcrumbs ol {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.aggregateBreadcrumbs li + li::before {
+  content: "/";
+  margin-right: 0.4rem;
+  opacity: 0.65;
+}
+.aggregateBreadcrumbs a {
+  color: inherit;
+  text-underline-offset: 0.25rem;
+}
+.aggregateBreadcrumbs [aria-current="page"] {
+  font-weight: 700;
+}
+.aggregateBreadcrumbs a:focus-visible {
+  outline: 2px solid #64f86a;
+  outline-offset: 3px;
+}
 .toolbar {
   display: flex;
   flex-wrap: wrap;

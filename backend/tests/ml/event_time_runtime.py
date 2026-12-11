@@ -41,9 +41,9 @@ def write(session, source, offset, at, count, kind):
     now = datetime.now(UTC)
     for number in range(count):
         identity = uuid4()
-        ecs = {"@timestamp": at.isoformat(), "event": {"category": [kind], "outcome": "failure"}}
-        if kind == "authentication":
-            ecs["user"] = {"name": "synthetic", "id": "smoke"}
+        ecs = {"@timestamp": at.isoformat(), "event": {"category": ["authentication" if kind == "entity" else kind], "outcome": "failure"}}
+        if kind in {"authentication", "entity"}:
+            ecs["user"] = {"name": ("alice" if number == 0 else "bob") if kind == "entity" else "synthetic", "id": "smoke"}
         else:
             ecs.update(http={"request": {"method": "GET"}}, network={"bytes": 10 + offset + number})
         record = ProcessedKafkaRecord(id=uuid4(), connection_id=source.connection_id,
@@ -81,7 +81,13 @@ def setup(database):
                 offset = write(session, source, offset, anchor + timedelta(seconds=index * 5), 1 + index % 3, kind)
             sources.append(str(source.id))
             offsets.append(offset)
-    return {"sources": sources, "offsets": offsets, "anchor": anchor.isoformat()}
+        entity_source = Source(id=uuid4(), name="entity " + str(uuid4()), connection_id=connection.id,
+            topic_name=str(uuid4()), is_enabled=True)
+        session.add(entity_source)
+        session.flush()
+        write(session, entity_source, 0, anchor + timedelta(seconds=1), 2, "entity")
+    return {"sources": sources, "offsets": offsets, "anchor": anchor.isoformat(),
+        "entity_source": str(entity_source.id)}
 
 
 def browser_auto_facts(database, payload):

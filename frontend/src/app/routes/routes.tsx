@@ -257,6 +257,14 @@ export function AppRoutes() {
             }
           />
           <Route
+            path="/aggregates/entities"
+            element={
+              <Protected permission="aggregates.read">
+                <AggregatesPage />
+              </Protected>
+            }
+          />
+          <Route
             path="/aggregates/new"
             element={
               <Protected permission="aggregates.write">

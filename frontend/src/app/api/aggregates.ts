@@ -18,10 +18,18 @@ export type AggregateInput = {
   source_id: string;
   schedule: Schedule;
   aggregate_rule: JsonObject;
+  kind?: "general" | "entity";
+  entity_field?: string | null;
 };
 export type PreviewInput = AggregateInput & {
   window_start_utc: string;
   time_basis: string;
+  entity_key?: string;
+};
+export type EntityValue = {
+  entity_key: string;
+  value_type: "string" | "number" | "boolean";
+  value_json: string;
 };
 export type TimeBasis =
   | "event_time"
@@ -127,10 +135,27 @@ export type Preview = {
   origin: "preview";
   in_process: boolean;
   snapshot_metadata: JsonObject;
+  kind?: "general" | "entity";
+  entity_field?: string;
+  entity_total?: number;
+  entity_limit?: number;
+  entity_offset?: number;
+  entities?: (EntityValue & { event_count: Json })[];
+  excluded_values?: Record<string, Json>;
+  selected_entity?:
+    | (EntityValue & {
+        event_count: Json;
+        event_time_min: string | null;
+        event_time_max: string | null;
+        features: FeatureValue[];
+      })
+    | null;
 };
 export type Aggregate = {
   id: string;
   name: string;
+  kind: "general" | "entity";
+  entity_field: string | null;
   source_id: string;
   source_name: string;
   source_type: string;
@@ -216,6 +241,7 @@ export type ComputedPoint = Omit<
   | "origin"
   | "in_process"
   | "execution"
+  | "kind"
 > & {
   execution: ExecutionDiagnostics | null;
   id: string;
@@ -228,6 +254,10 @@ export type ComputedPoint = Omit<
   window_index: Json;
   payload_state: "present" | "cleared";
   evidence_refs: JsonObject;
+  entity_key?: string;
+  entity_field?: string;
+  value_type?: "string" | "number" | "boolean";
+  value_json?: string;
 };
 export type UncomputedPoint = Omit<
   ComputedPoint,
@@ -260,6 +290,23 @@ export type UncomputedPoint = Omit<
   payload_state: "present";
 };
 export type Point = ComputedPoint | UncomputedPoint;
+export type EntitySeriesWindow = {
+  closure_id: string;
+  point_id: string | null;
+  aggregate_id: string;
+  entity_key: string;
+  window_index: Json;
+  start_utc: string;
+  end_utc: string;
+  origin: "initial_history" | "online";
+  state: "computed" | "cleared" | "absent" | "uncomputed";
+  calculation_reason: string | null;
+  completeness: string | null;
+  completeness_reason: string | null;
+  cleared_at: string | null;
+  clear_reason: string | null;
+  point: ComputedPoint | null;
+};
 export type AggregateAction = "pause" | "unpause" | "cleanup" | "cleanup_retry";
 export type AggregateCommandReceipt = {
   operation_id: string;
@@ -515,6 +562,15 @@ function features(value: unknown, nullable = false) {
 }
 function card(value: unknown): Aggregate {
   const v = record(value);
+  if (v.kind === undefined) v.kind = "general";
+  if (v.entity_field === undefined) v.entity_field = null;
+  if (
+    !["general", "entity"].includes(String(v.kind)) ||
+    (v.kind === "general"
+      ? v.entity_field !== null
+      : typeof v.entity_field !== "string" || !v.entity_field)
+  )
+    invalid();
   for (const key of [
     "id",
     "name",
@@ -719,7 +775,47 @@ function preview(value: unknown): Preview {
   snapshot(v);
   if (!count(v.observed_rows)) invalid();
   executionPolicy(record(v.budget).execution_policy);
+  if (v.kind === "entity") {
+    if (
+      typeof v.entity_field !== "string" ||
+      !v.entity_field ||
+      !count(v.entity_total) ||
+      !count(v.entity_offset) ||
+      !count(v.entity_limit) ||
+      !Array.isArray(v.entities) ||
+      v.entities.length > Number(exactNumeric(v.entity_limit))
+    )
+      invalid();
+    v.entities.forEach((item) => {
+      entityValue(item);
+      if (!count(record(item).event_count)) invalid();
+    });
+    const excluded = record(v.excluded_values);
+    if (!Object.values(excluded).every(count)) invalid();
+    if (v.selected_entity !== null) {
+      entityValue(v.selected_entity);
+      const selected = record(v.selected_entity);
+      if (
+        !count(selected.event_count) ||
+        !instant(selected.event_time_min, true) ||
+        !instant(selected.event_time_max, true)
+      )
+        invalid();
+      features(selected.features);
+    }
+  } else if (v.kind !== undefined && v.kind !== "general") invalid();
   return v as unknown as Preview;
+}
+function entityValue(value: unknown): EntityValue {
+  const v = record(value);
+  if (
+    typeof v.entity_key !== "string" ||
+    !/^[0-9a-f]{64}$/.test(v.entity_key) ||
+    !["string", "number", "boolean"].includes(String(v.value_type)) ||
+    typeof v.value_json !== "string"
+  )
+    invalid();
+  return v as unknown as EntityValue;
 }
 function point(value: unknown): Point {
   const v = record(value);
@@ -795,12 +891,61 @@ function point(value: unknown): Point {
   )
     invalid();
   if (!instant(v.close_not_before_at, true)) invalid();
+  if (v.entity_key !== undefined) {
+    entityValue(v);
+    if (typeof v.entity_field !== "string" || !v.entity_field || uncomputed)
+      invalid();
+  }
   if (
     v.execution !== null &&
     String((v.execution as JsonObject).window_index) !== String(v.window_index)
   )
     invalid();
   return v as unknown as Point;
+}
+function entitySeriesWindow(value: unknown): EntitySeriesWindow {
+  const v = record(value);
+  if (
+    !uuid(v.closure_id) ||
+    !uuid(v.aggregate_id) ||
+    !uuid(v.point_id, true) ||
+    !/^[0-9a-f]{64}$/.test(String(v.entity_key)) ||
+    !count(v.window_index) ||
+    !instant(v.start_utc) ||
+    !instant(v.end_utc) ||
+    !["initial_history", "online"].includes(String(v.origin)) ||
+    !["computed", "cleared", "absent", "uncomputed"].includes(
+      String(v.state),
+    ) ||
+    !instant(v.cleared_at, true) ||
+    !(
+      v.calculation_reason === null || typeof v.calculation_reason === "string"
+    ) ||
+    !(v.completeness === null || typeof v.completeness === "string") ||
+    !(
+      v.completeness_reason === null ||
+      typeof v.completeness_reason === "string"
+    ) ||
+    !(v.clear_reason === null || typeof v.clear_reason === "string")
+  )
+    invalid();
+  if (
+    (v.state === "computed" || v.state === "cleared") !==
+    (v.point_id !== null)
+  )
+    invalid();
+  if ((v.state === "computed") !== (v.point !== null)) invalid();
+  if (v.point !== null) {
+    const saved = point(v.point);
+    if (
+      saved.calculation_status !== "computed" ||
+      saved.id !== v.point_id ||
+      saved.entity_key !== v.entity_key ||
+      saved.aggregate_id !== v.aggregate_id
+    )
+      invalid();
+  }
+  return v as unknown as EntitySeriesWindow;
 }
 function commandReceipt(value: unknown): AggregateCommandReceipt {
   const v = record(value);
@@ -910,7 +1055,12 @@ export class AggregatesApi {
   list(
     offset = 0,
     signal?: AbortSignal,
-    filters: { limit?: number; q?: string; state?: "active" | "archived" } = {},
+    filters: {
+      limit?: number;
+      q?: string;
+      state?: "active" | "archived";
+      kind?: "general" | "entity";
+    } = {},
   ) {
     const query = new URLSearchParams({
       limit: String(filters.limit ?? 50),
@@ -918,6 +1068,7 @@ export class AggregatesApi {
     });
     if (filters.q?.trim()) query.set("q", filters.q.trim());
     if (filters.state) query.set("state", filters.state);
+    if (filters.kind) query.set("kind", filters.kind);
     return this.request(`?${query}`, (v) => page(v, card), signal);
   }
   card(id: string, signal?: AbortSignal) {
@@ -931,15 +1082,65 @@ export class AggregatesApi {
       signal,
     );
   }
-  points(id: string, offset = 0, signal?: AbortSignal, limit = 50) {
+  points(
+    id: string,
+    offset = 0,
+    signal?: AbortSignal,
+    limit = 50,
+    entityKey?: string,
+  ) {
+    const query = new URLSearchParams({
+      limit: String(limit),
+      offset: String(offset),
+    });
+    if (entityKey) query.set("entity_key", entityKey);
     return this.request(
-      `/${encodeURIComponent(id)}/points?limit=${limit}&offset=${offset}`,
+      `/${encodeURIComponent(id)}/points?${query}`,
       (v) =>
         page(v, (item) => {
           const result = point(item);
           if (result.aggregate_id.toLowerCase() !== id.toLowerCase()) invalid();
           return result;
         }),
+      signal,
+    );
+  }
+  entitySeries(
+    id: string,
+    entityKey: string,
+    offset = 0,
+    signal?: AbortSignal,
+    limit = 50,
+  ) {
+    const query = new URLSearchParams({
+      limit: String(limit),
+      offset: String(offset),
+      entity_key: entityKey,
+    });
+    return this.request(
+      `/${encodeURIComponent(id)}/points?${query}`,
+      (value) =>
+        page(value, (item) => {
+          const window = entitySeriesWindow(item);
+          if (
+            window.aggregate_id.toLowerCase() !== id.toLowerCase() ||
+            window.entity_key !== entityKey
+          )
+            invalid();
+          return window;
+        }),
+      signal,
+    );
+  }
+  entities(id: string, q = "", offset = 0, signal?: AbortSignal, limit = 50) {
+    const query = new URLSearchParams({
+      q,
+      offset: String(offset),
+      limit: String(limit),
+    });
+    return this.request(
+      `/${encodeURIComponent(id)}/entities?${query}`,
+      (v) => page(v, entityValue),
       signal,
     );
   }
@@ -1093,7 +1294,12 @@ export class AggregatesApi {
       "POST",
     );
   }
-  async preview(body: PreviewInput, signal?: AbortSignal) {
+  async preview(
+    body: PreviewInput,
+    signal?: AbortSignal,
+    entityLimit = 50,
+    entityOffset = 0,
+  ) {
     const duration = body.schedule?.duration_seconds;
     const executionSeconds =
       Number.isSafeInteger(duration) && duration >= 1 && duration <= 604800
@@ -1115,7 +1321,7 @@ export class AggregatesApi {
     );
     try {
       return await this.request(
-        "/preview",
+        `/preview?entity_limit=${entityLimit}&entity_offset=${entityOffset}`,
         preview,
         controller.signal,
         body,
@@ -1181,9 +1387,14 @@ export class AggregatesApi {
       action === "delete" ? "DELETE" : "POST",
     );
   }
-  historical(id: string, start: string, signal?: AbortSignal) {
+  historical(
+    id: string,
+    start: string,
+    signal?: AbortSignal,
+    entityKey?: string,
+  ) {
     return this.request(
-      `/${encodeURIComponent(id)}/historical-points`,
+      `/${encodeURIComponent(id)}/historical-points${entityKey ? `?entity_key=${encodeURIComponent(entityKey)}` : ""}`,
       (value) => {
         const result = point(value);
         if (result.aggregate_id.toLowerCase() !== id.toLowerCase()) invalid();
@@ -1194,10 +1405,10 @@ export class AggregatesApi {
       "POST",
     );
   }
-  pointAt(id: string, index: string, signal?: AbortSignal) {
+  pointAt(id: string, index: string, signal?: AbortSignal, entityKey?: string) {
     if (!/^-?[0-9]+$/.test(index)) throw new Error("Некорректный индекс окна.");
     return this.request(
-      `/${encodeURIComponent(id)}/points/by-index/${encodeURIComponent(index)}`,
+      `/${encodeURIComponent(id)}/points/by-index/${encodeURIComponent(index)}${entityKey ? `?entity_key=${encodeURIComponent(entityKey)}` : ""}`,
       (value) => {
         const result = point(value);
         if (

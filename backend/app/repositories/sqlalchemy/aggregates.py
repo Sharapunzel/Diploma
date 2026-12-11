@@ -12,7 +12,10 @@ from ...aggregation.event_time import EventTimeBudgetError
 from ...aggregation.rules import Limits
 from ...models import (
     Aggregate,
+    AggregateClosure,
+    AggregateEntity,
     AggregateSchedule,
+    EntityAggregatePoint,
     EventArchiveEvent,
     HistoricalAggregatePoint,
     ParsedLog,
@@ -158,8 +161,8 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
     def refresh(self, aggregate):
         self.session.refresh(aggregate)
 
-    def list(self, limit, offset, q=None, state=None):
-        query = select(Aggregate).where(Aggregate.state != "deleted")
+    def list(self, limit, offset, q=None, state=None, kind="general"):
+        query = select(Aggregate).where(Aggregate.state != "deleted", Aggregate.kind == kind)
         if state is not None:
             query = query.where(Aggregate.state == state)
         if q:
@@ -169,6 +172,8 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
         return list(self.session.scalars(query.order_by(Aggregate.created_at.desc(), Aggregate.id.desc()).limit(limit).offset(offset))), total
 
     def points(self, aggregate, limit, offset):
+        if aggregate.kind == "entity":
+            raise ValueError("entity_key_required")
         # Fetch at most offset+limit from each stream, then merge by the same
         # stable ordering. This avoids loading the full history into memory.
         working = select(WorkingWindowPoint).where(WorkingWindowPoint.schedule_id == aggregate.schedule_id)
@@ -178,6 +183,37 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
         items += self._point_rows(historical.order_by(HistoricalAggregatePoint.start_utc.desc(), HistoricalAggregatePoint.id).limit(offset + limit), HistoricalAggregatePoint)
         items.sort(key=lambda p: (-p.start_utc.timestamp(), str(p.id)))
         return items[offset:offset + limit], total
+
+    def entity_values(self, aggregate_id, q, limit, offset):
+        query = select(AggregateEntity).where(AggregateEntity.aggregate_id == aggregate_id)
+        if q:
+            literal = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            query = query.where(AggregateEntity.value_json.ilike(f"%{literal}%", escape="\\"))
+        total = self.session.scalar(select(func.count()).select_from(query.subquery()))
+        items = list(self.session.scalars(query.order_by(AggregateEntity.value_json,
+            AggregateEntity.entity_key).limit(limit).offset(offset)))
+        return items, total
+
+    def entity_windows(self, aggregate_id, entity_key, limit, offset):
+        # Page canonical windows, including gaps and cleared payloads. The join
+        # reads at most one point of the selected value per window.
+        base = select(AggregateClosure).where(AggregateClosure.aggregate_id == aggregate_id,
+            AggregateClosure.window_index.is_not(None))
+        total = self.session.scalar(select(func.count()).select_from(base.subquery()))
+        rows = self.session.execute(base.outerjoin(EntityAggregatePoint,
+            (EntityAggregatePoint.closure_id == AggregateClosure.origin_point_id) &
+            (EntityAggregatePoint.entity_key == entity_key)).add_columns(EntityAggregatePoint)
+            .order_by(AggregateClosure.window_index.desc(), AggregateClosure.origin_point_id)
+            .limit(limit).offset(offset)).all()
+        return rows, total
+
+    def entity_point_at(self, closure_id, entity_key):
+        return self.session.scalar(select(EntityAggregatePoint).where(
+            EntityAggregatePoint.closure_id == closure_id,
+            EntityAggregatePoint.entity_key == entity_key))
+
+    def entity_point_by_id(self, point_id):
+        return self.session.get(EntityAggregatePoint, point_id)
 
     def _point_rows(self, query, model):
         # Preserve ORM snapshots, but transport ECS bounds in technical UTC:

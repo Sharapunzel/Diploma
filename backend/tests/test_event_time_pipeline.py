@@ -1,9 +1,11 @@
 """Real PostgreSQL event snapshots, finality, late scans and physical cleanup."""
 
+import json
 import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from uuid import UUID, uuid4
 
 import pytest
@@ -11,6 +13,7 @@ from event_time_fixtures import delete_aggregate
 from sqlalchemy import delete, func, select
 
 from app.aggregate_composition import build_aggregate_service
+from app.aggregation.entities import entity_key
 from app.core.errors import DomainError
 from app.db import Database
 from app.ecs import PackagedEcsCatalog
@@ -21,6 +24,8 @@ from app.models import (
     AggregateMembership,
     AggregateSnapshot,
     AvailabilityMarker,
+    EntityAggregateMembership,
+    EntityAggregatePoint,
     KafkaConnection,
     ParsedLog,
     ProcessedKafkaRecord,
@@ -65,7 +70,7 @@ def context():
 
 
 def write_event(context, timestamp, *, offset=0, diagnostics=None, value=2**60 + 1, event_id=None,
-                generation="event-time-generation", partition=0):
+                generation="event-time-generation", partition=0, ecs=None):
     database, _, source_id, connection_id = context
     now = datetime.now(UTC)
     event_id = event_id or uuid4()
@@ -78,7 +83,8 @@ def write_event(context, timestamp, *, offset=0, diagnostics=None, value=2**60 +
             normalizer_version=1, normalizer_name="test", source_name="test", connection_name="test",
             kafka_topic=str(source_id), kafka_partition=partition, kafka_offset=offset,
             deduplication_key=str(event_id), fluent_bit_collected_at=now, backend_received_at=now,
-            backend_processed_at=now, raw="synthetic", ecs_data={"@timestamp": timestamp, "network": {"bytes": value}},
+            backend_processed_at=now, raw="synthetic", ecs_data={"@timestamp": timestamp,
+                "network": {"bytes": value}, **(ecs or {})},
             normalization_status="complete", normalization_diagnostics=diagnostics or [])
         assert SqlAlchemyProcessingRepository(session).store_event(record, event)
     return event_id
@@ -116,6 +122,322 @@ def archive(context, anchor):
     card, _ = create(context, anchor, 10)
     turns(context, card.id, 60)
     return card, events
+
+
+def test_entity_preview_and_closed_group_points_share_typed_membership(context):
+    database, catalog, source_id, _ = context
+    anchor = (datetime.now(UTC) - timedelta(seconds=40)).replace(microsecond=0)
+    first = write_event(context, (anchor + timedelta(seconds=1)).isoformat(),
+        offset=1, value=1, ecs={"user": {"name": "alice"}})
+    second = write_event(context, (anchor + timedelta(seconds=2)).isoformat(),
+        offset=2, value=3, ecs={"user": {"name": "alice"}})
+    write_event(context, (anchor + timedelta(seconds=3)).isoformat(),
+        offset=3, value=5, ecs={"user": {"name": "bob"}})
+    write_event(context, (anchor + timedelta(seconds=4)).isoformat(),
+        offset=4, value=0, ecs={"user": {"name": "filtered"}})
+    write_event(context, (anchor + timedelta(seconds=5)).isoformat(),
+        offset=5, value=7, ecs={"user": {"name": ["array"]}})
+    write_event(context, (anchor + timedelta(seconds=6)).isoformat(),
+        offset=6, value=7)
+    rule = {"where": {"op": "gt", "field": "network.bytes", "value": 0},
+        "features": [{"key": "n", "name": "Count", "op": "count"},
+            {"key": "high", "name": "High", "op": "count", "where": {
+                "op": "gt", "field": "network.bytes", "value": 2}}]}
+    body = AggregatePreviewRequest(source_id=source_id, kind="entity", entity_field="user.name",
+        aggregate_rule=rule, schedule={"boundary": anchor, "timezone": "UTC",
+            "duration_seconds": 10}, window_start_utc=anchor, time_basis="event_time")
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        checked = api.validate(body)
+        preview = api.preview(body)
+        assert preview.entity_total == 2
+        assert {item.value_json for item in preview.entities} == {'"alice"', '"bob"'}
+        alice = next(item for item in preview.entities if item.value_json == '"alice"')
+        selected = api.preview(body.model_copy(update={"entity_key": alice.entity_key}))
+        assert selected.selected_entity.event_count == 2
+        assert [f.value for f in selected.selected_entity.features] == [2, 1]
+        assert selected.excluded_values.get("array") == 1
+        assert selected.excluded_values.get("missing") == 1
+        create_body = CreateAggregateRequest(**body.model_dump(), name="Entities",
+            rule_hash=checked.rule_hash)
+        card = api.create(create_body, UUID(int=1), str(uuid4()))
+    turns(context, card.id, 12)
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        values = api.entities(card.id, "", 50, 0)
+        assert values["total"] == 2
+        series = api.points(card.id, 50, 0, alice.entity_key)
+        assert sum(item.state == "computed" for item in series["items"]) == 1
+        point = api.point_at(card.id, 0, alice.entity_key)
+        assert point.event_count == 2
+        assert [f.value for f in point.features] == [2, 1]
+        saved = session.get(EntityAggregatePoint, point.id)
+        member_ids = set(session.scalars(select(EntityAggregateMembership.event_id).where(
+            EntityAggregateMembership.closure_id == saved.closure_id,
+            EntityAggregateMembership.entity_key == alice.entity_key)))
+        assert member_ids == {first, second}
+
+
+def test_entity_cleanup_counts_windows_and_clears_all_groups_together(context):
+    database, catalog, source_id, _ = context
+    anchor = (datetime.now(UTC) - timedelta(seconds=50)).replace(microsecond=0)
+    for offset, (second, name) in enumerate(((1, "alice"), (2, "bob"),
+                                              (11, "alice"), (12, "bob"),
+                                              (13, "charlie")), 1):
+        write_event(context, (anchor + timedelta(seconds=second)).isoformat(),
+            offset=offset, value=offset, ecs={"user": {"name": name}})
+    body = AggregatePreviewRequest(source_id=source_id, kind="entity", entity_field="user.name",
+        aggregate_rule={"features": [{"key": "n", "name": "Count", "op": "count"}]},
+        schedule={"boundary": anchor, "timezone": "UTC", "duration_seconds": 10},
+        window_start_utc=anchor, time_basis="event_time")
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        digest = api.validate(body).rule_hash
+        preview = api.preview(body)
+        alice = next(value.entity_key for value in preview.entities if value.value_json == '"alice"')
+        bob = next(value.entity_key for value in preview.entities if value.value_json == '"bob"')
+        charlie = entity_key(source_id, "user.name", "string", '"charlie"')
+        card = api.create(CreateAggregateRequest(**body.model_dump(), name="Cleanup groups",
+            rule_hash=digest), UUID(int=1), str(uuid4()))
+    turns(context, card.id, 20)
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        assert sum(item.state == "computed" for item in api.points(card.id, 50, 0, alice)["items"]) == 2
+        assert sum(item.state == "computed" for item in api.points(card.id, 50, 0, bob)["items"]) == 2
+        plan = api.cleanup_preview(card.id, 1)
+        assert plan.can_cleanup
+        receipt = api.aggregate_command(card.id, UUID(int=1), "entity-cleanup", "cleanup", 1)
+    turns(context, card.id, 12)
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        assert api.cleanup_operation(card.id, receipt.cleanup_operation_id).status == "succeeded"
+        charlie_series = api.points(card.id, 1, 0, charlie)
+        assert charlie_series["total"] >= 2 and len(charlie_series["items"]) == 1
+        assert charlie_series["items"][0].state == "computed"
+        charlie_tail = api.points(card.id, 1, 1, charlie)["items"][0]
+        assert charlie_tail.window_index == 0 and charlie_tail.state == "absent"
+        with pytest.raises(DomainError) as absent:
+            api.point_at(card.id, 0, charlie)
+        assert absent.value.code == "entity_absent_in_window" and absent.value.status_code == 404
+        for key in (alice, bob):
+            series = api.points(card.id, 50, 0, key)
+            assert [item.state for item in series["items"]].count("cleared") == 1
+            assert [item.state for item in series["items"]].count("computed") == 1
+            assert api.point_at(card.id, 1, key).event_count == 1
+            cleared = next(item for item in series["items"] if item.state == "cleared")
+            assert cleared.point_id is not None and cleared.point is None
+            with pytest.raises(DomainError) as error:
+                api.point_at(card.id, 0, key)
+            assert error.value.code == "aggregate_point_cleared"
+            assert error.value.details["point_id"] == str(cleared.point_id)
+            with pytest.raises(DomainError) as by_uuid:
+                api.point_by_id(card.id, cleared.point_id)
+            assert by_uuid.value.details["point_id"] == str(cleared.point_id)
+        rows = list(session.scalars(select(EntityAggregatePoint).where(
+            EntityAggregatePoint.aggregate_id == card.id,
+            EntityAggregatePoint.window_index == 0)))
+        assert len(rows) == 2 and all(row.features is None for row in rows)
+
+
+def test_entity_http_routes_filter_before_pagination_and_require_exact_key(context):
+    from fastapi.testclient import TestClient
+
+    from app.config import Settings
+    from app.core.security import hash_password
+    from app.detection.contracts import DetectionError
+    from app.detector_composition import build_detector_service
+    from app.main import create_app
+    from app.models import User
+
+    database, catalog, source_id, _ = context
+    anchor = (datetime.now(UTC) - timedelta(seconds=30)).replace(microsecond=0)
+    write_event(context, (anchor + timedelta(seconds=1)).isoformat(),
+        value=1, ecs={"user": {"name": "alice"}})
+    write_event(context, (anchor + timedelta(seconds=2)).isoformat(),
+        offset=1, value=2, ecs={"user": {"name": "bob"}})
+    body = AggregatePreviewRequest(source_id=source_id, kind="entity", entity_field="user.name",
+        aggregate_rule={"features": [{"key": "n", "name": "Count", "op": "count"}]},
+        schedule={"boundary": anchor, "timezone": "UTC", "duration_seconds": 10},
+        window_start_utc=anchor, time_basis="event_time")
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        digest = api.validate(body).rule_hash
+        card = api.create(CreateAggregateRequest(**body.model_dump(), name="HTTP entity",
+            rule_hash=digest), UUID(int=1), str(uuid4()))
+        with pytest.raises(DetectionError, match="detector_kind_mismatch"):
+            build_detector_service(session, catalog).create(card.id, UUID(int=1), "Wrong kind")
+    from app.services.implementations.aggregate_worker import AggregateWorker
+
+    worker = AggregateWorker(database.session_factory, build_aggregate_service, catalog, Event())
+    for _ in range(12):
+        worker._advance(card.id)
+    with database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(EntityAggregatePoint).where(
+            EntityAggregatePoint.aggregate_id == card.id,
+            EntityAggregatePoint.window_index == 0)) == 2
+    username = "entity-admin-" + uuid4().hex
+    with database.session_factory.begin() as session:
+        session.add(User(username=username, display_name=username,
+            password_hash=hash_password("synthetic-password"),
+            role_id=UUID("00000000-0000-4000-8000-000000000001")))
+    app = create_app(Settings(environment="test", database_url=os.environ["TEST_DATABASE_URL"]),
+        database=database, ecs_catalog=catalog, start_consumers=False)
+    base = f"/api/v1/aggregates/{card.id}"
+    with TestClient(app) as client:
+        assert client.get(base + "/entities").status_code == 401
+        assert client.post("/api/v1/auth/local/login", json={"username": username,
+            "password": "synthetic-password"}).status_code == 200
+        csrf = {"X-CSRF-Token": client.get("/api/v1/auth/session").json()["csrf_token"]}
+        assert client.get("/api/v1/aggregates?limit=1").json()["total"] == 0
+        listing = client.get("/api/v1/aggregates?kind=entity&limit=1").json()
+        assert listing["total"] == 1 and listing["items"][0]["id"] == str(card.id)
+        value_page = client.get(base + "/entities?limit=1").json()
+        assert value_page["total"] == 2
+        keys = [value_page["items"][0]["entity_key"],
+            client.get(base + "/entities?limit=1&offset=1").json()["items"][0]["entity_key"]]
+        assert len(set(keys)) == 2
+        assert client.get(base + "/points").status_code == 422
+        assert client.get(base + "/points/by-index/0").status_code == 422
+        assert client.post(base + "/historical-points", json={
+            "window_start_utc": anchor.isoformat()}, headers=csrf).status_code == 422
+        point_ids = set()
+        for key in keys:
+            series = client.get(base + "/points", params={"entity_key": key}).json()
+            assert series["total"] >= 1
+            point = next(item["point"] for item in series["items"] if item["state"] == "computed")
+            assert point["entity_key"] == key
+            point_ids.add(point["id"])
+            assert client.get(base + f"/points/{point['id']}").json()["id"] == point["id"]
+            assert client.get(base + "/points/by-index/0", params={"entity_key": key}).json()["id"] == point["id"]
+            assert client.post(base + "/historical-points", json={
+                "window_start_utc": anchor.isoformat()}, headers=csrf,
+                params={"entity_key": key}).json()["id"] == point["id"]
+        assert len(point_ids) == 2
+        assert client.get(base + "/copy").json()["entity_field"] == "user.name"
+        with database.session_factory() as session:
+            build_aggregate_service(session, catalog).aggregate_command(
+                card.id, UUID(int=1), "http-entity-cleanup", "cleanup", 0)
+        turns(context, card.id, 12)
+        for key in keys:
+            cleared = next(row for row in client.get(base + "/points",
+                params={"entity_key": key}).json()["items"] if row["state"] == "cleared")
+            response = client.get(base + "/points/by-index/0", params={"entity_key": key})
+            assert response.status_code == 410 and response.json()["details"]["point_id"] == cleared["point_id"]
+            response = client.get(base + f"/points/{cleared['point_id']}")
+            assert response.status_code == 410 and response.json()["details"]["point_id"] == cleared["point_id"]
+        assert client.post("/api/v1/auth/logout", headers=csrf).status_code == 200
+
+
+def test_entity_publish_failure_rolls_back_whole_group_set(context, monkeypatch):
+    database, catalog, source_id, _ = context
+    anchor = (datetime.now(UTC) - timedelta(seconds=30)).replace(microsecond=0)
+    for offset, name in enumerate(("alice", "bob"), 1):
+        write_event(context, (anchor + timedelta(seconds=offset)).isoformat(),
+            offset=offset, value=offset, ecs={"user": {"name": name}})
+    body = AggregatePreviewRequest(source_id=source_id, kind="entity", entity_field="user.name",
+        aggregate_rule={"features": [{"key": "n", "name": "Count", "op": "count"}]},
+        schedule={"boundary": anchor, "timezone": "UTC", "duration_seconds": 10},
+        window_start_utc=anchor, time_basis="event_time")
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        digest = api.validate(body).rule_hash
+        card = api.create(CreateAggregateRequest(**body.model_dump(), name="Atomic groups",
+            rule_hash=digest), UUID(int=1), str(uuid4()))
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        original = api.repository.add_entity_points
+
+        def fail_after_all_groups(*args):
+            original(*args)
+            raise RuntimeError("crash before entity commit")
+
+        monkeypatch.setattr(api.repository, "add_entity_points", fail_after_all_groups)
+        with pytest.raises(RuntimeError, match="crash before entity commit"):
+            for _ in range(8):
+                api.advance(card.id)
+    with database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(EntityAggregatePoint).where(
+            EntityAggregatePoint.aggregate_id == card.id)) == 0
+        assert session.scalar(select(func.count()).select_from(AggregateClosure).where(
+            AggregateClosure.aggregate_id == card.id)) == 0
+    turns(context, card.id, 12)
+    with database.session_factory() as session:
+        rows = list(session.scalars(select(EntityAggregatePoint).where(
+            EntityAggregatePoint.aggregate_id == card.id,
+            EntityAggregatePoint.window_index == 0)))
+        assert len(rows) == 2 and len({row.entity_key for row in rows}) == 2
+
+
+def test_entity_scalar_types_and_two_aggregates_keep_distinct_points(context):
+    database, catalog, source_id, _ = context
+    anchor = (datetime.now(UTC) - timedelta(seconds=30)).replace(microsecond=0)
+    for offset, value in enumerate(("1", 1, True), 1):
+        write_event(context, (anchor + timedelta(seconds=offset)).isoformat(),
+            offset=offset, value=offset, ecs={"user": {"name": value}})
+    body = AggregatePreviewRequest(source_id=source_id, kind="entity", entity_field="user.name",
+        aggregate_rule={"features": [{"key": "n", "name": "Count", "op": "count"}]},
+        schedule={"boundary": anchor, "timezone": "UTC", "duration_seconds": 10},
+        window_start_utc=anchor, time_basis="event_time")
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        digest = api.validate(body).rule_hash
+        preview = api.preview(body)
+        assert preview.entity_total == 3
+        assert {value.value_type for value in preview.entities} == {"string", "number", "boolean"}
+        keys = {value.entity_key for value in preview.entities}
+        assert len(keys) == 3
+        preview_page = api.preview(body, 1, 2)
+        assert preview_page.entity_total == 3
+        assert len(preview_page.entities) == 1
+        assert preview_page.entities[0].entity_key in keys
+        cards = [api.create(CreateAggregateRequest(**body.model_dump(), name=name,
+            rule_hash=digest), UUID(int=1), str(uuid4())) for name in ("First", "Second")]
+    for card in cards:
+        turns(context, card.id, 12)
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        point_ids = []
+        for card in cards:
+            values = api.entities(card.id, "", 50, 0)
+            assert {row["entity_key"] for row in values["items"]} == keys
+            paged_keys = {api.entities(card.id, "", 1, offset)["items"][0]["entity_key"]
+                for offset in range(3)}
+            assert paged_keys == keys
+            current = {next(item.point.id for item in api.points(card.id, 50, 0, key)["items"]
+                if item.state == "computed") for key in keys}
+            assert len(current) == 3
+            point_ids.append(current)
+        assert point_ids[0].isdisjoint(point_ids[1])
+
+
+def test_entity_long_values_close_without_btree_limit_or_truncation(context):
+    database, catalog, source_id, _ = context
+    anchor = (datetime.now(UTC) - timedelta(seconds=30)).replace(microsecond=0)
+    values = ("x" * 8192 + "-alpha", "x" * 8192 + "-bravo")
+    for offset, value in enumerate(values, 1):
+        write_event(context, (anchor + timedelta(seconds=offset)).isoformat(),
+            offset=offset, ecs={"user": {"name": value}})
+    body = AggregatePreviewRequest(source_id=source_id, kind="entity", entity_field="user.name",
+        aggregate_rule={"features": [{"key": "n", "name": "Count", "op": "count"}]},
+        schedule={"boundary": anchor, "timezone": "UTC", "duration_seconds": 10},
+        window_start_utc=anchor, time_basis="event_time")
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        digest = api.validate(body).rule_hash
+        card = api.create(CreateAggregateRequest(**body.model_dump(), name="Long values",
+            rule_hash=digest), UUID(int=1), str(uuid4()))
+    turns(context, card.id, 12)
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        found = api.entities(card.id, "", 50, 0)
+        assert found["total"] == 2
+        assert {row["value_json"] for row in found["items"]} == {
+            json.dumps(value) for value in values}
+        assert len({row["entity_key"] for row in found["items"]}) == 2
+        for row in found["items"]:
+            page = api.points(card.id, 10, 0, row["entity_key"])
+            computed = [item for item in page["items"] if item.state == "computed"]
+            assert len(computed) == 1 and computed[0].point.event_count == 1
 
 
 def test_old_archive_last_window_exact_membership_and_late_smaller_uuid(context):

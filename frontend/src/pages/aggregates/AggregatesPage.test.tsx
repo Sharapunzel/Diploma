@@ -63,3 +63,42 @@ it.each(["computed", "uncomputed"] as const)(
     } else expect(row.queryByText("Последнее окно не рассчитано")).toBeNull();
   },
 );
+
+it("keeps the entity list on its own route and server kind", async () => {
+  const stores = new AppStores();
+  owned.push(stores);
+  const item = aggregateFixture({
+    kind: "entity",
+    entity_field: "user.name",
+    name: "По пользователям",
+  });
+  const request = vi.fn().mockResolvedValue({ items: [item], total: 1 });
+  runInAction(() => {
+    stores.session.data = {
+      authenticated: true,
+      user: { id: "u", username: "u", email: null, display_name: "U" },
+      role: "admin",
+      permissions: ["aggregates.read", "aggregates.write"],
+      authentication_method: "local",
+      csrf_token: "csrf",
+    };
+    stores.session.state = "authenticated";
+    stores.api.request = request as typeof stores.api.request;
+  });
+  render(
+    <StoresProvider stores={stores}>
+      <MemoryRouter initialEntries={["/aggregates/entities"]}>
+        <AggregatesPage />
+      </MemoryRouter>
+    </StoresProvider>,
+  );
+  expect(await screen.findByRole("link", { name: item.name })).toBeTruthy();
+  expect(
+    screen
+      .getByRole("link", { name: "Создать агрегат сущностей" })
+      .getAttribute("href"),
+  ).toBe("/aggregates/new?kind=entity");
+  expect(
+    request.mock.calls.some(([path]) => String(path).includes("kind=entity")),
+  ).toBe(true);
+});

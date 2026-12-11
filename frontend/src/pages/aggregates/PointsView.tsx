@@ -40,6 +40,7 @@ export const PointsView = observer(
     clearVersion = 0,
     historicalPoint = null,
     selectionKey = "",
+    entityKey,
   }: {
     aggregate: Aggregate;
     zone: string;
@@ -48,13 +49,14 @@ export const PointsView = observer(
     clearVersion?: number;
     historicalPoint?: Point | null;
     selectionKey?: string;
+    entityKey?: string;
   }) => {
     const { store } = useAggregateScope(
       (api: AggregatesApi) =>
         new CollectionStore((offset, signal) =>
-          api.points(aggregate.id, offset, signal, pageSize),
+          api.points(aggregate.id, offset, signal, pageSize, entityKey),
         ),
-      aggregate.id,
+      `${aggregate.id}|${entityKey ?? ""}`,
     );
     const [feature, setFeature] = useState("");
     const plot = useRef<HTMLDivElement>(null);
@@ -458,8 +460,10 @@ export const PointsView = observer(
             >
               <h3>История расчётов</h3>
               <p className={styles.notice}>
-                Сохранённые точки единого ряда: позиции{" "}
-                {store.total ? store.offset + 1 : 0}–
+                {entityKey
+                  ? "Сохранённые точки выбранной сущности"
+                  : "Сохранённые точки единого ряда"}
+                : позиции {store.total ? store.offset + 1 : 0}–
                 {store.offset + store.items.length} из {store.total}. Выбор окна
                 не фильтрует этот список. Строка открывает подробности своей
                 точки отдельно от графика.

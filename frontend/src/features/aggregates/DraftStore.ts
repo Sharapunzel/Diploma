@@ -34,6 +34,10 @@ const createScopes = new WeakMap<
 export class DraftStore {
   name = "";
   source = "";
+  kind: "general" | "entity";
+  entityField = "";
+  selectedEntityKey = "";
+  entityOffset = 0;
   boundary = "";
   timezone = "UTC";
   duration = "300";
@@ -61,7 +65,9 @@ export class DraftStore {
   constructor(
     private api: AggregatesApi,
     private copyId = "",
+    kind: "general" | "entity" = "general",
   ) {
+    this.kind = kind;
     this.copyState = copyId ? "loading" : "none";
     makeAutoObservable(
       this,
@@ -92,6 +98,8 @@ export class DraftStore {
     this.name = intent.body.name;
     this.autoCleanupEnabled = intent.body.auto_cleanup_enabled ?? false;
     this.source = intent.body.source_id;
+    this.kind = intent.body.kind === "entity" ? "entity" : "general";
+    this.entityField = intent.body.entity_field ?? "";
     this.boundary = intent.body.schedule.boundary;
     this.timezone = intent.body.schedule.timezone;
     this.duration = String(intent.body.schedule.duration_seconds);
@@ -142,6 +150,8 @@ export class DraftStore {
       this.duration,
       this.window,
       this.timeBasis,
+      this.kind,
+      this.entityField,
     ]);
   }
   get errors() {
@@ -180,6 +190,7 @@ export class DraftStore {
     key:
       | "name"
       | "source"
+      | "entityField"
       | "boundary"
       | "timezone"
       | "duration"
@@ -192,6 +203,11 @@ export class DraftStore {
     if (key === "timeBasis" && value !== "event_time") return;
     this.invalidate();
     this[key] = value;
+    if (key === "source") this.entityField = "";
+    if (key === "source" || key === "entityField") {
+      this.selectedEntityKey = "";
+      this.entityOffset = 0;
+    }
     if (key === "boundary" || key === "duration")
       this.window = validInstant(this.boundary)
         ? suggestPreviewWindow(this.boundary, Number(this.duration))
@@ -289,6 +305,8 @@ export class DraftStore {
   private applyCopy(input: AggregateInput) {
     this.invalidate();
     this.source = input.source_id;
+    this.kind = input.kind === "entity" ? "entity" : "general";
+    this.entityField = input.entity_field ?? "";
     this.boundary = input.schedule.boundary;
     this.timezone = input.schedule.timezone;
     this.duration = String(input.schedule.duration_seconds);
@@ -311,6 +329,9 @@ export class DraftStore {
       throw new Error(this.localError || this.errors.join("; "));
     return {
       source_id: this.source,
+      ...(this.kind === "entity"
+        ? { kind: "entity" as const, entity_field: this.entityField }
+        : {}),
       schedule: {
         boundary: this.boundary,
         timezone: this.timezone,
@@ -377,6 +398,9 @@ export class DraftStore {
       ...this.input(),
       window_start_utc: this.window,
       time_basis: "event_time",
+      ...(this.kind === "entity" && this.selectedEntityKey
+        ? { entity_key: this.selectedEntityKey }
+        : {}),
     };
     const hash = this.validation.rule_hash;
     this.error = null;
@@ -385,7 +409,12 @@ export class DraftStore {
     return this.lifecycle.once("preview", async () => {
       const r = this.lifecycle.begin("check");
       try {
-        const result = await this.api.preview(body, r.signal);
+        const result = await this.api.preview(
+          body,
+          r.signal,
+          50,
+          this.entityOffset,
+        );
         if (
           r.current() &&
           this.context === context &&
@@ -405,6 +434,16 @@ export class DraftStore {
           });
       }
     });
+  }
+  selectEntity(key: string) {
+    if (this.kind !== "entity" || this.busy) return;
+    this.selectedEntityKey = key;
+    void this.runPreview();
+  }
+  selectEntityPage(offset: number) {
+    if (this.kind !== "entity" || this.busy) return;
+    this.entityOffset = offset;
+    void this.runPreview();
   }
   private createBody(ruleHash: string): CreateInput {
     return {

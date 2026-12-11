@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button, Input, Spin } from "antd";
+import { Button, Input, Pagination, Select, Spin } from "antd";
 import { LoadingOverlay } from "../../shared/ui/LoadingOverlay";
 import { observer } from "mobx-react-lite";
 import { Link, useParams, useLocation } from "react-router-dom";
@@ -14,6 +14,7 @@ import { states, reasonText } from "../../features/aggregates/labels";
 import { ConfirmationDialog } from "../../shared/ui/ConfirmationDialog";
 import { AggregateError } from "./AggregateError";
 import { PointsView } from "./PointsView";
+import { EntityPointsView } from "./EntityPointsView";
 import { Time } from "./ResultView";
 import { BudgetView } from "./BudgetView";
 import { FieldLabel } from "./AggregateHelp";
@@ -41,14 +42,47 @@ export const AggregateCardPage = observer(() => {
   const [start, setStart] = useState("");
   const [historyError, setHistoryError] = useState("");
   const [refresh, setRefresh] = useState(0);
+  const [entityKey, setEntityKey] = useState("");
+  const [entityLabel, setEntityLabel] = useState("");
+  const [entityQuery, setEntityQuery] = useState("");
+  const [entityOffset, setEntityOffset] = useState(0);
+  const [entityRetry, setEntityRetry] = useState(0);
+  const [entityPage, setEntityPage] = useState<Awaited<
+    ReturnType<typeof service.entities>
+  > | null>(null);
+  const [entityLoading, setEntityLoading] = useState(false);
+  const [entityError, setEntityError] = useState<unknown>(null);
   useEffect(() => {
     void store.load();
     setConfirm(null);
     setStart("");
     setHistoryError("");
+    setEntityKey("");
+    setEntityLabel("");
     void store.loadOperators();
   }, [store, service]);
   const a = store.card;
+  useEffect(() => {
+    if (a?.kind !== "entity") return;
+    const request = new AbortController();
+    setEntityPage(null);
+    setEntityLoading(true);
+    setEntityError(null);
+    void service
+      .entities(a.id, entityQuery, entityOffset, request.signal)
+      .then(
+        (page) => {
+          if (!request.signal.aborted) setEntityPage(page);
+        },
+        (error) => {
+          if (!request.signal.aborted) setEntityError(error);
+        },
+      )
+      .finally(() => {
+        if (!request.signal.aborted) setEntityLoading(false);
+      });
+    return () => request.abort();
+  }, [a?.id, a?.kind, service, entityQuery, entityOffset, entityRetry]);
   const write = session.has("aggregates.write");
   const confirmationOpen = confirm !== null && confirm.owner === store;
   const openConfirmation = (action: "archive" | "delete" | "pause") => {
@@ -57,7 +91,9 @@ export const AggregateCardPage = observer(() => {
   };
   return (
     <div className={styles.page} key={`${session.version}|${id}`}>
-      <Link to="/aggregates">← К агрегатам</Link>
+      <Link to={a?.kind === "entity" ? "/aggregates/entities" : "/aggregates"}>
+        ← К {a?.kind === "entity" ? "агрегатам сущностей" : "агрегатам"}
+      </Link>
       {location.state?.aggregateCreated === id && (
         <AggregateNotice
           type="success"
@@ -97,7 +133,9 @@ export const AggregateCardPage = observer(() => {
             </Button>
             {write &&
               (a.state !== "deleted" || a.execution_mode === "retired") && (
-                <Link to={`/aggregates/new?copy=${encodeURIComponent(a.id)}`}>
+                <Link
+                  to={`/aggregates/new?copy=${encodeURIComponent(a.id)}${a.kind === "entity" ? "&kind=entity" : ""}`}
+                >
                   <Button>Копировать</Button>
                 </Link>
               )}
@@ -211,6 +249,16 @@ export const AggregateCardPage = observer(() => {
             <dl>
               <dt>Имя</dt>
               <dd>{a.name}</dd>
+              <dt>Тип агрегата</dt>
+              <dd>{a.kind === "entity" ? "По сущностям" : "Общий"}</dd>
+              {a.kind === "entity" && (
+                <>
+                  <dt>Поле сущности</dt>
+                  <dd>
+                    <code>{a.entity_field}</code>
+                  </dd>
+                </>
+              )}
               <dt>Идентификатор агрегата</dt>
               <dd>{a.id}</dd>
               <dt>Источник (снимок)</dt>
@@ -368,6 +416,77 @@ export const AggregateCardPage = observer(() => {
             <h3 aria-label="3. Проверка, диагностика и история">
               3. Проверка, диагностика и история{" "}
             </h3>
+            {a.kind === "entity" && (
+              <section className={styles.modalTile} aria-label="Выбор сущности">
+                <h3>Сущность</h3>
+                <p>
+                  Выберите значение поля <code>{a.entity_field}</code>. История
+                  и график показывают только его точки.
+                </p>
+                <p>
+                  Общий детектор работает только с общим агрегатом. Детектор
+                  сущностей будет доступен после отдельной задачи.
+                </p>
+                <Select
+                  aria-label="Значение сущности"
+                  className={styles.fullWidth}
+                  showSearch
+                  filterOption={false}
+                  placeholder="Найти значение"
+                  value={entityKey || undefined}
+                  loading={entityLoading}
+                  onSearch={(value) => {
+                    setEntityQuery(value);
+                    setEntityOffset(0);
+                  }}
+                  onChange={(value) => {
+                    setEntityKey(value);
+                    const chosen = entityPage?.items.find(
+                      (item) => item.entity_key === value,
+                    );
+                    if (chosen)
+                      setEntityLabel(
+                        `${chosen.value_json} · ${chosen.value_type}`,
+                      );
+                    setStart("");
+                    setHistoryError("");
+                    store.clearHistoricalResult();
+                  }}
+                  options={[
+                    ...(entityKey &&
+                    !entityPage?.items.some(
+                      (item) => item.entity_key === entityKey,
+                    )
+                      ? [{ value: entityKey, label: entityLabel || entityKey }]
+                      : []),
+                    ...(entityPage?.items ?? []).map((item) => ({
+                      value: item.entity_key,
+                      label: `${item.value_json} · ${item.value_type}`,
+                    })),
+                  ]}
+                />
+                {entityError !== null && (
+                  <>
+                    <AggregateError error={entityError} />
+                    <Button onClick={() => setEntityRetry((n) => n + 1)}>
+                      Повторить поиск
+                    </Button>
+                  </>
+                )}
+                {!entityLoading && entityPage?.total === 0 && (
+                  <p role="status">Сохранённых значений пока нет.</p>
+                )}
+                {(entityPage?.total ?? 0) > 50 && (
+                  <Pagination
+                    pageSize={50}
+                    current={entityOffset / 50 + 1}
+                    total={entityPage?.total ?? 0}
+                    showSizeChanger={false}
+                    onChange={(page) => setEntityOffset((page - 1) * 50)}
+                  />
+                )}
+              </section>
+            )}
             <BudgetView
               duration={a.duration_seconds}
               policy={a.execution_policy}
@@ -387,7 +506,10 @@ export const AggregateCardPage = observer(() => {
                   value={start}
                   scheduleAnchor={a.anchor_utc}
                   zone={zone}
-                  disabled={store.lifecycle.isPending("history")}
+                  disabled={
+                    store.lifecycle.isPending("history") ||
+                    (a.kind === "entity" && !entityKey)
+                  }
                   onChange={(v) => {
                     setStart(v);
                     setHistoryError("");
@@ -407,15 +529,23 @@ export const AggregateCardPage = observer(() => {
                 <Button
                   aria-label="Просмотреть сохранённое окно"
                   loading={store.lifecycle.isPending("history")}
-                  disabled={store.lifecycle.isPending("history")}
+                  disabled={
+                    store.lifecycle.isPending("history") ||
+                    (a.kind === "entity" && !entityKey)
+                  }
                   onClick={() => {
                     if (!start) {
                       setHistoryError("Выберите начало сохранённого окна.");
                       return;
                     }
-                    void store.history(start).then((ok) => {
-                      if (ok) setRefresh((n) => n + 1);
-                    });
+                    void store
+                      .history(
+                        start,
+                        a.kind === "entity" ? entityKey : undefined,
+                      )
+                      .then((ok) => {
+                        if (ok) setRefresh((n) => n + 1);
+                      });
                   }}
                 >
                   Просмотреть сохранённое окно
@@ -482,15 +612,30 @@ export const AggregateCardPage = observer(() => {
             </section>
             <AutoCleanupPanel store={store} zone={zone} canWrite={write} />
             <CleanupPanel store={store} write={write} zone={zone} />
-            <PointsView
-              aggregate={a}
-              zone={zone}
-              refresh={refresh}
-              clearedVersion={store.pointsVersion}
-              clearVersion={store.pointsClearVersion}
-              historicalPoint={store.historicalResult}
-              selectionKey={start}
-            />
+            {a.kind === "entity" && entityKey ? (
+              <EntityPointsView
+                key={entityKey}
+                aggregate={a}
+                entityKey={entityKey}
+                zone={zone}
+                refresh={refresh}
+                clearedVersion={store.pointsVersion}
+                clearVersion={store.pointsClearVersion}
+                historicalPoint={store.historicalResult}
+              />
+            ) : (
+              a.kind === "general" && (
+                <PointsView
+                  aggregate={a}
+                  zone={zone}
+                  refresh={refresh}
+                  clearedVersion={store.pointsVersion}
+                  clearVersion={store.pointsClearVersion}
+                  historicalPoint={store.historicalResult}
+                  selectionKey={start}
+                />
+              )
+            )}
           </section>
           <ConfirmationDialog
             key={lastConfirmAction}

@@ -127,6 +127,65 @@ it.each([
     new AggregatesApi(new ApiClient()).preview({} as never),
   ).rejects.toMatchObject({ code: "invalid_response" });
 });
+it("decodes a grouped preview before and after selecting a value", async () => {
+  const entityKey = "a".repeat(64);
+  const base = previewFixture({
+    kind: "entity",
+    entity_field: "user.name",
+    event_count: 2,
+    observed_rows: 2,
+    features: [],
+    entity_total: 1,
+    entity_limit: 50,
+    entity_offset: 0,
+    entities: [
+      {
+        entity_key: entityKey,
+        value_type: "string",
+        value_json: '"alice"',
+        event_count: 2,
+      },
+    ],
+    excluded_values: {},
+    selected_entity: null,
+  });
+  const selected = {
+    ...base,
+    selected_entity: {
+      entity_key: entityKey,
+      value_type: "string",
+      value_json: '"alice"',
+      event_count: 2,
+      event_time_min: base.start_utc,
+      event_time_max: base.start_utc,
+      features: [
+        {
+          key: "events",
+          value: 2,
+          reason: null,
+          valid_count: 2,
+          invalid_count: 0,
+        },
+      ],
+    },
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValueOnce(response(base))
+      .mockResolvedValueOnce(response(selected)),
+  );
+  const api = new AggregatesApi(new ApiClient());
+  expect((await api.preview({} as never)).entities?.[0].entity_key).toBe(
+    entityKey,
+  );
+  expect(
+    exact(
+      (await api.preview({} as never)).selected_entity?.features[0].valid_count,
+    ),
+  ).toBe("2");
+});
 it("transports exact int64 keep_last as a number, uses the cleanup identity and keeps command CSRF/header contracts", async () => {
   const receipt = receiptFixture({
     action: "cleanup",

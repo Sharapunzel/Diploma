@@ -648,6 +648,276 @@ function card() {
     last_error_at: null,
   };
 }
+
+test("entity list, field editor and one selected series stay usable at both widths and themes", async ({
+  page,
+}) => {
+  await login(page);
+  const key = "a".repeat(64);
+  const entityCard = {
+    ...card(),
+    kind: "entity",
+    entity_field: "user.name",
+    name: "Тестовый агрегат сущностей",
+  };
+  const at = (seconds: number) =>
+    new Date(Date.parse(config!.anchor) + seconds * 1000).toISOString();
+  const point = {
+    id: "00000000-0000-4000-8000-000000000075",
+    aggregate_id: MOCK,
+    kind: "working",
+    calculation_status: "computed",
+    calculation_reason: null,
+    execution: null,
+    origin: "initial_history",
+    window_index: 0,
+    snapshot_reference_at: at(2),
+    close_not_before_at: at(1),
+    payload_state: "present",
+    snapshot_metadata: {},
+    evidence_refs: {},
+    start_utc: at(0),
+    end_utc: at(1),
+    scheduled_at: at(1),
+    actual_started_at: at(2),
+    actual_completed_at: at(2),
+    event_count: 2,
+    event_time_min: at(0),
+    event_time_max: at(0),
+    features: [
+      {
+        key: "events",
+        value: 2,
+        reason: null,
+        valid_count: 2,
+        invalid_count: 0,
+      },
+    ],
+    completeness: "complete",
+    completeness_reason: "received_event_snapshot",
+    time_basis: "event_time",
+    entity_key: key,
+    entity_field: "user.name",
+    value_type: "string",
+    value_json: '"alice"',
+  };
+  await page.route("**/api/v1/aggregates?*", (route) => {
+    const kind = new URL(route.request().url()).searchParams.get("kind");
+    return route.fulfill({
+      json:
+        kind === "entity"
+          ? { items: [entityCard], total: 1 }
+          : { items: [], total: 0 },
+    });
+  });
+  await page.goto("/aggregates/entities");
+  await expect(
+    page.getByRole("button", { name: "Создать агрегат сущностей" }),
+  ).toBeVisible();
+  await expect(page.getByRole("link", { name: entityCard.name })).toBeVisible();
+  for (const theme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: theme });
+    for (const width of [320, 1920]) {
+      await page.setViewportSize({ width, height: 720 });
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () => document.documentElement.scrollWidth <= innerWidth,
+          ),
+        )
+        .toBe(true);
+      await page.screenshot({
+        path: test
+          .info()
+          .outputPath(`task61-entity-list-${theme}-${width}.png`),
+        animations: "disabled",
+      });
+    }
+  }
+  await page.route(
+    `**/api/v1/aggregates/sources/${config!.sources[0]}/field-catalog?*`,
+    (route) =>
+      route.fulfill({
+        json: {
+          items: [
+            {
+              name: "user.name",
+              type: "keyword",
+              description: "Имя пользователя",
+              is_array: false,
+              supported: true,
+              reason: null,
+              operators: ["eq"],
+              provenance: ["observed"],
+              normalizer_origin: [],
+            },
+          ],
+          total: 1,
+          limit: 50,
+          offset: 0,
+          snapshot_at: at(2),
+          catalog_hash: "b".repeat(64),
+          observation: {
+            scope: "all_retained_events",
+            complete: true,
+            rows: 1,
+          },
+          normalizer: null,
+        },
+      }),
+  );
+  await page.goto("/aggregates/new?kind=entity");
+  await page
+    .getByLabel("Имя агрегата", { exact: true })
+    .fill("Новый агрегат сущностей");
+  await selectAggregateSource(page, config!.sources[0]);
+  await expect(
+    page.getByRole("combobox", { name: "Поле группировки сущностей" }),
+  ).toBeEnabled();
+  await page
+    .getByRole("combobox", { name: "Поле группировки сущностей" })
+    .click();
+  await page.getByText(/user.name · keyword/).click();
+  await expect(
+    page
+      .getByRole("combobox", { name: "Поле группировки сущностей" })
+      .locator("../..")
+      .locator(".ant-select-selection-item"),
+  ).toContainText("user.name");
+  await page.screenshot({
+    path: test.info().outputPath("task61-entity-editor.png"),
+    animations: "disabled",
+  });
+  await page.route(`**/api/v1/aggregates/${MOCK}**`, (route) => {
+    const url = route.request().url();
+    if (url.includes("/entities"))
+      return route.fulfill({
+        json: {
+          items: [
+            { entity_key: key, value_type: "string", value_json: '"alice"' },
+          ],
+          total: 1,
+        },
+      });
+    if (url.includes("/points?")) {
+      expect(new URL(url).searchParams.get("entity_key")).toBe(key);
+      const offset = Number(new URL(url).searchParams.get("offset") ?? "0");
+      const window = (
+        index: number,
+        state: "cleared" | "absent" | "uncomputed",
+      ) => ({
+        closure_id: `00000000-0000-4000-8000-${String(77 + index).padStart(12, "0")}`,
+        point_id:
+          state === "cleared" ? "00000000-0000-4000-8000-000000000080" : null,
+        aggregate_id: MOCK,
+        entity_key: key,
+        window_index: index,
+        start_utc: at(index),
+        end_utc: at(index + 1),
+        origin: "initial_history",
+        state,
+        calculation_reason:
+          state === "uncomputed" ? "execution_budget_exceeded" : null,
+        completeness: state === "absent" ? "complete" : null,
+        completeness_reason:
+          state === "absent" ? "received_event_snapshot" : null,
+        cleared_at: state === "cleared" ? at(5) : null,
+        clear_reason: state === "cleared" ? "manual_cleanup" : null,
+        point: null,
+      });
+      return route.fulfill({
+        json: {
+          items:
+            offset === 0
+              ? [
+                  {
+                    closure_id: "00000000-0000-4000-8000-000000000076",
+                    point_id: point.id,
+                    aggregate_id: MOCK,
+                    entity_key: key,
+                    window_index: 0,
+                    start_utc: point.start_utc,
+                    end_utc: point.end_utc,
+                    origin: "initial_history",
+                    state: "computed",
+                    calculation_reason: null,
+                    completeness: "complete",
+                    completeness_reason: "received_event_snapshot",
+                    cleared_at: null,
+                    clear_reason: null,
+                    point,
+                  },
+                  window(1, "cleared"),
+                  window(2, "absent"),
+                ]
+              : [window(3, "uncomputed")],
+          total: 4,
+        },
+      });
+    }
+    return route.fulfill({ json: entityCard });
+  });
+  await page.goto(`/aggregates/${MOCK}`);
+  await page.getByRole("combobox", { name: "Значение сущности" }).click();
+  await page.getByText('"alice" · string').click();
+  await expect(
+    page.getByRole("button", { name: "Выбрать окно 0" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Сохранённые точки" }),
+  ).toContainText("выбранной сущности");
+  await expect(page.getByText("Точка этой сущности очищена")).toBeVisible();
+  await expect(
+    page.getByText("Сущность отсутствовала в закрытом окне"),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Остальные окна ещё не загружены", { exact: false }),
+  ).toBeVisible();
+  for (const theme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: theme });
+    for (const width of [320, 1920]) {
+      await page.setViewportSize({ width, height: 720 });
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () => document.documentElement.scrollWidth <= innerWidth,
+          ),
+        )
+        .toBe(true);
+      await page.screenshot({
+        path: test
+          .info()
+          .outputPath(`task61-entity-card-${theme}-${width}.png`),
+        animations: "disabled",
+      });
+    }
+  }
+  await page
+    .getByRole("region", { name: "Ручная очистка истории" })
+    .scrollIntoViewIfNeeded();
+  await page.screenshot({
+    path: test.info().outputPath("task61-entity-cleanup.png"),
+    animations: "disabled",
+  });
+  await page.getByRole("button", { name: "Выбрать окно 1" }).click();
+  await expect(page.getByText("UUID очищенной точки:")).toBeVisible();
+  await page.getByRole("button", { name: "Выбрать окно 2" }).click();
+  await expect(
+    page.getByText("Нуль не подставляется", { exact: false }),
+  ).toBeVisible();
+  await page.getByTitle("2", { exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Выбрать окно 3" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Выбрать окно 3" }).click();
+  await expect(
+    page.getByRole("region", { name: "Подробности выбранной точки" }),
+  ).toContainText("Окно не рассчитано");
+  await page.screenshot({
+    path: test.info().outputPath("task61-entity-uncomputed.png"),
+    animations: "disabled",
+  });
+});
 test("retired snapshots retain their original basis and copy into a new event-time draft", async ({
   page,
 }) => {

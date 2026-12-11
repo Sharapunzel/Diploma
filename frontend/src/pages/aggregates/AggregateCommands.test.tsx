@@ -118,6 +118,17 @@ function setup() {
         card = cards.get(target);
       if (!card) return failure("not_found", 404);
       if (!suffix && method === "GET") return json(card);
+      if (suffix === "/entities")
+        return json({
+          items: [
+            {
+              entity_key: "a".repeat(64),
+              value_type: "string",
+              value_json: '"alice"',
+            },
+          ],
+          total: 1,
+        });
       if (suffix === "/points")
         return json({
           items: points.map((point) => ({ ...point, aggregate_id: target })),
@@ -517,6 +528,55 @@ it("cancels cleanup without POST and cannot submit a confirmation whose N or pro
   );
   expect(context.attempts).toHaveLength(0);
   expect(screen.queryByLabelText("План защиты истории")).toBeNull();
+});
+
+it("labels entity cleanup as whole windows before confirmation and after completion", async () => {
+  const context = setup();
+  context.cards.set(
+    aggregateId,
+    aggregateFixture({ kind: "entity", entity_field: "user.name" }),
+  );
+  context.mount();
+  const panel = await screen.findByLabelText("Ручная очистка истории");
+  expect(
+    screen.getByRole("link", { name: "Копировать" }).getAttribute("href"),
+  ).toBe(`/aggregates/new?copy=${aggregateId}&kind=entity`);
+  expect(
+    within(panel).getByLabelText("Оставить последние N окон"),
+  ).toBeTruthy();
+  fireEvent.click(button("Проверить защиту истории", panel));
+  const plan = await screen.findByLabelText("План защиты истории");
+  expect(within(plan).getByText("Сохранённых окон")).toBeTruthy();
+  expect(within(plan).getByText("Будет удалено, окон")).toBeTruthy();
+  fireEvent.click(button("Очистить историю", panel));
+  let dialog = await screen.findByRole("dialog", { name: "Очистить историю?" });
+  expect(dialog.textContent).toContain("удалить 10 старых окон");
+  expect(dialog.textContent).toContain("Все точки сущностей в удаляемых окнах");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Отмена" }));
+  expect(
+    context.attempts.filter((attempt) =>
+      attempt.path.endsWith("/points/cleanup"),
+    ),
+  ).toHaveLength(0);
+  fireEvent.click(button("Очистить историю", panel));
+  dialog = await screen.findByRole("dialog", { name: "Очистить историю?" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Очистить" }));
+  await waitFor(() =>
+    expect(
+      context.attempts.filter((attempt) =>
+        attempt.path.endsWith("/points/cleanup"),
+      ),
+    ).toHaveLength(1),
+  );
+  context.setOperation(
+    cleanupFixture({ status: "succeeded", deleted_points: 10 }),
+  );
+  fireEvent.click(button("Обновить состояние очистки", panel));
+  await within(panel).findByText(/Удалено окон: 10/);
+  expect(panel.textContent).toContain(
+    "Все точки сущностей в удалённых окнах очищены",
+  );
+  context.stores.dispose();
 });
 
 it("treats 202 as acceptance, reads cleanup_operation_id, updates rows only at succeeded and resumes observation after navigation", async () => {

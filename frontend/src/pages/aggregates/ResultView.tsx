@@ -224,7 +224,28 @@ export function ResultView({
           не заменяются нулём; успешная проверка правила не гарантирует
           готовность модели.
         </p>
-        <FeatureTable features={result.features} />
+        {result.kind === "entity" ? (
+          result.selected_entity ? (
+            <>
+              <p>
+                Выбрана сущность {result.selected_entity.value_json}; событий в
+                группе: {exact(result.selected_entity.event_count)}.
+              </p>
+              <FeatureTable features={result.selected_entity.features} />
+            </>
+          ) : result.entity_total === 0 ? (
+            <p role="status">
+              В этом окне нет пригодных значений группировки и точек сущностей.
+            </p>
+          ) : (
+            <p role="status">
+              Выберите значение сущности, чтобы увидеть его признаки и
+              диагностику.
+            </p>
+          )
+        ) : (
+          <FeatureTable features={result.features} />
+        )}
       </section>
       {showBudget && (
         <div className={styles.tile}>

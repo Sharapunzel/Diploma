@@ -150,6 +150,77 @@ it("keeps preview measurements scoped to the current draft and disposes them", a
   store.dispose();
   expect(store.lastExecution).toBeNull();
 });
+it("keeps entity preview selection, pagination and source changes in one draft", async () => {
+  const key = "a".repeat(64);
+  const preview = vi
+    .fn()
+    .mockImplementation(async (body: { entity_key?: string }) => ({
+      ...previewFixture(),
+      kind: "entity",
+      entity_field: "user.name",
+      entity_total: 60,
+      entity_limit: 50,
+      entity_offset: 0,
+      entities: [
+        {
+          entity_key: key,
+          value_type: "string",
+          value_json: '"alice"',
+          event_count: 2,
+        },
+      ],
+      excluded_values: {},
+      selected_entity: body.entity_key
+        ? {
+            entity_key: key,
+            value_type: "string",
+            value_json: '"alice"',
+            event_count: 2,
+            event_time_min: null,
+            event_time_max: null,
+            features: [],
+          }
+        : null,
+    }));
+  const api = measuredApi(preview);
+  const store = new DraftStore(api, "", "entity");
+  store.setOperators([
+    { name: "count", kind: "feature", parameters: [] },
+  ] as unknown as Operator[]);
+  for (const [field, value] of Object.entries(validProcess))
+    store.setField(field as keyof typeof validProcess, value);
+  store.setField("entityField", "user.name");
+  await store.validate();
+  await store.runPreview();
+  expect(preview).toHaveBeenLastCalledWith(
+    expect.objectContaining({ kind: "entity", entity_field: "user.name" }),
+    expect.any(AbortSignal),
+    50,
+    0,
+  );
+  store.selectEntity(key);
+  await vi.waitFor(() => expect(preview).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(store.busy).toBe(false));
+  expect(preview).toHaveBeenLastCalledWith(
+    expect.objectContaining({ entity_key: key }),
+    expect.any(AbortSignal),
+    50,
+    0,
+  );
+  store.selectEntityPage(50);
+  await vi.waitFor(() => expect(preview).toHaveBeenCalledTimes(3));
+  expect(preview).toHaveBeenLastCalledWith(
+    expect.objectContaining({ entity_key: key }),
+    expect.any(AbortSignal),
+    50,
+    50,
+  );
+  store.setField("source", "other-source");
+  expect(store.entityField).toBe("");
+  expect(store.selectedEntityKey).toBe("");
+  expect(store.preview).toBeNull();
+  store.dispose();
+});
 it("retains safe server timeout diagnostics without enabling creation or automatic preview retry", async () => {
   const measurement = executionFixture({
     calculation_status: "uncomputed",

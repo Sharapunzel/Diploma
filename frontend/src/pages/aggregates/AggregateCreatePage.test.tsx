@@ -78,7 +78,7 @@ it("exposes an enabled explicit retry after an unknown create result without cha
           budget: { estimated_rows: 11 },
         };
       }
-      if (path.endsWith("/preview"))
+      if (path.startsWith("/aggregates/preview?"))
         return {
           rule_hash: hash,
           start_utc: moment,
@@ -210,7 +210,9 @@ it("exposes an enabled explicit retry after an unknown create result without cha
     "Записей в окне: 22",
   );
   expect(
-    request.mock.calls.filter(([path]) => path.endsWith("/preview")),
+    request.mock.calls.filter(([path]) =>
+      path.startsWith("/aggregates/preview?"),
+    ),
   ).toHaveLength(1);
   fireEvent.click(create);
   const retry = await screen.findByRole("button", {
