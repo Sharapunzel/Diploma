@@ -58,7 +58,7 @@ const draft = {
 
 describe("external AI handoff", () => {
   it("includes full block forms, source alternatives, date and server limitations", () => {
-    expect(aiPromptVersion).toBe(3);
+    expect(aiPromptVersion).toBe(4);
     for (const section of [
       "1. Зачем нужен нормализатор",
       "2. Сущности и порядок исполнения",

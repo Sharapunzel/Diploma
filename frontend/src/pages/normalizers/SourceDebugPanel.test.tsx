@@ -5,6 +5,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from "@testing-library/react";
 import { runInAction } from "mobx";
 import { ApiError } from "../../app/api/client";
@@ -118,16 +119,27 @@ function setup(
     trace: [],
   });
   const service = { preview } as unknown as NormalizersApi;
-  const view = render(
+  let activeRule = rule;
+  const panel = () => (
     <StoresProvider stores={stores}>
       <SourceDebugPanel
         service={service}
-        currentRule={() => rule}
+        currentRule={() => activeRule}
+        ruleText={JSON.stringify(activeRule)}
         onSessionChange={() => {}}
       />
-    </StoresProvider>,
+    </StoresProvider>
   );
-  return { stores, preview, view };
+  const view = render(panel());
+  return {
+    stores,
+    preview,
+    view,
+    changeRule(next: RuleV1) {
+      activeRule = next;
+      view.rerender(panel());
+    },
+  };
 }
 
 async function chooseAgent(id: string) {
@@ -213,6 +225,7 @@ it("samples a free input, keeps ordinal order and previews any of the first 100 
     screen.getByText("Номер показывает порядок чтения в текущей пробе."),
   ).toBeTruthy();
   expect(screen.getByText("record 99")).toBeTruthy();
+  expect(screen.getByText("Время записи: 2024-01-01T00:00:00Z")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Тест" }));
   await act(async () => Promise.resolve());
   expect(preview).toHaveBeenCalledWith(rule, {
@@ -223,6 +236,173 @@ it("samples a free input, keeps ordinal order and previews any of the first 100 
   expect(
     screen.getAllByText("Нормализация прошла успешно").length,
   ).toBeGreaterThan(0);
+});
+
+it("previews the original JSON log while its readable formatting is enabled", async () => {
+  const input = makeInput("free", "one");
+  const agent = makeAgent("one", [input]);
+  const log = '{"Channel":"Security","EventID":4799}';
+  const sampled = ready(input, "run", 1);
+  sampled.samples = (sampled.samples ?? []).map((item) => ({ ...item, log }));
+  let started = false;
+  const { preview } = setup(async (path) => {
+    if (path === "/managed-agents") return [agent];
+    if (path === "/managed-agents/one") return agent;
+    if (path === "/managed-agents/inputs/free")
+      return started ? sampled : input;
+    if (path === "/managed-agents/inputs/free/sample") {
+      started = true;
+      return { sample_run_id: "run", status: "pending" };
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+
+  await chooseAgent("one");
+  await chooseInput("free");
+  fireEvent.click(screen.getByRole("button", { name: "Запустить пробу" }));
+  await screen.findByText("Доступно записей: 1 из 100.", {}, { timeout: 5000 });
+  expect(
+    screen.getByRole("checkbox", { name: "Форматировать JSON" }),
+  ).toBeTruthy();
+  expect(screen.getByText(/"EventID": 4799/, { selector: "pre" })).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "Тест" }));
+  await act(async () => Promise.resolve());
+  expect(preview).toHaveBeenCalledWith(rule, {
+    timestamp: "2024-01-01T00:00:00Z",
+    log,
+  });
+});
+
+it("clears the previous rule result without losing the selected probe", async () => {
+  const input = makeInput("free", "one");
+  const agent = makeAgent("one", [input]);
+  const sampled = ready(input, "run", 1);
+  let started = false;
+  const { preview, changeRule } = setup(async (path) => {
+    if (path === "/managed-agents") return [agent];
+    if (path === "/managed-agents/one") return agent;
+    if (path === "/managed-agents/inputs/free")
+      return started ? sampled : input;
+    if (path === "/managed-agents/inputs/free/sample") {
+      started = true;
+      return { sample_run_id: "run", status: "pending" };
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+
+  await chooseAgent("one");
+  await chooseInput("free");
+  fireEvent.click(screen.getByRole("button", { name: "Запустить пробу" }));
+  await screen.findByText("Доступно записей: 1 из 100.", {}, { timeout: 5000 });
+  fireEvent.click(screen.getByRole("button", { name: "Тест" }));
+  await screen.findByText("Проверено: 1");
+  expect(
+    screen.getByRole("button", { name: "Скачать безопасный отчёт" }),
+  ).toBeTruthy();
+
+  const nextRule: RuleV1 = {
+    format_version: 1,
+    variants: [
+      {
+        key: "changed",
+        priority: 10,
+        when: { kind: "contains", value: "record" },
+        blocks: [
+          {
+            key: "message",
+            kind: "map_ecs",
+            target: "message",
+            source: { ref: "log" },
+            required: true,
+          },
+        ],
+      },
+    ],
+  };
+  act(() => changeRule(nextRule));
+  expect(screen.queryByText("Проверено: 1")).toBeNull();
+  expect(
+    (
+      screen.getByRole("button", {
+        name: "Скачать безопасный отчёт",
+      }) as HTMLButtonElement
+    ).disabled,
+  ).toBe(true);
+  expect(screen.getByRole("combobox", { name: "Запись пробы" })).toBeTruthy();
+  expect(screen.getByText("record 0")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "Тест" }));
+  await screen.findByText("Проверено: 1");
+  expect(preview).toHaveBeenLastCalledWith(nextRule, {
+    timestamp: "2024-01-01T00:00:00Z",
+    log: "record 0",
+  });
+});
+
+it("discards an in-flight preview after the rule changes", async () => {
+  const input = makeInput("free", "one");
+  const agent = makeAgent("one", [input]);
+  const sampled = ready(input, "run", 1);
+  let started = false;
+  const { preview, changeRule } = setup(async (path) => {
+    if (path === "/managed-agents") return [agent];
+    if (path === "/managed-agents/one") return agent;
+    if (path === "/managed-agents/inputs/free")
+      return started ? sampled : input;
+    if (path === "/managed-agents/inputs/free/sample") {
+      started = true;
+      return { sample_run_id: "run", status: "pending" };
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+  let finish!: (value: unknown) => void;
+  preview.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  await chooseAgent("one");
+  await chooseInput("free");
+  fireEvent.click(screen.getByRole("button", { name: "Запустить пробу" }));
+  await screen.findByText("Доступно записей: 1 из 100.", {}, { timeout: 5000 });
+  fireEvent.click(screen.getByRole("button", { name: "Тест" }));
+  await waitFor(() => expect(preview).toHaveBeenCalledTimes(1));
+
+  const changed: RuleV1 = {
+    ...rule,
+    variants: [
+      {
+        key: "changed",
+        priority: 1,
+        when: { kind: "contains", value: "record" },
+        blocks: [
+          {
+            key: "message",
+            kind: "map_ecs",
+            target: "message",
+            source: { ref: "log" },
+            required: true,
+          },
+        ],
+      },
+    ],
+  };
+  act(() => changeRule(changed));
+  await act(async () =>
+    finish({
+      status: "complete",
+      variant_key: "old",
+      ecs_data: { message: "stale" },
+      fluent_bit_collected_at: null,
+      diagnostics: [],
+      trace: [],
+    }),
+  );
+  expect(screen.queryByText("stale")).toBeNull();
+  expect(screen.getByText("Проверено: 0")).toBeTruthy();
+  expect(screen.getByRole("combobox", { name: "Запись пробы" })).toBeTruthy();
 });
 
 it.each([

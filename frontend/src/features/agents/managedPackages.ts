@@ -2,38 +2,38 @@ export const managedAgentPackages = [
   {
     value: "ubuntu2404",
     label: "Ubuntu 24.04 x64",
-    file: "diploma-managed-agent_0.1.8+ubuntu2404_amd64.deb",
-    sha256: "77e7a5919ae203e8be9a4f5d4b5c409f3ddc64ebd4c1780da580e625d61fdcd2",
+    file: "diploma-managed-agent_0.1.10+ubuntu2404_amd64.deb",
+    sha256: "948b811c3b3bac44fb9b58db66774b575549cf3d4861dd4d5b54131b6acb0129",
     install: "sudo dpkg -i <пакет.deb>",
   },
   {
     value: "ubuntu2604",
     label: "Ubuntu 26.04 x64",
-    file: "diploma-managed-agent_0.1.8+ubuntu2604_amd64.deb",
-    sha256: "69bf27c7b329e8315811a468169a5c61d9697cbc264cc6fdce61aea4ef3705e9",
+    file: "diploma-managed-agent_0.1.10+ubuntu2604_amd64.deb",
+    sha256: "1cdf48e4cf809deb7c2275b4115c551e18cd389381bc997d44740f7dcf08c6a9",
     install: "sudo dpkg -i <пакет.deb>",
   },
   {
     value: "debian13",
     label: "Debian 13 x64",
-    file: "diploma-managed-agent_0.1.8+debian13_amd64.deb",
-    sha256: "8232f8c7ff14e9ea64e99a3ea683cbc24acba56139c561f0b2a44ecc5e7f85ee",
+    file: "diploma-managed-agent_0.1.10+debian13_amd64.deb",
+    sha256: "1c5e030b82e7701da9ba1e1defb79ed8c0b1efe0669fff530493437df6d5041d",
     install: "sudo dpkg -i <пакет.deb>",
   },
   {
     value: "rocky",
     label: "Rocky Linux 9.5 / 10.3 x64",
-    file: "diploma-managed-agent-0.1.8-1.x86_64.rpm",
-    sha256: "8bda3922b28df7a6b6b85385081cf1661b612ee3a5042298487261c0f2817715",
+    file: "diploma-managed-agent-0.1.10-1.x86_64.rpm",
+    sha256: "ed6347939ec13954168ede68ec6896d30306c638945ceb3479e8669dbe06c193",
     install: "sudo rpm -Uvh <пакет.rpm>",
   },
   {
     value: "windows",
     label: "Windows 11 x64",
-    file: "diploma-managed-agent_0.1.8_windows11_x64.msi",
-    sha256: "e2d5ba3110ceeb2dbf6939d9857fbcdfb6de08f254e81c7f3cbf31fa8b231f84",
+    file: "diploma-managed-agent_0.1.10_windows11_x64.msi",
+    sha256: "e6408a8b4844e84798df7ea7a5b0ce48eff1357a19456d3a032a6a759fb58528",
     install: "Установите MSI с правами администратора",
   },
 ] as const;
 
-export const managedAgentManifest = "SHA256SUMS-0.1.8.txt";
+export const managedAgentManifest = "SHA256SUMS-0.1.10.txt";

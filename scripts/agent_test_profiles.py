@@ -2120,6 +2120,8 @@ def main() -> None:
     parser.add_argument("--pytest", nargs="*", help="Specific backend test nodes for a focused retry")
     parser.add_argument("--managed-archive-e2e", action="store_true",
                         help="One installed managed agent event through HTTPS, archive release, and API read")
+    parser.add_argument("--managed-journal-probe-e2e", action="store_true",
+                        help="Installed 0.1.10 journald sample, fixed-rule preview and durable work event")
     parser.add_argument("--stage2-merged-path-e2e", action="store_true",
                         help="Installed Tail event through archive, aggregate, detector, and finding")
     parser.add_argument("--check-only", action="store_true", help="Resolve and validate Compose without starting containers")
@@ -2209,6 +2211,13 @@ def main() -> None:
             or args.detector_only or args.browser_only or args.browser_spec or args.rcf
             or args.wal or args.pytest):
         parser.error("--stage2-merged-path-e2e requires managed-development alone")
+    if args.managed_journal_probe_e2e and (args.profile != "managed-development" or managed_probe
+            or args.managed_archive_e2e or args.stage2_merged_path_e2e
+            or args.managed_ingest_performance or args.ingest_baseline or args.archive_only
+            or args.archive_performance or args.aggregate_only or args.aggregate_performance
+            or args.detector_only or args.browser_only or args.browser_spec or args.rcf
+            or args.wal or args.pytest):
+        parser.error("--managed-journal-probe-e2e requires managed-development alone")
     if args.detector_only and args.profile not in {"smoke-development", "smoke-production"}:
         parser.error("--detector-only requires a smoke profile")
     if args.wal and (args.profile != "backend-db" or args.rcf):
@@ -2356,7 +2365,7 @@ def main() -> None:
                 encoding="utf-8",
             )
             compose += ["-f", str(overlay)]
-        if args.managed_archive_e2e or args.stage2_merged_path_e2e:
+        if args.managed_archive_e2e or args.stage2_merged_path_e2e or args.managed_journal_probe_e2e:
             overlay = run / "managed-archive-e2e.yml"
             overlay.write_text(
                 "services:\n  frontend:\n    image: nginx:1.30.5-alpine\n"
@@ -2453,6 +2462,13 @@ def main() -> None:
                 run_installed_https_smoke(env, project, run, production=False,
                                           archive=True, compose=compose, command=command,
                                           merged_path=args.stage2_merged_path_e2e)
+            elif args.managed_journal_probe_e2e:
+                verify_kafka_metadata(compose, env)
+                verify_api_metadata(compose, env)
+                from managed_installed_journald_probe import (
+                    run_installed_journald_probe,
+                )
+                run_installed_journald_probe(env, project, run)
             elif args.managed_ingest_performance:
                 verify_kafka_metadata(compose, env)
                 verify_api_metadata(compose, env)

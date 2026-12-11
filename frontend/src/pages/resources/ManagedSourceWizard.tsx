@@ -27,6 +27,7 @@ import {
 } from "../../app/api/normalizers";
 import { AppRequestError } from "../../app/ui/AppRequestError";
 import { ConfirmationDialog } from "../../shared/ui/ConfirmationDialog";
+import { SampleLogView } from "../../shared/ui/SampleLogView";
 import { ApiError, errorText } from "../../app/api/client";
 import { AgentInstallWizard } from "../../widgets/ingest/AgentInstallWizard";
 import { NormalizerEditor } from "../../widgets/normalizers/NormalizerEditor";
@@ -196,8 +197,17 @@ const wizardErrors: Record<string, string> = {
 };
 
 function wizardErrorText(issue: unknown): string {
-  if (issue instanceof ApiError)
+  if (issue instanceof ApiError) {
+    if (
+      issue.code === "normalizer_rule_invalid" &&
+      issue.details &&
+      typeof issue.details === "object" &&
+      "parameter" in issue.details &&
+      issue.details.parameter === "rule_size"
+    )
+      return errorText(issue);
     return wizardErrors[issue.code] ?? errorText(issue);
+  }
   if (issue instanceof Error && issue.message && !(issue instanceof TypeError))
     return issue.message;
   return "Операция не подтверждена. Проверьте текущее состояние перед ручным повтором.";
@@ -1357,7 +1367,15 @@ export function ManagedSourceWizard({
                         label: `Запись ${index + 1}: ${entry.log.slice(0, 100)}`,
                       }))}
                     />
-                    {sample && <pre className={styles.value}>{sample.log}</pre>}
+                    {sample && (
+                      <>
+                        <p>Время записи: {sample.timestamp}</p>
+                        <SampleLogView
+                          log={sample.log}
+                          className={styles.value}
+                        />
+                      </>
+                    )}
                   </section>
                 )}
                 {input?.sample_ready &&
@@ -1439,7 +1457,8 @@ export function ManagedSourceWizard({
                     другую запись или правило либо добавить источник.
                   </p>
                 )}
-                <pre className={styles.value}>{sample.log}</pre>
+                <p>Время записи: {sample.timestamp}</p>
+                <SampleLogView log={sample.log} className={styles.value} />
               </section>
             )}
             <Select

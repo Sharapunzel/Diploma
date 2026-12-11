@@ -1,5 +1,6 @@
 """Synthetic public-format logs; no Kafka or storage is involved in normalization."""
 
+import json
 from copy import deepcopy
 from uuid import uuid4
 
@@ -8,7 +9,7 @@ import pytest
 from app.ecs import PackagedEcsCatalog
 from app.normalization.compiler import RuleValidationError
 from app.normalization.engine import NormalizationEngine
-from app.normalization.schema import NESTED_RULE_EXAMPLE, RULE_EXAMPLE
+from app.normalization.schema import MAX_RULE_BYTES, NESTED_RULE_EXAMPLE, RULE_EXAMPLE
 
 COLLECTED = "2025-06-01T12:00:00+00:00"
 
@@ -36,6 +37,37 @@ def variant(key, priority, when, blocks):
 
 def sample(log, timestamp=COLLECTED):
     return {"timestamp": timestamp, "log": log}
+
+
+def rule_with_serialized_size(target_bytes):
+    candidates = [{"extract": {"message": "Message"},
+                   "set": {f"padding_{index:02}": "x" * 100 for index in range(32)}}
+                  for _ in range(8)]
+    large = rule(variant("security", 10, {"kind": "contains", "value": "Message"}, [
+        {"key": "event", "kind": "json", "candidates": candidates},
+        mapping("message", "message", {"ref": "event.message"}),
+    ]))
+    initial = len(json.dumps(large, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    per_value, extra = divmod(target_bytes - initial, 256)
+    assert 0 <= per_value <= 1948
+    for position, candidate in enumerate(candidates):
+        for index in range(32):
+            ordinal = position * 32 + index
+            candidate["set"][f"padding_{index:02}"] += "x" * (per_value + (ordinal < extra))
+    assert len(json.dumps(large, ensure_ascii=False, allow_nan=False).encode("utf-8")) == target_bytes
+    return large
+
+
+def test_rule_size_limit_accepts_exact_boundary_and_rejects_one_byte_over(engine):
+    accepted = rule_with_serialized_size(MAX_RULE_BYTES)
+    compiled = engine.compile(accepted)
+    assert compiled is not None
+    result = engine.normalize(accepted, sample('{"Message":"hello"}'))
+    assert result.status == "partial" and result.ecs_data["message"] == "hello"
+
+    rejected = rule_with_serialized_size(MAX_RULE_BYTES + 1)
+    with pytest.raises(RuleValidationError, match="size"):
+        engine.compile(rejected)
 
 
 @pytest.mark.parametrize(("log", "kind", "candidate", "maps", "expected"), [

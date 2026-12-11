@@ -19,6 +19,10 @@ VETTED_MSI_SHA256 = {
     "10be67465ec3bc1a5c7c065b3f73e7f3d752848837e59b0262c703a8583264bf",
     # Native Windows 11 package probe for TASK-54 verified this MSI.
     "f3df44a1e58804de5ab99f03244f903ff63a54ec1f444eb3b30ae41541802055",
+    # Current 0.1.8 release, verified against SHA256SUMS-0.1.8.txt.
+    "e2d5ba3110ceeb2dbf6939d9857fbcdfb6de08f254e81c7f3cbf31fa8b231f84",
+    # TASK-62 package, verified against SHA256SUMS-0.1.9.txt.
+    "40a39832ffb2b0c88600b4ca3d8ca904fb08eb358644309af86aee29acb5aac6",
 }
 
 
@@ -87,7 +91,7 @@ def build(*, agent_dir: Path, fluent_zip: Path | None,
                     "/optimize+", f"/out:{guard_binary}", str(guard_source)],
                    check=True, env=env)
     manifest = {
-        "agent_version": "0.1.8", "fluent_bit_version": "5.2.1",
+        "agent_version": "0.1.10", "fluent_bit_version": "5.2.1",
         "fluent_bit_commit": FLUENT_COMMIT,
         "fluent_bit_origin": "https://packages.fluentbit.io/windows/fluent-bit-5.2.1-win64.zip",
         "fluent_bit_archive_sha256": FLUENT_ZIP_SHA256,

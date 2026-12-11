@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ApiError } from "../../app/api/client";
+import { ApiError, errorText } from "../../app/api/client";
 import type { PreviewResult, RuleV1 } from "../../app/api/normalizers";
 import {
   edgeSpaces,
@@ -90,6 +90,14 @@ describe("normalizer feedback", () => {
     });
     expect(issue.message).toContain("имена колонок");
     expect(issue.message).not.toContain("sensitive");
+  });
+
+  it("explains the server rule-size rejection at every preview entry", () => {
+    const error = new ApiError(422, "normalizer_rule_invalid", null, null, {
+      parameter: "rule_size",
+    });
+    expect(errorText(error)).toContain("200 000 байт");
+    expect(ruleIssues(error, rule)[0].message).toContain("200 000 байт");
   });
 
   it("keeps edge spaces explicit and lists every preview cause", () => {

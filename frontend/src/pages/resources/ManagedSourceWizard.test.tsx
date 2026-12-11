@@ -808,6 +808,7 @@ it("shows the first 50 ordered records from the current run and changes the sele
   await user.click(chooser);
   await user.click(await screen.findByText(/Запись 2: sample-2/));
   expect(screen.getByText("sample-2", { selector: "pre" })).toBeTruthy();
+  expect(screen.getByText("Время записи: 2026-12-08T10:00:00Z")).toBeTruthy();
   expect(screen.queryByText(/Запись 51: sample-51/)).toBeNull();
   stores.dispose();
 });
@@ -824,7 +825,7 @@ it("requires a preview of the currently selected rule before activation", async 
     samples: [
       {
         timestamp: "2026-12-08T10:00:00Z",
-        log: "sample",
+        log: '{"Channel":"Security","EventID":4799}',
         delivery_id: "delivery",
         ordinal: 0,
       },
@@ -874,6 +875,10 @@ it("requires a preview of the currently selected rule before activation", async 
   const chooser = await screen.findByRole("combobox", {
     name: "Свободный нормализатор",
   });
+  expect(
+    await screen.findByRole("checkbox", { name: "Форматировать JSON" }),
+  ).toBeTruthy();
+  expect(screen.getByText(/"EventID": 4799/, { selector: "pre" })).toBeTruthy();
   await waitFor(() =>
     expect(screen.queryByText("Загружаем доступные нормализаторы.")).toBeNull(),
   );

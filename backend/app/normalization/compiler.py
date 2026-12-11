@@ -271,7 +271,7 @@ def compile_rule(raw: dict[str, Any], catalog: EcsCatalog) -> CompiledRule:
     except (TypeError, ValueError, OverflowError, RecursionError) as error:
         raise RuleValidationError("Rule must contain finite JSON values") from error
     if len(serialized.encode("utf-8")) > MAX_RULE_BYTES:
-        raise RuleValidationError("Rule exceeds size or nesting limits")
+        raise RuleValidationError("Rule exceeds size limit", parameter="rule_size")
     if any(isinstance(item, str) and len(item) > 2048 for item in _walk_values(raw)):
         raise RuleValidationError("Rule string exceeds the 2048 character limit")
     try:

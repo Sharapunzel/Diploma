@@ -185,6 +185,14 @@ function abortError() {
 
 export function errorText(error: unknown): string {
   if (!(error instanceof ApiError)) return "Не удалось выполнить запрос.";
+  if (
+    error.code === "normalizer_rule_invalid" &&
+    error.details &&
+    typeof error.details === "object" &&
+    "parameter" in error.details &&
+    error.details.parameter === "rule_size"
+  )
+    return "Правило превышает 200 000 байт UTF-8 после серверной сериализации. Сократите правило.";
   const known: Record<string, string> = {
     archive_delete_requires_worker:
       "Архивное событие пока нельзя удалить через эту команду. Обратитесь к администратору.",

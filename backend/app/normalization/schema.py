@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, RootModel, StringConstraints
 Key = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_]{0,63}$")]
 ShortText = Annotated[str, StringConstraints(min_length=1, max_length=2048)]
 
-MAX_RULE_BYTES = 65_536
+MAX_RULE_BYTES = 200_000
 MAX_LOG_BYTES = 65_536
 MAX_JSON_DEPTH = 16
 MAX_VARIANTS = 16

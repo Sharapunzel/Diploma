@@ -119,10 +119,10 @@ def _cursor(name: str, input_id: UUID) -> str:
                 "SELECT name,inode,offset FROM in_tail_files ORDER BY name,inode;")
 
 
-def _package(run: Path) -> Path:
+def _package(run: Path, *, version: str = "0.1.8") -> Path:
     source = ROOT / "dist" / "managed-agent"
-    name = "diploma-managed-agent_0.1.8+ubuntu2404_amd64.deb"
-    manifest = source / "SHA256SUMS-0.1.8.txt"
+    name = f"diploma-managed-agent_{version}+ubuntu2404_amd64.deb"
+    manifest = source / f"SHA256SUMS-{version}.txt"
     checks = {name: digest for digest, name in (
         line.split("  ", 1) for line in manifest.read_text(
             encoding="utf-8").splitlines() if line.strip()

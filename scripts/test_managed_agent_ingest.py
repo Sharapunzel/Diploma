@@ -6,6 +6,8 @@ import errno
 import io
 import json
 import sqlite3
+import sys
+import types
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -31,6 +33,33 @@ class State:
 def records(count: int):
     return [{"delivery_id": str(uuid4()), "timestamp": "2026-12-02T00:00:00Z",
              "log": "same text"} for _ in range(count)]
+
+
+@pytest.mark.parametrize("kind, selector, body", [
+    ("file", "/tmp/synthetic.log", {"log": "  synthetic \\ message  "}),
+    ("glob", "/tmp/synthetic-*.log", {"log": "second file"}),
+    ("journald", "synthetic.service", {"MESSAGE": "journal event", "PRIORITY": "5"}),
+    ("winevtlog", "SyntheticChannel", {"EventID": 62, "Channel": "SyntheticChannel",
+                                     "Message": "Windows event"}),
+])
+def test_sample_envelope_matches_work_record_for_all_inputs(monkeypatch, kind, selector, body):
+    # PackedForward decoding below uses a list of events; its msgpack parser is
+    # irrelevant to this boundary and is unavailable in the host test Python.
+    if "msgpack" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "msgpack", types.SimpleNamespace(ExtType=type("ExtType", (), {})))
+    from managed_agent.forward import decode_packet
+
+    spec = SourceSpec(str(uuid4()), kind, selector)
+    stamp = 1796983141.158206
+    fluent_record = {"date": stamp, "delivery_id": str(uuid4()),
+                     "__diploma_path": "/tmp/synthetic.log", "__diploma_offset": 24,
+                     **body}
+    expected = decode_packet([spec.tag, [[stamp, {k: v for k, v in fluent_record.items()
+                                              if k != "date"}]], {"chunk": "work"}])[1][0]
+    actual = sample._sample_envelope(spec, fluent_record.copy())
+    assert actual == {"timestamp": expected["timestamp"], "log": expected["log"]}
+    assert "delivery_id" not in actual["log"]
+    assert "__diploma_path" not in actual["log"]
 
 
 @pytest.mark.parametrize("log", [
@@ -174,6 +203,27 @@ def test_sample_replay_keeps_ids_for_same_run_and_separates_equal_lines():
     assert [ordinal for _, ordinal in sent[0]] == [0, 1]
 
 
+def test_sample_publish_uses_fluent_event_timestamp():
+    source_id, draft_id, run_id = (str(uuid4()) for _ in range(3))
+    sent = []
+
+    class Capture:
+        def send(self, _source_id, _kind, batch, **_kwargs):
+            sent.extend(batch)
+            return len(batch)
+
+    stamp = "2026-12-11T10:20:39.895549+00:00"
+    outcome = publish_records(
+        SourceSpec(source_id, "winevtlog", "SyntheticChannel"),
+        [{"timestamp": stamp, "log": '{"EventID": 62}'}], 15,
+        "end_of_available_history", draft_id=draft_id,
+        sample_run_id=run_id, ingest=Capture(),
+    )
+    assert outcome["status"] == "applied"
+    assert sent[0]["timestamp"] == stamp
+    assert sent[0]["log"] == '{"EventID": 62}'
+
+
 def test_sample_batch_preserves_ordinals_across_https_encoding():
     agent_id, input_id, draft_id, run_id = (str(uuid4()) for _ in range(4))
     records = [{"delivery_id": str(uuid4()), "timestamp": "2026-12-08T00:00:00Z",
@@ -269,6 +319,32 @@ def test_tail_sample_distinguishes_confirmed_denial_from_missing_file(tmp_path, 
         tmp_path / "fluent-bit", tmp_path, tmp_path / "ca.pem")
     assert (records, size, reason, matches) == (
         [], 0, "source_access_denied", [str(denied)])
+
+
+def test_system_sample_waits_for_a_delayed_existing_event(tmp_path, monkeypatch):
+    if "msgpack" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "msgpack", types.SimpleNamespace(ExtType=type("ExtType", (), {})))
+    kind, selector = ("winevtlog", "Security") if sys.platform == "win32" else (
+        "journald", "synthetic.service")
+    event = {"date": 1796986800.0, "delivery_id": str(uuid4()),
+             "MESSAGE": "delayed synthetic event"}
+    fixture = tmp_path / "delayed.py"
+    fixture.write_text(
+        "import json, time\n"
+        "time.sleep(3)\n"
+        f"print({json.dumps(json.dumps(event))}, flush=True)\n"
+        "time.sleep(5)\n", encoding="utf-8")
+    original_popen = sample.subprocess.Popen
+    monkeypatch.setattr(sample.subprocess, "Popen", lambda *_args, **kwargs:
+                        original_popen([sys.executable, "-u", str(fixture)], **kwargs))
+    monkeypatch.setattr(sample, "MAX_READ_SECONDS", 8)
+
+    result, _, reason, _ = sample.collect_tail(
+        SourceSpec(str(uuid4()), kind, selector),
+        tmp_path / "fluent-bit", tmp_path, tmp_path / "ca.pem")
+    assert len(result) == 1
+    assert json.loads(result[0]["log"])["MESSAGE"] == "delayed synthetic event"
+    assert reason == "end_of_available_history"
 
 
 def test_connection_and_incomplete_confirmation_keep_batch_unconfirmed(tmp_path, monkeypatch):

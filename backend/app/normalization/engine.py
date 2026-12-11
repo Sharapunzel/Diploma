@@ -77,7 +77,7 @@ class NormalizationEngine:
             raise RuleValidationError("Rule must contain finite JSON values") from error
         encoded = serialized.encode("utf-8")
         if len(encoded) > MAX_RULE_BYTES:
-            raise RuleValidationError("Rule exceeds size or nesting limits")
+            raise RuleValidationError("Rule exceeds size limit", parameter="rule_size")
         digest = hashlib.sha256(encoded).hexdigest()
         key = (
             "saved" if normalizer_id is not None else "preview",

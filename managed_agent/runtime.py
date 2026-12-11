@@ -749,7 +749,7 @@ class AgentRuntime:
                 child = start_restricted([*read_command, "--output-file",
                                           str(output_path)], self.child_identity, output)
                 try:
-                    finished = child.wait(timeout=MAX_READ_SECONDS + 5)
+                    finished = child.wait(timeout=MAX_READ_SECONDS + 15)
                 finally:
                     if child.poll() is None:
                         child.kill()
@@ -762,7 +762,7 @@ class AgentRuntime:
                 output_path.unlink(missing_ok=True)
         else:
             read = subprocess.run(read_command, env=environment, capture_output=True,
-                                  timeout=MAX_READ_SECONDS + 5, check=False, **kwargs)
+                                  timeout=MAX_READ_SECONDS + 15, check=False, **kwargs)
             if read.returncode != 0 or len(read.stdout) > 2 * 1024 * 1024:
                 raise RuntimeError("sample source unavailable")
             result = json.loads(read.stdout)

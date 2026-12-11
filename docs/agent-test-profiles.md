@@ -1,5 +1,7 @@
 # Проверочные профили агентов
 
+Для нативных проверок на локальных Hyper-V VM сначала прочитайте [инструкцию по VM](test-vms.md). Контейнерные профили ниже не требуют запуска этих VM.
+
 ## TASK-51: итоговый HTTPS-путь
 
 Адресные регрессии FIX-TASK-51-7:
@@ -92,6 +94,23 @@ MSI прошёл повторный VM-прогон 20/20. На Windows неве
 | Постоянные браузерные сценарии | Playwright на подготовленном изолированном development/production-контуре; ограничения текущих команд описаны ниже |
 | Запуск, повторный запуск, HTTP(S), сессия, OIDC и TLS | `python -B scripts/agent_test_profiles.py smoke-development` и `python -B scripts/agent_test_profiles.py smoke-production` |
 | Управляемый HTTPS агент, Kafka и ECS | `python -B scripts/agent_test_profiles.py managed-development` и `python -B scripts/agent_test_profiles.py managed-production` |
+
+Адресная регрессия TASK-62 для итогового DEB 0.1.10:
+
+```powershell
+python -B scripts/agent_test_profiles.py managed-development --managed-journal-probe-e2e
+```
+
+Профиль устанавливает пакет в собственном Ubuntu-контейнере, импортирует одну
+синтетическую запись journald и запускает установленный агент с Fluent Bit.
+Сверяются сохранённый сервером `sample.log`, результат preview фиксированного
+RuleV1, рабочий `log`, `ParsedLog.raw` и ECS `event.original` одного события. После повторной пробы
+активного входа проверяются неизменность курсора и отсутствие нового ECS-события.
+В том же установленном пакете отдельные входы `file` и `glob` сверяют две
+строки, пути с пробелами и экранированное содержимое в серверной пробе, Kafka
+и сохранённых ECS-событиях.
+Применяются отдельные Docker-проект, PostgreSQL, Kafka, HTTPS и автоматическая
+очистка по `resource-policy.md`; рабочая БД и пользовательские журналы не читаются.
 
 Короткий итоговый путь TASK-55 запускается отдельно:
 

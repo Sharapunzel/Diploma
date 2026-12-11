@@ -14,6 +14,7 @@ import {
   sampleProgress,
 } from "../../features/agents/managedProgress";
 import { ConfirmationDialog } from "../../shared/ui/ConfirmationDialog";
+import { SampleLogView } from "../../shared/ui/SampleLogView";
 import { previewReasons, previewStatusLabel } from "./normalizerFeedback";
 import { safeDebugReport, type DebugOutcome } from "./debugReport";
 import styles from "./SourceDebugPanel.module.css";
@@ -98,12 +99,14 @@ type UnknownSample = {
 type Props = {
   service: NormalizersApi;
   currentRule: () => RuleV1 | null;
+  ruleText: string;
   onSessionChange: (value: boolean) => void;
 };
 
 export function SourceDebugPanel({
   service,
   currentRule,
+  ruleText,
   onSessionChange,
 }: Props) {
   const { api, session } = useStores();
@@ -142,6 +145,7 @@ export function SourceDebugPanel({
   const nextRef = useRef(0);
   const activeRef = useRef(false);
   const requestSeq = useRef(0);
+  const previousRuleText = useRef(ruleText);
   const sampleMatches =
     input?.sample_ready &&
     sampleRunId &&
@@ -180,7 +184,13 @@ export function SourceDebugPanel({
     setInspected(null);
     setPageOk(1);
     setPageFailed(1);
+    setConfirmAction(null);
   }, [stop]);
+  useEffect(() => {
+    if (previousRuleText.current === ruleText) return;
+    previousRuleText.current = ruleText;
+    reset();
+  }, [ruleText, reset]);
   useEffect(() => onSessionChange(hasSession), [hasSession, onSessionChange]);
   useEffect(() => {
     if (!session.has("agents.read") || !session.has("agents.write")) return;
@@ -239,7 +249,15 @@ export function SourceDebugPanel({
         });
     }, 2500);
     return () => window.clearTimeout(timeout);
-  }, [input, inputId, managed, observationAttempt, reset, sampleRunId]);
+  }, [
+    input,
+    inputId,
+    managed,
+    observationAttempt,
+    reset,
+    ruleText,
+    sampleRunId,
+  ]);
   function withLossConfirmation(action: () => void) {
     if (hasSession) setConfirmAction(() => action);
     else action();
@@ -764,9 +782,17 @@ export function SourceDebugPanel({
                 в текущей пробе
               </h3>
               <p>Номер показывает порядок чтения в текущей пробе.</p>
-              <pre className={styles.raw}>
-                {displayedRecord?.log ?? "Проверка ещё не запускалась."}
-              </pre>
+              {displayedRecord && (
+                <p>Время записи: {displayedRecord.timestamp}</p>
+              )}
+              {displayedRecord ? (
+                <SampleLogView
+                  log={displayedRecord.log}
+                  className={styles.raw}
+                />
+              ) : (
+                <pre className={styles.raw}>Проверка ещё не запускалась.</pre>
+              )}
             </>
           )}
         </>

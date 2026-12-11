@@ -3,7 +3,7 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="Diploma Managed Log Agent"
            Manufacturer="Diploma project"
-           Version="0.1.8"
+           Version="0.1.10"
            UpgradeCode="7D1472D1-53F8-45CA-9B9E-C73AA404C3B5"
            Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer managed agent is already installed." />

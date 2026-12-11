@@ -514,7 +514,7 @@ def test_compact_float_normalizer_with_large_sql_text_has_full_catalog(database,
         stored, sql_bytes = session.execute(select(Normalizer.rule,
             func.octet_length(Normalizer.rule.cast(Text))).where(Normalizer.id == normalizer)).one()
     python_bytes = len(json.dumps(stored, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-    assert python_bytes <= MAX_RULE_BYTES < sql_bytes < FieldCatalogLimits().json_bytes
+    assert python_bytes <= MAX_RULE_BYTES and python_bytes < sql_bytes < FieldCatalogLimits().json_bytes
     compile_rule(stored, catalog)
     expected_names = set(targets) | {"@timestamp", "ecs.version", "event.original"}
     result = read(database, catalog, source)

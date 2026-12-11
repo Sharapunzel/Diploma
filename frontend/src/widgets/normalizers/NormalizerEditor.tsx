@@ -1595,10 +1595,12 @@ export function NormalizerEditor({
       (file.type !== "" &&
         file.type !== "application/json" &&
         file.type !== "text/json") ||
-      file.size > 65536 ||
+      file.size > 4_000_000 ||
       !file.size
     ) {
-      setValidation("Выберите JSON-файл размером до 64 КБ.");
+      setValidation(
+        "Выберите JSON-файл размером до 4 МБ. Серверный предел правила — 200 000 байт UTF-8 после сериализации.",
+      );
       return;
     }
     try {
@@ -2177,6 +2179,10 @@ export function NormalizerEditor({
                   }}
                 />,
               )}
+              <p className={styles.muted}>
+                Серверный предел правила — 200 000 байт UTF-8 после
+                сериализации. Файл импорта с отступами может быть больше.
+              </p>
             </>
           ) : (
             <>
@@ -2440,6 +2446,7 @@ export function NormalizerEditor({
             <SourceDebugPanel
               service={service}
               currentRule={currentRule}
+              ruleText={text}
               onSessionChange={setDebugSession}
             />
           ) : (

@@ -12,7 +12,7 @@ from pathlib import Path
 from confluent_kafka.admin import AdminClient, NewTopic
 from managed_agent_prototype import invoke, kafka_options, make_volume, remove_volume
 
-RELEASE = "0.1.8"
+RELEASE = "0.1.10"
 PACKAGE_IMAGES = {"ubuntu2404": "ubuntu:24.04", "ubuntu2604": "ubuntu:26.04",
                   "debian13": "debian:13", "rocky95": "rockylinux/rockylinux:9.5",
                   "rocky103": "rockylinux/rockylinux:10.3"}

@@ -12,8 +12,9 @@ COPY --from=fluent /fluent-bit/bin/fluent-bit /build/fluent-bit
 COPY --from=fluent /usr/lib/x86_64-linux-gnu /build/fluent-libs
 RUN mkdir -p /opt && ln -s /build /opt/diploma-managed-agent \
     && cp /src/packaging/fluent-bit-wrapper /build/fluent-bit-wrapper \
+    && sed -i 's/\r$//' /build/fluent-bit-wrapper \
     && chmod +x /build/fluent-bit-wrapper
-ARG RPM_VERSION=0.1.8
+ARG RPM_VERSION=0.1.10
 RUN /build/fluent-libs/ld-linux-x86-64.so.2 --library-path /build/fluent-libs /build/fluent-bit --version \
     && /build/dist/managed-agent version \
     && (timeout -k 2 4 /build/dist/managed-agent --state-dir /build/rpm-smoke run \

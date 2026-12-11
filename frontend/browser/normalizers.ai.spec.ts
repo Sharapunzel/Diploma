@@ -238,7 +238,7 @@ test("import retains invalid JSON and prompt omits draft and log", async ({
     () => (window as Window & { copied?: string[] }).copied || [],
   );
   expect(copied).toHaveLength(1);
-  expect(copied[0]).toContain("версия промпта 3");
+  expect(copied[0]).toContain("версия промпта 4");
   expect(copied[0]).toContain("Сначала выясните недостающие сведения");
   expect(copied[0]).toContain("Режим разбора ошибки");
   expect(copied[0]).not.toContain(raw);

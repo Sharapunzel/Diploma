@@ -122,6 +122,8 @@ function pathString(path: (string | number)[]): string {
 }
 
 function compileMessage(parameter: string): string {
+  if (parameter === "rule_size")
+    return "Правило превышает 200 000 байт UTF-8 после серверной сериализации. Сократите правило.";
   if (parameter.includes("key/priority"))
     return "Ключ или приоритет варианта повторяется. Задайте уникальные значения.";
   if (parameter.includes("source"))

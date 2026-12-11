@@ -70,7 +70,7 @@ from app.models import (
     Source,
     User,
 )
-from app.normalization.schema import ValueSource
+from app.normalization.schema import RuleV1, ValueSource
 from app.oidc import AuthlibOidcClient, OidcDevBackchannelTransport
 from app.oidc_provider import ProviderInput
 from app.oidc_provider import _safe_url as safe_oidc_url
@@ -466,6 +466,69 @@ def test_normalizer_preview_crud_and_rule_errors(client, auth_database):
                          json={"rule": payload["rule"], "version": 1}, headers=headers)
     assert stale.status_code == 409 and stale.json()["code"] == "version_conflict"
     assert client.get(f"/api/v1/normalizers/{normalizer['id']}").json()["rule"] == revised
+
+
+def test_large_normalizer_rule_preview_crud_and_template(client, auth_database):
+    headers = admin_headers(client, auth_database)
+    candidates = [{"extract": {"message": "Message"},
+                   "set": {f"padding_{index:02}": "x" * 100 for index in range(32)}}
+                  for _ in range(8)]
+    large = {"format_version": 1, "variants": [{"key": "security", "priority": 10,
+        "when": {"kind": "contains", "value": "Message"}, "blocks": [
+            {"key": "event", "kind": "json", "candidates": candidates},
+            {"key": "message", "kind": "map_ecs", "target": "message",
+             "source": {"ref": "event.message"}, "required": True},
+        ]}]}
+    def canonical_size():
+        canonical = RuleV1.model_validate(large).model_dump(mode="json", exclude_none=True)
+        return len(json.dumps(canonical, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+
+    size = canonical_size()
+    difference, remainder = divmod(200_000 - size, 256)
+    for candidate_index, candidate in enumerate(candidates):
+        for index in range(32):
+            candidate["set"][f"padding_{index:02}"] += "x" * (
+                difference + (candidate_index * 32 + index < remainder))
+    assert canonical_size() == 200_000
+    sample = {"timestamp": "2026-12-11T00:00:00Z", "log": '{"Message":"hello"}'}
+    preview = client.post("/api/v1/normalizers/preview", json={"rule": large, "sample": sample},
+                          headers=headers)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["ecs_data"]["message"] == "hello"
+
+    created = client.post("/api/v1/normalizers", json={"name": "large-rule", "rule": large},
+                          headers=headers)
+    assert created.status_code == 201 and created.json()["version"] == 1
+    normalizer_id = created.json()["id"]
+    updated = client.patch(f"/api/v1/normalizers/{normalizer_id}",
+                           json={"rule": large, "version": 1}, headers=headers)
+    assert updated.status_code == 200 and updated.json()["version"] == 2
+    template = client.post("/api/v1/normalizer-templates",
+                           json={"name": "large-template", "rule": large}, headers=headers)
+    assert template.status_code == 201
+    assert client.get(f"/api/v1/normalizer-templates/{template.json()['id']}",
+                      headers=headers).json()["rule"] == RuleV1.model_validate(large).model_dump(
+                          mode="json", exclude_none=True)
+
+    candidates[0]["set"]["padding_00"] += "x"
+    assert canonical_size() == 200_001
+    requests = [
+        client.post("/api/v1/normalizers/preview", json={"rule": large, "sample": sample}, headers=headers),
+        client.post("/api/v1/normalizers", json={"name": "too-large", "rule": large}, headers=headers),
+        client.patch(f"/api/v1/normalizers/{normalizer_id}",
+                     json={"rule": large, "version": 2}, headers=headers),
+        client.post("/api/v1/normalizer-templates", json={"name": "too-large", "rule": large},
+                    headers=headers),
+    ]
+    assert all(response.status_code == 422
+               and response.json()["code"] == "normalizer_rule_invalid"
+               and response.json()["details"]["parameter"] == "rule_size"
+               for response in requests), [(response.status_code, response.json().get("code"),
+                                            response.json().get("details")) for response in requests]
+    assert client.delete(f"/api/v1/normalizer-templates/{template.json()['id']}",
+                         headers=headers).status_code == 204
+    assert client.delete(f"/api/v1/normalizers/{normalizer_id}?version=2",
+                         headers=headers).status_code == 204
 
 
 def test_normalizer_value_source_variants_are_accepted_and_exclusive(client, auth_database):

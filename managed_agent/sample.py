@@ -29,6 +29,19 @@ MAX_CONTENT_BYTES = 1024 * 1024
 MAX_READ_SECONDS = 30
 
 
+def _sample_envelope(spec: SourceSpec, body: dict) -> dict[str, str] | None:
+    """Apply the unchanged work receiver's formatter to a stdout event."""
+    from .forward import ForwardProtocolError, decode_packet
+
+    event_time = body.pop("date", None)
+    try:
+        _, decoded, _ = decode_packet(
+            [spec.tag, [[event_time, body]], {"chunk": "sample"}])
+    except ForwardProtocolError:
+        return None
+    return {"timestamp": decoded[0]["timestamp"], "log": decoded[0]["log"]}
+
+
 def _confirmed_file_access_denied(spec: SourceSpec) -> bool:
     """Only report an OS-confirmed read denial on an identified regular file."""
     paths = ([spec.selector] if spec.kind == "file"
@@ -71,8 +84,8 @@ def _sample_directory(parent: Path) -> Iterator[Path]:
 
 
 def collect_tail(spec: SourceSpec, fluent_bin: Path, probe_parent: Path,
-                 ca_file: Path) -> tuple[list[str], int, str, list[str]]:
-    """Use Fluent Bit Tail itself for file selection and the one-shot sample."""
+                 ca_file: Path) -> tuple[list[dict[str, str]], int, str, list[str]]:
+    """Read an isolated Fluent Bit input and format it as the work receiver does."""
     started = time.monotonic()
     with _sample_directory(probe_parent) as root:
         (root / "storage").mkdir()
@@ -88,7 +101,7 @@ def collect_tail(spec: SourceSpec, fluent_bin: Path, probe_parent: Path,
         process = subprocess.Popen([str(fluent_bin), "-c", str(config_path)],
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                    env=system_command_env())
-        lines: queue.Queue[str] = queue.Queue(maxsize=128)
+        lines: queue.Queue[dict[str, str]] = queue.Queue(maxsize=128)
 
         def drain() -> None:
             assert process.stdout is not None
@@ -97,35 +110,49 @@ def collect_tail(spec: SourceSpec, fluent_bin: Path, probe_parent: Path,
                     body = json.loads(raw)
                 except (UnicodeDecodeError, ValueError):
                     continue
-                if isinstance(body, dict) and isinstance(body.get("log"), str):
-                    try:
-                        lines.put(body["log"], timeout=0.1)
-                    except queue.Full:
-                        return
+                if not isinstance(body, dict):
+                    continue
+                # The stdout plugin adds `date` around the Fluent Bit record.
+                # Forward transports that value as the event timestamp instead.
+                record = _sample_envelope(spec, body)
+                if record is None:
+                    continue
+                try:
+                    lines.put(record, timeout=0.1)
+                except queue.Full:
+                    return
 
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
-        records: list[str] = []
+        records: list[dict[str, str]] = []
         total = 0
         reason = "end_of_available_history"
+        last_record_at: float | None = None
         try:
             while time.monotonic() - started < MAX_READ_SECONDS:
                 try:
-                    line = lines.get(timeout=0.1)
+                    record = lines.get(timeout=0.1)
                 except queue.Empty:
-                    # Two refresh cycles allow Tail to discover every current
-                    # match without assuming an ordering of files.
-                    if time.monotonic() - started >= min(MAX_READ_SECONDS, max(2, 2 * spec.refresh_interval)):
-                        break
                     if process.poll() is not None:
-                        raise OSError("Tail sample reader stopped")
+                        raise OSError("Fluent Bit sample reader stopped")
+                    # Tail discovers current files within two refresh cycles.
+                    # System journals can take longer to open and scan; an
+                    # empty queue after two seconds does not prove they are empty.
+                    idle = max(2, 2 * (spec.refresh_interval if spec.kind in {"file", "glob"}
+                                       else spec.interval_sec))
+                    if spec.kind in {"file", "glob"}:
+                        if time.monotonic() - started >= min(MAX_READ_SECONDS, idle):
+                            break
+                    elif last_record_at is not None and time.monotonic() - last_record_at >= idle:
+                        break
                     continue
-                size = len(line.encode("utf-8"))
+                size = len(record["log"].encode("utf-8"))
                 if total + size > MAX_CONTENT_BYTES:
                     reason = "content_limit"
                     break
-                records.append(line)
+                records.append(record)
                 total += size
+                last_record_at = time.monotonic()
                 if len(records) >= MAX_RECORDS:
                     reason = "record_limit"
                     break
@@ -152,9 +179,9 @@ def collect_tail(spec: SourceSpec, fluent_bin: Path, probe_parent: Path,
                               "AND name = 'in_tail_files'").fetchone():
                     matches = sorted({row[0] for row in db.execute(
                         "SELECT name FROM in_tail_files")})
-        if not records and _confirmed_file_access_denied(spec):
+        if spec.kind in {"file", "glob"} and not records and _confirmed_file_access_denied(spec):
             return [], 0, "source_access_denied", matches
-        if not matches:
+        if spec.kind in {"file", "glob"} and not matches:
             return [], 0, "no_matching_files", []
         return records, total, reason, matches
 
@@ -269,7 +296,7 @@ def run_sample(spec: SourceSpec, *, draft_id: str, sample_run_id: str,
                            ingest=ingest)
 
 
-def publish_records(spec: SourceSpec, records: list[str], content_bytes: int,
+def publish_records(spec: SourceSpec, records: list[str | dict[str, str]], content_bytes: int,
                     reason: str, *, draft_id: str, sample_run_id: str,
                     ingest: IngestClient) -> dict:
     UUID(draft_id)
@@ -283,10 +310,13 @@ def publish_records(spec: SourceSpec, records: list[str], content_bytes: int,
         return {"status": "applied", "count": 0, "content_bytes": 0,
                 "reason": reason, "empty": True}
     namespace = UUID(sample_run_id)
-    batch = [{"timestamp": datetime.now(UTC).isoformat(), "log": line,
+    batch = [{"timestamp": (line["timestamp"] if isinstance(line, dict)
+                            else datetime.now(UTC).isoformat()),
+              "log": (line["log"] if isinstance(line, dict) else line),
               "ordinal": index,
               "delivery_id": str(uuid5(namespace,
-                                       f"{draft_id}:{spec.source_id}:{index}:{line}"))}
+                                       f"{draft_id}:{spec.source_id}:{index}:"
+                                       f"{line['log'] if isinstance(line, dict) else line}"))}
              for index, line in enumerate(records)]
     try:
         confirmed = ingest.send(None, "sample", batch, input_id=spec.source_id,

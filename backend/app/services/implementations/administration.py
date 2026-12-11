@@ -466,7 +466,7 @@ class NormalizerAdministration:
                 if self.normalizers.has_sources(normalizer_id):
                     fail("normalizer_source_attached",
                          "Detach and drain sources before changing the normalizer rule", 409)
-                values["rule"] = self._validate_rule(values["rule"])
+                values["rule"] = self._validate_rule(data.rule)
             updated = self.normalizers.update_versioned(normalizer, values, data.version, now())
             if updated is None:
                 self.uow.rollback()
