@@ -2430,6 +2430,7 @@ def main() -> None:
                 command([*compose, "run", "--rm", "--no-deps", "ml-verification",
                          "python", "scripts/run_tests.py", "--temporary", "--pytest",
                          *(args.pytest or ["tests/ml/rcf_gate.py", "tests/ml/rcf_service.py",
+                                          "tests/ml/test_rcf_entity_behaviour.py",
                                           "tests/test_detector_numeric.py", "tests/test_detector_rules.py",
                                           "tests/ml/rcf_worker.py", "tests/test_model_runtime.py", "tests/ml/event_time.py",
                                           "tests/ml/rcf_migrations.py"])], env=env, timeout=600)

@@ -11,7 +11,7 @@ import {
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { observer } from "mobx-react-lite";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { useStores } from "../../app/providers/StoresProvider";
 import { executionStates, type DetectorSummary } from "../../app/api/detectors";
 import { exact } from "../../app/api/aggregateJson";
@@ -53,18 +53,20 @@ const DetectorRowActions = observer(
 
 export const DetectorsPage = observer(() => {
   const { detectors, session } = useStores();
+  const [searchParams] = useSearchParams();
+  const kind = searchParams.get("kind") === "entity" ? "entity" : "general";
   const s = detectors.list;
   const [filters, setFilters] = useState<{
     aggregate: string;
     execution: string;
   } | null>(null);
   useEffect(() => {
-    void s.load();
+    void s.selectKind(kind);
     return () => {
       s.lifecycle.cancel("read");
       s.lifecycle.cancel("load");
     };
-  }, [s]);
+  }, [s, kind]);
   useEffect(() => {
     setFilters(null);
   }, [s, session.version]);
@@ -166,10 +168,33 @@ export const DetectorsPage = observer(() => {
     });
   return (
     <div className={styles.page}>
+      <nav aria-label="Виды детекторов" className={styles.inline}>
+        {kind === "entity" ? (
+          <Link to="/detectors">Детекторы</Link>
+        ) : (
+          <strong>Детекторы</strong>
+        )}
+        <span aria-hidden="true">/</span>
+        {kind === "entity" ? (
+          <strong>Детекторы сущностей</strong>
+        ) : (
+          <Link to="/detectors?kind=entity">Детекторы сущностей</Link>
+        )}
+      </nav>
       <div className={styles.toolbar}>
         {canWrite && (
-          <Link to="/detectors/new">
-            <Button type="primary">Создать детектор</Button>
+          <Link
+            to={
+              kind === "entity"
+                ? "/detectors/new?kind=entity"
+                : "/detectors/new"
+            }
+          >
+            <Button type="primary">
+              {kind === "entity"
+                ? "Создать детектор сущностей"
+                : "Создать детектор"}
+            </Button>
           </Link>
         )}
         <Button
@@ -192,7 +217,14 @@ export const DetectorsPage = observer(() => {
           onClose={() => s.clearNotice()}
         />
       )}
-      <section className={styles.panel} aria-label="Список детекторов">
+      <section
+        className={styles.panel}
+        aria-label={
+          kind === "entity"
+            ? "Список детекторов сущностей"
+            : "Список детекторов"
+        }
+      >
         {s.error !== null && (
           <DetectorError error={s.error} onRetry={() => void s.load()} />
         )}
@@ -214,7 +246,9 @@ export const DetectorsPage = observer(() => {
                       ? "Список недоступен"
                       : s.aggregate || s.execution
                         ? "По фильтрам ничего не найдено"
-                        : "Детекторов пока нет"
+                        : kind === "entity"
+                          ? "Детекторов сущностей пока нет"
+                          : "Детекторов пока нет"
                   }
                 />
               ),

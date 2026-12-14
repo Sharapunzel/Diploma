@@ -31,6 +31,7 @@ ExecutionState = Literal["created", "requested", "starting", "running", "stopped
 ModelState = Literal["waiting", "warming", "ready", "error", "stopped"]
 HistoryMode = Literal["automatic", "manual"]
 EvaluationMode = Literal["after_warmup", "now", "custom"]
+DetectorKind = Literal["general", "entity"]
 
 
 class ModelOptions(BaseModel):
@@ -49,6 +50,12 @@ class ModelOptions(BaseModel):
 class DetectorHistoryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     aggregate_id: UUID
+    kind: DetectorKind = "general"
+    history_k: StrictInt | None = None
+    include_time_of_day: StrictBool = False
+    entity_search: Annotated[str, Field(max_length=200)] | None = None
+    entity_limit: Annotated[StrictInt, Field(ge=1, le=50)] = 20
+    entity_offset: Annotated[StrictInt, Field(ge=0, le=100000)] = 0
     accelerated: StrictBool = False
     include_empty_windows: StrictBool = False
     allow_empty_incomplete: StrictBool = False
@@ -80,6 +87,13 @@ class DetectorHistoryRequest(BaseModel):
             raise ValueError("Начало и конец задаются только при ручном выборе периода")
         if (self.evaluation_mode == "custom") != (self.evaluation_start_utc is not None):
             raise ValueError("Дата начала оценок обязательна только при выборе даты и времени")
+        if self.kind == "entity":
+            if self.history_k is None or self.history_k < 1:
+                raise ValueError("Для детектора по сущностям требуется положительное K")
+            if self.include_empty_windows or self.allow_empty_incomplete:
+                raise ValueError("Детектор по сущностям не принимает настройки пустых окон")
+        elif self.history_k is not None or self.include_time_of_day:
+            raise ValueError("Личные нормы и время суток доступны только детектору по сущностям")
         return self
 
 
@@ -188,6 +202,87 @@ class DetectorHistoryCheck(BaseModel):
     required_coverage_seconds: int = 0
     eligible_coverage_seconds: float = 0
     zeroed_windows: int = 0
+    entity_history: "EntityHistorySummary | None" = None
+
+
+class EntityNorm(BaseModel):
+    feature_key: str
+    feature_name: str
+    actual: str | None = None
+    initial_median: str | None = None
+    initial_mad: str | None = None
+    initial_scale: str | None = None
+    current_median: str | None = None
+    current_mad: str | None = None
+    current_scale: str | None = None
+    evaluation_current_median: str | None = None
+    evaluation_current_mad: str | None = None
+    evaluation_current_scale: str | None = None
+    deviation_current: str | None = None
+    deviation_initial: str | None = None
+    quality: str | None = None
+    period_start_utc: UtcDateTime | None = None
+    period_end_utc: UtcDateTime | None = None
+    evaluation_period_start_utc: UtcDateTime | None = None
+    evaluation_period_end_utc: UtcDateTime | None = None
+
+
+class EntityStatus(BaseModel):
+    entity_key: str
+    value_type: Literal["string", "number", "boolean"]
+    value_json: str
+    n: int
+    k: int
+    candidates: int = 0
+    selected: int = 0
+    share: float = 0
+    status: str
+    reason: str | None = None
+    learning_windows: list[DetectorHistorySpan] = Field(default_factory=list)
+    candidate_windows: list[DetectorHistorySpan] = Field(default_factory=list)
+    selected_windows: list[DetectorHistorySpan] = Field(default_factory=list)
+    norms: list[EntityNorm] = Field(default_factory=list)
+    time_coordinates: "EntityTimeCoordinates | None" = None
+    prepared_input: list[str] | None = None
+    ml_input: list[float] | None = None
+    score: float | None = None
+    grade: float | None = None
+    confidence: float | None = None
+    last_outcome_kind: Literal["evaluated", "skipped"] | None = None
+    last_outcome_reason: str | None = None
+
+
+class EntityTimeCoordinates(BaseModel):
+    sin: str
+    cos: str
+    midpoint_utc: UtcDateTime
+
+
+class EntityStatusPage(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    items: list[EntityStatus]
+
+
+class EntityCohortMember(BaseModel):
+    entity_key: str
+    selected_inputs: int
+
+
+class EntityHistorySummary(BaseModel):
+    k: int
+    required_inputs: int
+    selected_inputs: int
+    candidate_inputs: int
+    prepared_entities: int
+    observed_entities: int
+    actual_end_utc: UtcDateTime | None = None
+    coverage_seconds: float = 0
+    local_hours: list[int] = Field(default_factory=list)
+    cohort: list[EntityCohortMember] = Field(default_factory=list)
+    cohort_truncated: bool = False
+    page: EntityStatusPage
 
 
 class DetectorFailure(BaseModel):
@@ -217,6 +312,7 @@ class DetectorWindow(BaseModel):
 
 class DetectorSummary(BaseModel):
     id: UUID
+    kind: DetectorKind = "general"
     name: str
     aggregate_id: UUID
     aggregate_name: str
@@ -270,6 +366,11 @@ class DetectorConfig(AdaptedModelOptions):
 
 class DetectorCard(DetectorSummary):
     config: DetectorConfig
+    history_k: int | None = None
+    include_time_of_day: bool = False
+    entity_field: str | None = None
+    timezone: str | None = None
+    entity_history: EntityHistorySummary | None = None
     allow_empty_incomplete: bool = False
     include_empty_windows: bool = True
     allow_warmup_gaps: bool = False

@@ -18,6 +18,13 @@ describe("detector DTO", () => {
     expect(reasonText({ ...reason, code: "unknown" })).not.toContain(
       "private traceback",
     );
+    expect(
+      reasonText({
+        code: "resource_limit",
+        message: "private",
+        factor: "coverage_search",
+      }),
+    ).toContain("поиск сбалансированной когорты");
   });
   it("keeps consumed/skipped and evaluated windows distinct with exact indices", () => {
     const window = {

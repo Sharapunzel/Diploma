@@ -3,7 +3,7 @@
 from copy import deepcopy
 from datetime import datetime
 
-from sqlalchemy import Text, func, or_, select
+from sqlalchemy import Text, func, select
 
 from ...aggregation.event_time import MAX_SNAPSHOT_BYTES, EventTimeBudgetError
 from ...models import (
@@ -12,15 +12,7 @@ from ...models import (
     AggregateCommand,
     Detector,
     DetectorWarmup,
-    EntityAggregatePoint,
 )
-
-
-def calculated_window():
-    return or_(AggregateClosure.point_kind != "entity_window",
-        select(EntityAggregatePoint.id).where(
-            EntityAggregatePoint.closure_id == AggregateClosure.origin_point_id,
-            EntityAggregatePoint.features.is_not(None)).exists())
 
 
 def document(row):
@@ -47,7 +39,9 @@ class SqlAlchemyAggregateCleanupQueries:
         for detector in detectors:
             if detector["execution_state"] not in {"requested", "starting", "running"}:
                 continue
-            first = (detector["consumed_index"] + 1 if detector["consumed_index"] is not None
+            first = (detector["consumed_index"] + (0 if detector.get("kind") == "entity"
+                and detector.get("consumed_entity_key") is not None else 1)
+                if detector["consumed_index"] is not None
                 else detector["evaluation_start_index"] if detector["evaluation_start_index"] is not None
                 else schedule.next_index)
             if first is not None and last >= first:
@@ -72,8 +66,9 @@ class SqlAlchemyAggregateCleanupQueries:
         result, after, size = [], None, 0
         def apply_budget():
             self.maintenance_budget(budget) if maintenance else self.read_budget(budget.milliseconds())
-        keys = ("id", "aggregate_id", "name", "config", "config_hash", "feature_keys", "rule_hash",
-                "checkpoint", "consumed_index", "evaluation_start_index", "active_attempt_id",
+        keys = ("id", "aggregate_id", "name", "kind", "history_k", "config", "config_hash",
+                "feature_keys", "rule_hash", "checkpoint", "consumed_index", "consumed_entity_key",
+                "evaluation_start_index", "active_attempt_id",
                 "history_mode", "history_start_utc", "history_end_utc", "evaluation_mode", "evaluation_start_utc",
                 "first_start_requested_at",
                 "include_empty_windows", "allow_empty_incomplete", "allow_warmup_gaps",
@@ -105,15 +100,15 @@ class SqlAlchemyAggregateCleanupQueries:
     def cleanup_count(self, aggregate_id, earliest=None):
         query = select(func.count()).select_from(AggregateClosure).where(
             AggregateClosure.aggregate_id == aggregate_id, AggregateClosure.payload_state == "present",
-            AggregateClosure.calculation_status == "computed", calculated_window())
+            AggregateClosure.calculation_status == "computed")
         if earliest is not None:
             query = query.where(AggregateClosure.window_index >= earliest)
         return self.session.scalar(query)
 
     def cleanup_tail(self, aggregate_id, offset=0):
         row = self.session.scalar(select(AggregateClosure).where(AggregateClosure.aggregate_id == aggregate_id,
-            AggregateClosure.payload_state == "present", AggregateClosure.calculation_status == "computed",
-            calculated_window()).order_by(
+            AggregateClosure.payload_state == "present",
+            AggregateClosure.calculation_status == "computed").order_by(
             AggregateClosure.start_utc.desc(), AggregateClosure.origin_point_id,
             AggregateClosure.point_kind).offset(offset).limit(1))
         return identity(row) if row else None
@@ -181,7 +176,7 @@ class SqlAlchemyAggregateCleanupQueries:
         self.read_budget(min(1000, budget.milliseconds()))
         return list(self.session.scalars(select(AggregateClosure).where(
             AggregateClosure.aggregate_id == aggregate_id, AggregateClosure.payload_state == "present",
-            AggregateClosure.calculation_status == "computed", calculated_window(),
+            AggregateClosure.calculation_status == "computed",
             or_(AggregateClosure.start_utc < at,
                 and_(AggregateClosure.start_utc == at, AggregateClosure.origin_point_id >= point_id))
             ).order_by(AggregateClosure.start_utc, AggregateClosure.origin_point_id.desc()).limit(256)))

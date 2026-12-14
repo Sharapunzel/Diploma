@@ -14,7 +14,9 @@ import {
   type AdaptationSpeed,
   type DetectorCard,
   type DetectorInput,
+  type DetectorKind,
   type DetectorSummary,
+  type EntityPage,
   type EvaluationMode,
   type HistoryCheck,
   type HistoryInput,
@@ -211,6 +213,7 @@ export class CommandStore {
   }
 }
 export class DraftStore {
+  kind: DetectorKind = "general";
   name = "";
   aggregateId = "";
   accelerated = false;
@@ -222,6 +225,12 @@ export class DraftStore {
   sample = "256";
   output = "256";
   seed = "42";
+  historyK = "";
+  includeTimeOfDay = false;
+  entitySearch = "";
+  entityOffset = 0;
+  entityLimit = 20;
+  selectedEntityKey: string | null = null;
   adaptationMode: AdaptationMode = "adaptive";
   adaptationSpeed: AdaptationSpeed = "standard";
   historyMode: HistoryMode = "automatic";
@@ -269,6 +278,40 @@ export class DraftStore {
       ? this.selectedAggregate
       : this.aggregates.find((a) => a.id === this.aggregateId);
   }
+  setKind(value: DetectorKind) {
+    if (this.frozen || this.kind === value) return;
+    this.lifecycle.cancel("catalog-read");
+    this.lifecycle.cancel("catalog");
+    this.cancelHistory();
+    this.kind = value;
+    this.aggregateId = "";
+    this.selectedAggregate = null;
+    this.aggregates = [];
+    this.total = 0;
+    this.query = "";
+    this.catalogQuery = null;
+    this.historyResult = null;
+    this.historyError = null;
+    this.selectedEntityKey = null;
+    this.entitySearch = "";
+    this.entityOffset = 0;
+    this.dirty = true;
+    this.errors = {};
+  }
+  selectEntity(key: string | null) {
+    this.selectedEntityKey = key;
+  }
+  searchEntity(value: string) {
+    if (this.frozen || value === this.entitySearch) return;
+    this.entitySearch = value;
+    this.entityOffset = 0;
+    this.selectedEntityKey = null;
+  }
+  entityPage(offset: number) {
+    if (this.frozen || offset < 0 || !Number.isInteger(offset)) return;
+    this.entityOffset = offset;
+    this.selectedEntityKey = null;
+  }
   get frozen() {
     return (
       this.command.busy ||
@@ -285,6 +328,7 @@ export class DraftStore {
       | "sample"
       | "output"
       | "seed"
+      | "historyK"
       | "historyStart"
       | "historyEnd"
       | "evaluationStart",
@@ -305,6 +349,12 @@ export class DraftStore {
       this.dirty = true;
       this.errors = {};
     }
+  }
+  setTimeOfDay(value: boolean) {
+    if (this.frozen || this.includeTimeOfDay === value) return;
+    this.includeTimeOfDay = value;
+    this.dirty = true;
+    this.errors = {};
   }
   setHistoryOption(
     field: "includeEmptyWindows" | "allowEmptyIncomplete" | "allowWarmupGaps",
@@ -359,6 +409,7 @@ export class DraftStore {
         const page = await this.aggregatesApi.list(0, r.signal, {
           limit: 10,
           state: "active",
+          kind: this.kind,
           ...(query.trim() ? { q: query.trim() } : {}),
         });
         if (r.current())
@@ -390,6 +441,8 @@ export class DraftStore {
     )
       errors.aggregateId =
         "Выберите активный событийный агрегат без паузы и незавершённой очистки. Для прежнего расчёта нужна новая копия.";
+    if (this.selected && this.selected.kind !== this.kind)
+      errors.aggregateId = "Вид агрегата должен совпадать с видом детектора.";
     const read = (key: string, value: string, min?: bigint, max?: bigint) => {
       try {
         return strictInteger(value, min, max);
@@ -412,6 +465,17 @@ export class DraftStore {
         BigInt(maxWarmupWindows - 1),
       ),
       seed = read("seed", this.seed, -(2n ** 63n), 2n ** 63n - 1n);
+    const history_k =
+      this.kind === "entity"
+        ? read("historyK", this.historyK, 1n, BigInt(maxWarmupWindows - 1))
+        : null;
+    if (
+      this.kind === "entity" &&
+      this.includeTimeOfDay &&
+      (this.selected?.duration_seconds ?? 21600) >= 21600
+    )
+      errors.includeTimeOfDay =
+        "Время суток доступно для окон короче шести часов.";
     if (
       sample_size &&
       output_after &&
@@ -462,10 +526,23 @@ export class DraftStore {
       ? null
       : {
           aggregate_id: this.aggregateId,
+          kind: this.kind,
+          ...(this.kind === "entity"
+            ? {
+                history_k,
+                include_time_of_day: this.includeTimeOfDay,
+                entity_search: this.entitySearch.trim(),
+                entity_limit: this.entityLimit,
+                entity_offset: this.entityOffset,
+              }
+            : {}),
           accelerated: this.accelerated,
-          include_empty_windows: this.includeEmptyWindows,
+          include_empty_windows:
+            this.kind === "general" && this.includeEmptyWindows,
           allow_empty_incomplete:
-            this.includeEmptyWindows && this.allowEmptyIncomplete,
+            this.kind === "general" &&
+            this.includeEmptyWindows &&
+            this.allowEmptyIncomplete,
           allow_warmup_gaps: this.allowWarmupGaps,
           step_seconds,
           config: { trees, sample_size, output_after, seed },
@@ -538,8 +615,12 @@ export class DraftStore {
     }
     this.errors = errors;
     if (!body || Object.keys(errors).length) return null;
+    const creation = { ...body };
+    delete creation.entity_search;
+    delete creation.entity_limit;
+    delete creation.entity_offset;
     return {
-      ...body,
+      ...creation,
       name,
       config: {
         ...body.config,
@@ -564,6 +645,11 @@ export class DraftStore {
     this.command.dispose();
     this.name = "";
     this.seed = "42";
+    this.historyK = "";
+    this.includeTimeOfDay = false;
+    this.entitySearch = "";
+    this.entityOffset = 0;
+    this.selectedEntityKey = null;
     this.aggregateId = "";
     this.aggregates = [];
     this.selectedAggregate = null;
@@ -582,6 +668,7 @@ export class ListStore {
   total = 0;
   offset = 0;
   limit = 25;
+  kind: DetectorKind = "general";
   aggregate = "";
   execution = "";
   error: unknown = null;
@@ -596,7 +683,11 @@ export class ListStore {
   }
   load(
     offset = this.offset,
-    filters = { aggregate: this.aggregate, execution: this.execution },
+    filters = {
+      aggregate: this.aggregate,
+      execution: this.execution,
+      kind: this.kind,
+    },
   ) {
     this.lifecycle.cancel("read");
     this.lifecycle.cancel("load");
@@ -608,6 +699,7 @@ export class ListStore {
           {
             limit: this.limit,
             offset,
+            kind: filters.kind,
             ...(filters.aggregate ? { aggregate_id: filters.aggregate } : {}),
             ...(filters.execution
               ? { execution_state: filters.execution }
@@ -622,6 +714,7 @@ export class ListStore {
             this.offset = offset;
             this.aggregate = filters.aggregate;
             this.execution = filters.execution;
+            this.kind = filters.kind;
             this.error = null;
           });
         return r.current();
@@ -663,7 +756,21 @@ export class ListStore {
   filter(aggregate: string, execution: string) {
     this.items = [];
     this.total = 0;
-    return this.load(0, { aggregate, execution });
+    return this.load(0, { aggregate, execution, kind: this.kind });
+  }
+  selectKind(kind: DetectorKind) {
+    if (this.kind === kind) return this.load();
+    this.aggregate = "";
+    this.execution = "";
+    this.kind = kind;
+    this.items = [];
+    this.total = 0;
+    this.offset = 0;
+    return this.load(0, {
+      aggregate: this.aggregate,
+      execution: this.execution,
+      kind,
+    });
   }
   dispose() {
     this.lifecycle.dispose();
@@ -705,6 +812,13 @@ export class DetectorWorkspace {
       this.cards.set(id, c);
     }
     return c;
+  }
+  entities(
+    id: string,
+    params: { search?: string; limit: number; offset: number },
+    signal?: AbortSignal,
+  ): Promise<EntityPage> {
+    return this.api.entities(id, params, signal);
   }
   newDraft() {
     if (this.draft.command.receipt || this.draft.command.deleted) {

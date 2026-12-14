@@ -29,7 +29,13 @@ REASONS = {
     "working_point_not_completed": "Окно ещё не завершено.",
     "aggregate_inactive": "Агрегат недоступен или архивирован.",
     "aggregate_deleted": "Агрегат удалён; дальнейший запуск запрещён.",
-    "detector_kind_mismatch": "Общий детектор нельзя создать для агрегата по сущностям.",
+    "detector_kind_mismatch": "Вид детектора должен совпадать с видом агрегата.",
+    "time_of_day_window_too_long": "Время суток доступно только для окна короче шести часов.",
+    "insufficient_model_inputs": "Недостаточно сбалансированных входов общей модели. Расширьте историю или настройте прогрев.",
+    "personal_warmup": "Сущность пока собирает личную историю для начальной нормы.",
+    "no_entities": "В рассчитанном окне нет точек наблюдаемых сущностей.",
+    "window_complete": "Все сущности рассчитанного окна обработаны.",
+    "entity_point_cleared": "Точка сущности очищена до оценки; позиция сохранена для диагностики.",
     "start_interrupted": "Первоначальный запуск прерван. Требуется новый ручной запуск.",
     "start_failed": "Запуск не завершён. Требуется новый ручной запуск.",
     "execution_failed": "Ошибка исполнения. Требуется новый ручной запуск.",
@@ -107,6 +113,8 @@ def reason_details(reason):
     if prefix == "resource_budget" and factor in {
         "model_seconds", "model_memory", "checkpoint_bytes", "warmup_input_bytes", "model_frame_bytes",
         "warmup_windows", "preparation_seconds",
+        "entity_history_k", "entity_state", "training_inputs", "entity_points",
+        "entity_state_bytes", "entity_page_bytes", "coverage_search",
         "preview_rows", "statement_width", "operator_cost", "total_memory", "array_elements",
     }:
         return {"factor": factor}

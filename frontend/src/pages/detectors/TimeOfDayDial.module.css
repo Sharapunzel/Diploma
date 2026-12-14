@@ -1,0 +1,56 @@
+.dial {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-surface-solid);
+}
+
+.dial svg {
+  flex: none;
+  width: min(120px, 30vw);
+  height: auto;
+}
+
+.dial figcaption {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--color-text-secondary);
+  font-size: 0.875rem;
+}
+
+.dial strong {
+  color: var(--color-text);
+}
+.face {
+  fill: var(--color-surface-raised);
+  stroke: var(--color-border-strong);
+  stroke-width: 2;
+}
+.sector {
+  fill: color-mix(in srgb, var(--color-accent) 45%, transparent);
+  stroke: var(--color-accent-strong);
+  stroke-width: 1;
+}
+.middle {
+  stroke: var(--color-text);
+  stroke-width: 2;
+}
+.center {
+  fill: var(--color-text);
+}
+
+@media (max-width: 500px) {
+  .dial {
+    align-items: flex-start;
+  }
+  .dial svg {
+    width: 80px;
+  }
+}

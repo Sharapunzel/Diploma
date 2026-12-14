@@ -3,6 +3,7 @@ export const at = "2026-11-10T00:00:00Z";
 export function fixture() {
   return {
     id,
+    kind: "general",
     name: "RCF",
     aggregate_id: id,
     aggregate_name: "Агрегат",

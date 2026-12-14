@@ -65,6 +65,16 @@ class Detector(Base):
             "AND history_start_utc < history_end_utc)", name="history_period_valid"),
         CheckConstraint("(evaluation_mode IN ('legacy','after_warmup','now') AND evaluation_start_utc IS NULL) OR "
             "(evaluation_mode = 'custom' AND evaluation_start_utc IS NOT NULL)", name="evaluation_mode_valid"),
+        CheckConstraint("(kind = 'general' AND history_k IS NULL AND include_time_of_day = false "
+            "AND time_encoding_version IS NULL AND consumed_entity_key IS NULL) OR "
+            "(kind = 'entity' AND history_k IS NOT NULL AND history_k BETWEEN 1 AND 4095 AND "
+            "include_empty_windows = false AND allow_empty_incomplete = false AND "
+            "((include_time_of_day = true AND time_encoding_version IS NOT NULL AND "
+            "time_encoding_version = 'quadrant_half_even_1e-6_v1') OR "
+            "(include_time_of_day = false AND time_encoding_version IS NULL)) AND "
+            "(consumed_entity_key IS NULL OR (consumed_index IS NOT NULL AND "
+            "length(consumed_entity_key) = 64)))",
+            name="kind_settings_valid"),
         Index("ix_detector_aggregate", "aggregate_id"),
         {"schema": "logs"},
     )
@@ -74,6 +84,10 @@ class Detector(Base):
     created_by: Mapped[UUID] = mapped_column()
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     config: Mapped[dict] = mapped_column(JSONB)
+    kind: Mapped[str] = mapped_column(Text, server_default="general")
+    history_k: Mapped[int | None] = mapped_column(BigInteger)
+    include_time_of_day: Mapped[bool] = mapped_column(server_default=false())
+    time_encoding_version: Mapped[str | None] = mapped_column(Text)
     config_hash: Mapped[str] = mapped_column(Text)
     feature_keys: Mapped[list] = mapped_column(JSONB)
     feature_names: Mapped[list] = mapped_column(JSONB)
@@ -98,6 +112,7 @@ class Detector(Base):
         deferrable=True, initially="DEFERRED", ondelete="RESTRICT"))
     evaluation_start_index: Mapped[int | None] = mapped_column(BigInteger)
     consumed_index: Mapped[int | None] = mapped_column(BigInteger)
+    consumed_entity_key: Mapped[str | None] = mapped_column(Text)
     evaluated_index: Mapped[int | None] = mapped_column(BigInteger)
     checkpoint: Mapped[dict | None] = mapped_column(JSONB)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -158,10 +173,31 @@ class DetectorWarmup(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class DetectorEntityState(Base):
+    """Bounded personal history and norms for one observed value of a detector."""
+
+    __tablename__ = "detector_entity_states"
+    __table_args__ = (
+        CheckConstraint("length(entity_key) = 64", name="entity_key_valid"),
+        CheckConstraint("jsonb_typeof(state) = 'object' AND "
+            "octet_length(state::text) + "
+            "coalesce(octet_length(last_outcome::text), 0) <= 67108864", name="state_size_valid"),
+        {"schema": "logs"},
+    )
+    detector_id: Mapped[UUID] = mapped_column(ForeignKey("logs.detectors.id", ondelete="RESTRICT"), primary_key=True)
+    entity_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    state: Mapped[dict] = mapped_column(JSONB(none_as_null=True))
+    last_outcome: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class DetectorOutcome(Base):
     __tablename__ = "detector_outcomes"
     __table_args__ = (
-        Index("uq_detector_outcome_input", "detector_id", "working_point_id", unique=True),
+        Index("uq_detector_outcome_input", "detector_id", "working_point_id", unique=True,
+            postgresql_where=text("entity_point_id IS NULL AND working_point_id IS NOT NULL")),
+        Index("uq_detector_outcome_entity_point", "detector_id", "entity_point_id", unique=True,
+            postgresql_where=text("entity_point_id IS NOT NULL")),
         Index("ix_detector_outcome_window", "detector_id", "window_index"),
         Index("uq_detector_outcome_archive_end", "detector_id", "window_index", unique=True,
             postgresql_where=text("working_point_id IS NULL")),
@@ -170,11 +206,14 @@ class DetectorOutcome(Base):
         CheckConstraint("kind IN ('evaluated','skipped')", name="kind_valid"),
         CheckConstraint("working_point_id IS NOT NULL OR (kind = 'skipped' AND reason IS NOT NULL "
             "AND reason = 'intentional_archive')", name="range_outcome_valid"),
+        CheckConstraint("entity_point_id IS NULL OR working_point_id IS NOT NULL",
+            name="entity_closure_valid"),
         {"schema": "logs"},
     )
     id: Mapped[UUID] = mapped_column(primary_key=True)
     detector_id: Mapped[UUID] = mapped_column(ForeignKey("logs.detectors.id", ondelete="RESTRICT"))
     working_point_id: Mapped[UUID | None] = mapped_column(ForeignKey("logs.aggregate_closures.origin_point_id", ondelete="RESTRICT"))
+    entity_point_id: Mapped[UUID | None] = mapped_column(ForeignKey("logs.entity_aggregate_points.id", ondelete="RESTRICT"))
     window_index: Mapped[int] = mapped_column(BigInteger)
     revision: Mapped[int] = mapped_column(BigInteger)
     kind: Mapped[str] = mapped_column(Text)
@@ -185,12 +224,16 @@ class DetectorOutcome(Base):
 class Finding(Base):
     __tablename__ = "findings"
     __table_args__ = (
-        Index("uq_finding_input", "detector_id", "working_point_id", unique=True),
+        Index("uq_finding_input", "detector_id", "working_point_id", unique=True,
+            postgresql_where=text("entity_point_id IS NULL")),
+        Index("uq_finding_entity_point", "detector_id", "entity_point_id", unique=True,
+            postgresql_where=text("entity_point_id IS NOT NULL")),
         {"schema": "logs"},
     )
     id: Mapped[UUID] = mapped_column(primary_key=True)
     detector_id: Mapped[UUID] = mapped_column()
     working_point_id: Mapped[UUID] = mapped_column(ForeignKey("logs.aggregate_closures.origin_point_id", ondelete="RESTRICT"))
+    entity_point_id: Mapped[UUID | None] = mapped_column(ForeignKey("logs.entity_aggregate_points.id", ondelete="RESTRICT"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     late: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
     data: Mapped[dict] = mapped_column(JSONB)

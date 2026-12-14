@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { Button, Tooltip } from "antd";
 import { observer } from "mobx-react-lite";
-import type { HistoryExclusion, HistoryRange } from "../../app/api/detectors";
+import type {
+  HistoryCheck,
+  HistoryExclusion,
+  HistoryRange,
+} from "../../app/api/detectors";
 import { AppRequestError } from "../../app/ui/AppRequestError";
 import { displayTime } from "../../features/aggregates/time";
 import { reasonText } from "../../features/detectors/labels";
@@ -82,6 +86,28 @@ function selectedCells(
       group,
     ),
   );
+}
+
+function availableCells(
+  ranges: HistoryRange[],
+  anchor: number,
+  duration: number,
+  group: number,
+) {
+  return ranges.flatMap((range) => {
+    const left = Date.parse(range.start_utc);
+    const right = Date.parse(range.end_utc);
+    const first = anchor + Math.floor((left - anchor) / duration) * duration;
+    return splitWindows(
+      left,
+      right,
+      first,
+      Math.ceil((right - first) / duration),
+      duration,
+      duration,
+      group,
+    );
+  });
 }
 
 function exclusionCells(
@@ -230,6 +256,327 @@ const historyWaiting: Record<string, string> = {
   warmup_canonical_coverage_missing: "Ожидаем подтверждение разрыва",
 };
 
+function EntityHistoryFigure({
+  history,
+  draft,
+  zone,
+}: {
+  history: HistoryCheck;
+  draft: DraftStore;
+  zone: string;
+}) {
+  const plot = useRef<HTMLDivElement>(null);
+  const [plotWidth, setPlotWidth] = useState(640);
+  useEffect(() => {
+    const element = plot.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) =>
+      setPlotWidth(entry.contentRect.width),
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const summary = history.entity_history;
+  if (!summary) return null;
+  const entity =
+    summary.page.items.find(
+      (item) => item.entity_key === draft.selectedEntityKey,
+    ) ?? null;
+  const period = history.checked ?? history.required;
+  const learningEnd =
+    entity && entity.n >= entity.k
+      ? entity.learning_windows.at(-1)?.end_utc
+      : null;
+  const end = summary.actual_end_utc;
+  const evaluation = history.first_evaluation_start_utc;
+  const ranges = [
+    period,
+    history.required,
+    ...history.available,
+    ...(history.exclusions ?? []),
+    ...(history.selected ?? []),
+    ...(entity?.learning_windows ?? []),
+    ...(entity?.candidate_windows ?? []),
+    ...(entity?.selected_windows ?? []),
+  ];
+  const bounds = ranges.flatMap((range) =>
+    range ? [Date.parse(range.start_utc), Date.parse(range.end_utc)] : [],
+  );
+  if (learningEnd) bounds.push(Date.parse(learningEnd));
+  if (end) bounds.push(Date.parse(end));
+  if (evaluation) bounds.push(Date.parse(evaluation));
+  const start = bounds.length ? Math.min(...bounds) : 0;
+  const span = bounds.length ? Math.max(1, Math.max(...bounds) - start) : 1;
+  const position = (left: number, right: number): CSSProperties => ({
+    left: `${((left - start) / span) * 100}%`,
+    width: `${((right - left) / span) * 100}%`,
+  });
+  const at = (instant: string): CSSProperties => ({
+    left: `${((Date.parse(instant) - start) / span) * 100}%`,
+  });
+  const duration = history.duration_seconds * 1000;
+  const step = history.step_seconds * 1000;
+  const groupFor = (interval: number) =>
+    Math.max(1, Math.ceil(span / ((Math.max(1, plotWidth) * interval) / 14)));
+  const topCells = availableCells(
+    history.available,
+    Date.parse(history.anchor_utc),
+    duration,
+    groupFor(duration),
+  );
+  const excludedCells = exclusionCells(
+    history.exclusions ?? [],
+    start,
+    step,
+    groupFor(step),
+  );
+  const historyCells = [...topCells, ...excludedCells].sort(
+    (left, right) => left.first - right.first,
+  );
+  const chosenCells = selectedCells(
+    history.selected ?? [],
+    duration,
+    step,
+    groupFor(step),
+  );
+  const phaseCells = (windows: HistoryRange[]) =>
+    selectedCells(windows, duration, step, groupFor(step));
+  const localized = new Intl.DateTimeFormat("ru-RU", {
+    timeZone: zone,
+    dateStyle: "short",
+    timeStyle: "medium",
+  });
+  const axisFractions = Array.from({ length: 9 }, (_, index) => index / 8);
+  const milestones = [
+    period && {
+      key: "period-start",
+      instant: period.start_utc,
+      label: "Начало выбранного периода",
+    },
+    period && {
+      key: "period-end",
+      instant: period.end_utc,
+      label: "Конец выбранного периода",
+    },
+    learningEnd && {
+      key: "learning-end",
+      instant: learningEnd,
+      label: "Фактический конец изучения поведения выбранной сущности",
+    },
+    end && {
+      key: "warmup-end",
+      instant: end,
+      label: "Фактический конец обучения общей модели",
+    },
+    evaluation && {
+      key: "evaluation-start",
+      instant: evaluation,
+      label: "Начало оценок",
+    },
+  ].filter((value): value is { key: string; instant: string; label: string } =>
+    Boolean(value),
+  );
+  const skipped = end && evaluation && Date.parse(evaluation) > Date.parse(end);
+  const evaluationMode = {
+    after_warmup: "после прогрева",
+    now: "с момента запуска",
+    custom: "заданный момент",
+  }[draft.evaluationMode];
+  return (
+    <figure
+      className={styles.timeline}
+      aria-label="Доступная история и выборка прогрева сущностей"
+    >
+      <div className={styles.historyProgress}>
+        <span>
+          Подготовленных личных значений:{" "}
+          {summary.candidate_inputs.toLocaleString("ru-RU")}; готовы начальные
+          нормы у {summary.prepared_entities.toLocaleString("ru-RU")} из{" "}
+          {summary.observed_entities.toLocaleString("ru-RU")} сущностей.
+        </span>
+        <label htmlFor="entity-detector-history-progress">
+          Выборка общей RCF: T ={" "}
+          {summary.selected_inputs.toLocaleString("ru-RU")}; минимум M ={" "}
+          {summary.required_inputs.toLocaleString("ru-RU")}.
+        </label>
+        <progress
+          id="entity-detector-history-progress"
+          value={Math.min(summary.selected_inputs, summary.required_inputs)}
+          max={Math.max(1, summary.required_inputs)}
+        />
+        {entity && (
+          <span>
+            Выбранная сущность: изучение {entity.learning_windows.length} окон,
+            кандидатов {entity.candidates}, отобрано {entity.selected} входов ·
+            доля{" "}
+            {(entity.share * 100).toLocaleString("ru-RU", {
+              maximumFractionDigits: 2,
+            })}
+            %.
+          </span>
+        )}
+      </div>
+      <div className={`${styles.plot} ${styles.entityPlot}`} ref={plot}>
+        {bounds.length > 0 && (
+          <div className={styles.gridLines} aria-hidden="true">
+            {axisFractions.map((fraction) => (
+              <i key={fraction} style={{ left: `${fraction * 100}%` }} />
+            ))}
+          </div>
+        )}
+        <div className={styles.helpLabel}>
+          <span>Доступная история и пригодность</span>
+          <FieldHelp
+            name="Доступная история и пригодность"
+            text="Каждое окно на общей шкале показано один раз независимо от числа сущностей. Разрыв означает отсутствие пригодного рассчитанного окна. Короткие красные отметки показывают отдельные исключения и раскрывают их причины; цвет основных окон относится к пригодности общего плана."
+          />
+        </div>
+        <HistoryTrack
+          name="Окна доступной истории сущностного агрегата"
+          cells={historyCells}
+          state={history.status}
+          position={position}
+          format={localized}
+          checked={period}
+        />
+        {entity && (
+          <>
+            <div className={styles.helpLabel}>
+              <span>Изучение поведения · выбранная сущность</span>
+            </div>
+            <HistoryTrack
+              name="Окна изучения поведения выбранной сущности"
+              cells={phaseCells(entity.learning_windows)}
+              state="suitable"
+              position={position}
+              format={localized}
+            />
+          </>
+        )}
+        <div className={styles.helpLabel}>
+          <span>Выборка прогрева</span>
+          <FieldHelp
+            name="Выборка прогрева"
+            text="Зелёные окна — фактически выбранные входы общей RCF. При выборе сущности отдельно показаны её кандидаты и отобранные входы на той же шкале; окна после начала оценок сюда не входят."
+          />
+        </div>
+        <HistoryTrack
+          name="Окна выборки общей RCF"
+          cells={chosenCells}
+          state={history.status === "suitable" ? "covered" : "unsuitable"}
+          position={position}
+          format={localized}
+        />
+        {entity && (
+          <>
+            <div className={styles.helpLabel}>
+              <span>Кандидаты · выбранная сущность</span>
+            </div>
+            <HistoryTrack
+              name="Окна кандидатов выбранной сущности"
+              cells={phaseCells(entity.candidate_windows)}
+              state="accelerated"
+              position={position}
+              format={localized}
+            />
+            <div className={styles.helpLabel}>
+              <span>Отобранные входы · выбранная сущность</span>
+            </div>
+            <HistoryTrack
+              name="Отобранные окна выбранной сущности"
+              cells={phaseCells(entity.selected_windows)}
+              state="covered"
+              position={position}
+              format={localized}
+            />
+          </>
+        )}
+        {bounds.length > 0 && (
+          <div
+            className={styles.entityMilestones}
+            role="group"
+            aria-label="Границы прогрева и начала оценок"
+          >
+            {skipped && (
+              <span
+                className={styles.skippedPeriod}
+                role="img"
+                aria-label="Пропущенный промежуток между прогревом и оценками"
+                style={position(Date.parse(end), Date.parse(evaluation))}
+              />
+            )}
+            {milestones.map(({ key, instant, label }) => (
+              <span
+                key={key}
+                className={styles.entityMilestone}
+                data-milestone={key}
+                role="img"
+                aria-label={`${label}: ${localized.format(Date.parse(instant))}`}
+                title={`${label}: ${localized.format(Date.parse(instant))}`}
+                style={at(instant)}
+              />
+            ))}
+          </div>
+        )}
+        {bounds.length > 0 && (
+          <div
+            className={styles.axis}
+            aria-label={`Единая шкала времени, ${zone}`}
+          >
+            {axisFractions.map((fraction) => {
+              const instant = new Date(start + fraction * span);
+              return (
+                <time
+                  key={fraction}
+                  dateTime={instant.toISOString()}
+                  style={{ left: `${fraction * 100}%` }}
+                >
+                  {localized.format(instant)}
+                </time>
+              );
+            })}
+          </div>
+        )}
+      </div>
+      <figcaption className={styles.legend}>
+        <span>
+          Общий график показывает окна один раз; личные дорожки выбранной
+          сущности используют ту же шкалу времени.
+        </span>
+        {excludedCells.length > 0 && (
+          <span>
+            Короткие красные отметки показывают исключённые окна с причиной в
+            подсказке; они не входят в выбранные входы модели.
+          </span>
+        )}
+        {period && <span>Выбранный период: {rangeText(period, zone)}.</span>}
+        <span>
+          {entity
+            ? `Конец изучения поведения выбранной сущности: ${learningEnd ? displayTime(learningEnd, zone) : "пока не определён"}.`
+            : "Единого конца личного изучения нет: сущности достигают K в разные моменты. Выберите сущность, чтобы увидеть её границу."}
+        </span>
+        <span>
+          Фактический конец обучения общей модели:{" "}
+          {end ? displayTime(end, zone) : "пока не определён"}.
+        </span>
+        <span>
+          Начало оценок ({evaluationMode}):{" "}
+          {evaluation ? displayTime(evaluation, zone) : "пока не определено"}.
+          {history.evaluation_reason &&
+            ` ${reasonText(history.evaluation_reason)}`}
+        </span>
+        {skipped && (
+          <span>
+            Пропущенный промежуток: {displayTime(end, zone)} —{" "}
+            {displayTime(evaluation, zone)}. Его окна не обучают модель и не
+            обновляют личные нормы.
+          </span>
+        )}
+      </figcaption>
+    </figure>
+  );
+}
+
 export const DetectorHistoryTimeline = observer(
   ({
     draft,
@@ -257,6 +604,60 @@ export const DetectorHistoryTimeline = observer(
       !!draft.historyKey &&
       !draft.frozen &&
       (draft.historyPending || (!history && !error));
+    if (draft.kind === "entity") {
+      const current = !pending && !error ? history : null;
+      const status = !draft.aggregateId
+        ? "Выберите агрегат сущностей, чтобы проверить историю."
+        : !draft.historyKey
+          ? "Укажите K и допустимые параметры прогрева."
+          : pending
+            ? "Проверяем личные истории и общий набор входов…"
+            : error
+              ? "Не удалось проверить историю"
+              : current?.status === "suitable"
+                ? "История двух фаз пригодна для первоначального обучения"
+                : "История двух фаз пока непригодна";
+      return (
+        <>
+          <div className={styles.historyToolbar}>
+            <div className={styles.helpLabel}>
+              <p role="status">{status}</p>
+              <FieldHelp
+                name="Результат проверки"
+                text="Сначала каждая сущность набирает K пригодных наблюдений для личной нормы. Затем общая RCF получает равную долю последующих кандидатов. Готовность подтверждается после фактического запуска."
+              />
+            </div>
+            <Button
+              htmlType="button"
+              disabled={!draft.historyKey || draft.frozen}
+              loading={draft.historyPending}
+              onClick={onCheck}
+            >
+              Проверить историю
+            </Button>
+          </div>
+          {error !== null && (
+            <AppRequestError
+              error={error}
+              message="Не удалось получить результат проверки. Повторите проверку истории."
+            />
+          )}
+          {current?.reason && (
+            <p className={styles.historyFailure} role="status">
+              {guidance[current.reason.code] ?? reasonText(current.reason)}
+              {current.affected_window &&
+                ` Окно ${rangeText(current.affected_window, zone)}.`}
+              {current.affected_feature &&
+                ` Признак «${current.affected_feature}».`}
+            </p>
+          )}
+          <WarmupWarnings warnings={current?.warnings} zone={zone} />
+          {current && (
+            <EntityHistoryFigure history={current} draft={draft} zone={zone} />
+          )}
+        </>
+      );
+    }
     const chart =
       draft.historyKey && draft.historyResult?.aggregateId === draft.aggregateId
         ? draft.historyResult.data

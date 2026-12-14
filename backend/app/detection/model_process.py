@@ -3,11 +3,28 @@
 import json
 import sys
 import time
+from decimal import Decimal, InvalidOperation
 
 from .checkpoint import validate_execution_checkpoint
 from .contracts import DetectionError, canonical, digest
 from .model_rpc import ModelTransport
-from .numeric import NumericQualityError
+from .numeric import NumericQualityError, exact
+
+
+def _wire_values(keys, values):
+    """Restore exact entity coordinates after the JSON RPC boundary."""
+    if (len(keys) < 2 or not keys[0].startswith("entity:current:")
+            or not keys[1].startswith("entity:initial:")):
+        return values
+    result = []
+    for index, value in enumerate(values):
+        if isinstance(value, str):
+            try:
+                value = Decimal(value)
+            except InvalidOperation as error:
+                raise NumericQualityError("non_numeric", index) from error
+        result.append(exact(value, index))
+    return result
 
 
 def checked_response(response):
@@ -78,14 +95,16 @@ def calculate(request):
         timings["init_seconds"] = initialized - started
         if request["action"] == "warmup":
             checkpoint = factory.warmup(request["config"], request["keys"],
-                                        request["rule_hash"], request["rows"])
+                                        request["rule_hash"],
+                                        [_wire_values(request["keys"], row)
+                                         for row in request["rows"]])
             timings["warmup_seconds"] = time.monotonic() - initialized
             response = {"checkpoint": checkpoint}
         elif request["action"] in {"advance", "score"}:
             model = factory.restore(request["checkpoint"], request["config"],
                                     request["keys"], request["rule_hash"])
             restored = time.monotonic()
-            result = model.process(request["values"])
+            result = model.process(_wire_values(request["keys"], request["values"]))
             processed = time.monotonic()
             timings.update(restore_seconds=restored - initialized, process_seconds=processed - restored)
             response = {"result": result}

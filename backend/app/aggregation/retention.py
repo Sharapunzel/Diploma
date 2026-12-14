@@ -19,7 +19,8 @@ REASONS = frozenset({"retention_state_missing", "aggregate_inactive", "aggregate
     "aggregate_time_semantics_retired", "cleanup_in_progress", "dependencies_changed",
     "protection_unavailable", "retention_budget", "retention_database_error", "retention_turn_failed",
     "model_history_reserve", "unconsumed_points", "frozen_warmup", "prepared_warmup_continuation",
-    "planned_warmup", "insufficient_warmup_history", "auto_cleanup_disabled",
+    "planned_warmup", "insufficient_warmup_history", "entity_warmup_protected",
+    "auto_cleanup_disabled",
     "auto_cleanup_waiting_for_detector"})
 
 
@@ -51,12 +52,35 @@ def protection_plan(schedule, detectors, attempts, last_closed, last_present, ch
                 or detector["state"] not in {"waiting", "warming", "ready", "stopped", "error"}
                 or detector["execution_state"] not in {"created", "requested", "starting", "running", "stopped", "failed", "terminated"}):
             raise ValueError("detector_dependency_invalid")
-        reserve = max(reserve, config.minimum_inputs)
+        kind = detector.get("kind", "general")
+        if kind not in {"general", "entity"}:
+            raise ValueError("detector_dependency_invalid")
+        if kind == "entity":
+            if (type(detector.get("history_k")) is not int
+                    or not 1 <= detector["history_k"] <= 4095):
+                raise ValueError("detector_dependency_invalid")
+            reserve = max(reserve, min(4096, detector["history_k"] + config.minimum_inputs))
+        else:
+            if (detector.get("history_k") is not None
+                    or detector.get("consumed_entity_key") is not None):
+                raise ValueError("detector_dependency_invalid")
+            reserve = max(reserve, config.minimum_inputs)
         if detector["checkpoint"] is not None:
             earliest, reason = checkpoint_boundary(detector, check_budget), "unconsumed_points"
+            if kind == "entity" and detector.get("consumed_entity_key") is not None:
+                if (detector["consumed_index"] is None
+                        or len(detector["consumed_entity_key"]) != 64):
+                    raise ValueError("entity_cursor_invalid")
+                earliest = detector["consumed_index"]
         else:
             if detector["state"] == "ready":
                 raise ValueError("checkpoint_missing_after_warmup")
+            if kind == "entity":
+                earliest, reason = 0, "entity_warmup_protected"
+                protections.append({"detector_id": str(detector["id"]), "name": detector["name"],
+                    "reason": reason, "protected_from_index": earliest,
+                    "protected_to_index": last_closed if last_closed is not None else None})
+                continue
             attempt = attempts.get(detector["active_attempt_id"])
             if detector["active_attempt_id"] is not None and attempt is None:
                 raise ValueError("warmup_attempt_missing")

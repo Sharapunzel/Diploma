@@ -5,8 +5,13 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { useStores } from "../../app/providers/StoresProvider";
 import { exact } from "../../app/api/aggregateJson";
 import type { DetectorCard } from "../../app/api/detectors";
-import { aggregateStates } from "../../features/detectors/labels";
-import { featureCaption } from "../../shared/format/measurement";
+import {
+  aggregateStates,
+  executions,
+  models,
+  reasonText,
+} from "../../features/detectors/labels";
+import { featureCaption, measurement } from "../../shared/format/measurement";
 import {
   adaptationModeLabels,
   adaptationSpeedLabels,
@@ -17,6 +22,7 @@ import { CommandFeedback, Flame, Time, FieldLabel } from "./Parts";
 import { DetectorActions } from "./DetectorActions";
 import { DetectorWorkPanel } from "./DetectorWorkPanel";
 import { DetectorActivity } from "./DetectorActivity";
+import { EntityCardPanel } from "./EntityDetectorPanels";
 import styles from "./Detectors.module.css";
 import management from "./DetectorManagement.module.css";
 
@@ -62,11 +68,22 @@ function DetectorSettings({
             )}
           </div>
           {(
-            [
-              ["includeEmptyWindows", c.include_empty_windows ?? true],
-              ["allowEmptyIncomplete", c.allow_empty_incomplete],
-              ["allowWarmupGaps", c.allow_warmup_gaps],
-            ] as const
+            (c.kind === "entity"
+              ? [["allowWarmupGaps", c.allow_warmup_gaps]]
+              : [
+                  ["includeEmptyWindows", c.include_empty_windows ?? true],
+                  ["allowEmptyIncomplete", c.allow_empty_incomplete],
+                  ["allowWarmupGaps", c.allow_warmup_gaps],
+                ]) as Array<
+              [
+                (
+                  | "includeEmptyWindows"
+                  | "allowEmptyIncomplete"
+                  | "allowWarmupGaps"
+                ),
+                boolean | undefined,
+              ]
+            >
           ).map(([key, enabled]) => (
             <div key={key}>
               <dt>
@@ -127,8 +144,16 @@ function DetectorSettings({
           <div>
             <dt>
               <FieldLabel
-                label="Число признаков в каждом окне"
-                help="Число отдельных значений агрегата, которые модель получает на вход из одного окна."
+                label={
+                  c.kind === "entity"
+                    ? "Число входных координат RCF"
+                    : "Число признаков в каждом окне"
+                }
+                help={
+                  c.kind === "entity"
+                    ? "Каждый признак даёт отклонение от текущей и начальной личных норм. При включённом времени суток добавляются sin и cos середины окна."
+                    : "Число отдельных значений агрегата, которые модель получает на вход из одного окна."
+                }
               />
             </dt>
             <dd>{exact(c.config.dimensions)}</dd>
@@ -180,6 +205,10 @@ export const DetectorCardPage = observer(() => {
   const c = s.card;
   const [zone, setZone] = useState("UTC");
   const [visible, setVisible] = useState(!document.hidden);
+  const [knownKind, setKnownKind] = useState<"general" | "entity">("general");
+  useEffect(() => {
+    if (c?.kind) setKnownKind(c.kind);
+  }, [c?.kind]);
   useEffect(() => {
     const visibility = () => {
       s.pause();
@@ -218,12 +247,19 @@ export const DetectorCardPage = observer(() => {
   useEffect(() => {
     if (s.deleted) {
       detectors.list.showNotice(s.success);
-      void navigate("/detectors", { replace: true });
+      void navigate(
+        knownKind === "entity" ? "/detectors?kind=entity" : "/detectors",
+        { replace: true },
+      );
     }
-  }, [s.deleted, s.success, detectors, navigate]);
+  }, [s.deleted, s.success, detectors, navigate, knownKind]);
   return (
     <div className={styles.page}>
-      <Link to="/detectors">К списку детекторов</Link>
+      <Link
+        to={knownKind === "entity" ? "/detectors?kind=entity" : "/detectors"}
+      >
+        К списку детекторов
+      </Link>
       <CommandFeedback store={s} />
       <div className={styles.toolbar}>
         <Button
@@ -267,8 +303,66 @@ export const DetectorCardPage = observer(() => {
             </h2>
             <DetectorActions detector={c} store={s} />
           </div>
-          <DetectorActivity detector={c} zone={zone} />
-          {session.has("detectors.read") && (
+          {c.kind === "entity" ? (
+            <section
+              className={management.tile}
+              aria-label="Статус детектора сущностей"
+            >
+              <h3>Состояние детектора сущностей</h3>
+              <p>
+                Исполнение: {executions[c.execution_state]}. Модель:{" "}
+                {models[c.model_state]}.
+              </p>
+              {c.entity_history && (
+                <>
+                  <progress
+                    aria-label="Входы общей RCF"
+                    className={management.progress}
+                    value={Math.min(
+                      c.entity_history.selected_inputs,
+                      c.entity_history.required_inputs,
+                    )}
+                    max={Math.max(1, c.entity_history.required_inputs)}
+                  />
+                  <p>
+                    Первоначальное обучение:{" "}
+                    {c.entity_history.selected_inputs.toLocaleString("ru-RU")}{" "}
+                    из{" "}
+                    {c.entity_history.required_inputs.toLocaleString("ru-RU")}{" "}
+                    входов. Личных норм:{" "}
+                    {c.entity_history.prepared_entities.toLocaleString("ru-RU")}
+                    .
+                  </p>
+                </>
+              )}
+              {c.reason && <p>{reasonText(c.reason, c.execution_state)}</p>}
+              {c.last_evaluated && (
+                <p>
+                  Последнее оценённое окно:{" "}
+                  <Time value={c.last_evaluated.end_utc} zone={zone} />.
+                </p>
+              )}
+              <dl className={management.settings}>
+                <div>
+                  <dt>Окон в очереди по расписанию</dt>
+                  <dd>
+                    {c.backlog === null ? "Нет данных" : exact(c.backlog)}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Отставание от срока закрытия</dt>
+                  <dd>
+                    {c.lag_seconds === null
+                      ? "Нет данных"
+                      : `${measurement(exact(c.lag_seconds))} с`}
+                  </dd>
+                </div>
+              </dl>
+            </section>
+          ) : (
+            <DetectorActivity detector={c} zone={zone} />
+          )}
+          {c.kind !== "entity" && session.has("detectors.read") && (
             <DetectorWorkPanel
               key={c.id}
               card={c}
@@ -278,10 +372,15 @@ export const DetectorCardPage = observer(() => {
           )}
           <div className={`${management.activity} ${management.configuration}`}>
             <section className={management.tile}>
-              <h3>Агрегат и признаки</h3>
+              <h3>
+                {c.kind === "entity"
+                  ? "Агрегат и вход модели"
+                  : "Агрегат и признаки"}
+              </h3>
               <p className={management.muted}>
-                Источник окон, их длительность и значения, которые оценивает
-                модель.
+                {c.kind === "entity"
+                  ? "Источник и длительность окон, а также координаты RCF из отклонений личных норм и времени суток. Исходные признаки показаны в плитке норм выбранной сущности."
+                  : "Источник окон, их длительность и значения, которые оценивает модель."}
               </p>
               <dl className={management.settings}>
                 <div>
@@ -308,7 +407,9 @@ export const DetectorCardPage = observer(() => {
                   </dd>
                 </div>
                 <div className={management.features}>
-                  <dt>Признаки</dt>
+                  <dt>
+                    {c.kind === "entity" ? "Координаты входа RCF" : "Признаки"}
+                  </dt>
                   <dd>
                     <ol>
                       {c.feature_keys.map((key, i) => (
@@ -319,10 +420,44 @@ export const DetectorCardPage = observer(() => {
                     </ol>
                   </dd>
                 </div>
+                {c.kind === "entity" && (
+                  <div>
+                    <dt>Группировочное поле ECS</dt>
+                    <dd>{c.entity_field}</dd>
+                    <dd>Часовой пояс агрегата: {c.timezone}</dd>
+                  </div>
+                )}
               </dl>
             </section>
             <DetectorSettings card={c} zone={zone} />
+            {c.kind === "entity" && (
+              <section className={management.tile}>
+                <h3>Правила личной нормы</h3>
+                <dl className={management.settings}>
+                  <div>
+                    <dt>История K</dt>
+                    <dd>{c.history_k ?? "—"} пригодных точек на сущность</dd>
+                  </div>
+                  <div>
+                    <dt>Время суток</dt>
+                    <dd>
+                      {c.include_time_of_day
+                        ? "Синус и косинус середины окна включены"
+                        : "Не используется"}
+                    </dd>
+                  </div>
+                </dl>
+              </section>
+            )}
           </div>
+          {c.kind === "entity" && (
+            <EntityCardPanel
+              card={c}
+              workspace={detectors}
+              zone={zone}
+              refreshVersion={s.readVersion}
+            />
+          )}
         </>
       )}
     </div>

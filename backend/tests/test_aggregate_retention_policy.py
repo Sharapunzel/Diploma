@@ -3,16 +3,18 @@
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from checkpoint_fixtures import checkpoint_body
 
-from app.aggregation.event_time import warmup_indices
+from app.aggregation.event_time import EventTimeBudgetError, warmup_indices
 from app.aggregation.retention import protection_plan
 from app.detection.contracts import ModelConfig, digest
 from app.detection.numeric import Affine
 from app.detection.protection import attempt_bounds, prepared_boundary
+from app.services.implementations.aggregate_protection import AggregateProtectionService
 
 ANCHOR = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -102,6 +104,61 @@ def test_checkpoint_unread_suffix_is_not_capped_by_reserve(execution):
     result = plan([model])
     assert result["keep_from_index"] == 41
     assert result["protected_by"][0]["protected_from_index"] == 41
+
+
+def test_entity_detector_protects_learning_history_and_partial_window():
+    learning = detector(kind="entity", history_k=3)
+    result = plan([learning])
+    assert result["keep_from_index"] == 0
+    assert result["protected_by"][0]["reason"] == "entity_warmup_protected"
+
+    active = checkpoint(detector(kind="entity", history_k=3))
+    active["consumed_entity_key"] = "a" * 64
+    result = plan([active])
+    assert result["keep_from_index"] == 40
+    assert result["protected_by"][0]["protected_from_index"] == 40
+
+
+@pytest.mark.parametrize("kind,history_k", [("unknown", None), ("entity", None),
+                                              ("entity", 4096), ("general", 3)])
+def test_invalid_entity_dependency_fails_closed(kind, history_k):
+    with pytest.raises(ValueError, match="detector_dependency_invalid"):
+        plan([detector(kind=kind, history_k=history_k)])
+
+
+def test_manual_cleanup_fails_closed_for_unknown_detector_kind():
+    class Repository:
+        def read_budget(self, _milliseconds):
+            pass
+
+        def cleanup_count(self, _aggregate_id, _earliest=None):
+            return 20
+
+        def cleanup_tail(self, _aggregate_id):
+            return None
+
+        def canonical_last_index(self, _schedule_id):
+            return 19
+
+        def now(self):
+            return ANCHOR
+
+    class Budget:
+        def milliseconds(self):
+            return 1000
+
+        def check(self):
+            pass
+
+    aggregate = SimpleNamespace(id=uuid4(), execution_mode="current")
+    interval = SimpleNamespace(id=uuid4())
+    service = AggregateProtectionService(Repository())
+    with pytest.raises(EventTimeBudgetError, match="protection_plan"):
+        service.plan(aggregate, interval, [detector(kind="unknown")], 0, Budget())
+    result = service.plan(aggregate, interval, [detector(kind="entity", history_k=3)],
+        0, Budget())
+    assert result["minimum_keep"] == 20
+    assert result["blockers"][0]["reason"] == "entity_warmup_protected"
 
 
 def test_all_dependencies_are_used_even_when_summary_shows_ten():

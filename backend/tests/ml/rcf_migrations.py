@@ -21,6 +21,13 @@ def test_detector_upgrade_check_downgrade_upgrade():
             before = connection.execute(text("SELECT id,checkpoint,active_attempt_id,consumed_index,execution_state,execution_generation,last_consumed_projection,last_evaluated_projection FROM logs.detectors ORDER BY id")).all()
             counts = connection.execute(text("SELECT (SELECT count(*) FROM logs.detector_warmups),(SELECT count(*) FROM logs.detector_outcomes),(SELECT count(*) FROM logs.findings)")).one()
             aggregates = connection.scalar(text("SELECT count(*) FROM logs.aggregates"))
+            entity_detector_blocker = connection.scalar(text("""SELECT
+                EXISTS (SELECT 1 FROM logs.detectors WHERE kind = 'entity' OR history_k IS NOT NULL
+                    OR include_time_of_day OR time_encoding_version IS NOT NULL
+                    OR consumed_entity_key IS NOT NULL)
+                OR EXISTS (SELECT 1 FROM logs.detector_entity_states)
+                OR EXISTS (SELECT 1 FROM logs.detector_outcomes WHERE entity_point_id IS NOT NULL)
+                OR EXISTS (SELECT 1 FROM logs.findings WHERE entity_point_id IS NOT NULL)"""))
             settings_blocker = connection.scalar(text("""SELECT CASE
                 WHEN EXISTS (SELECT 1 FROM logs.detectors WHERE NOT include_empty_windows OR allow_warmup_gaps)
                     THEN 'downgrade would discard empty window or sparse warmup settings'
@@ -37,10 +44,11 @@ def test_detector_upgrade_check_downgrade_upgrade():
                 OR EXISTS (SELECT 1 FROM logs.deleted_detector_create_keys)"""))
             retention = connection.execute(text("SELECT aggregate_id,policy_version,status,history_revision,auto_cleared_total,pending_closure_id,pending_phase,pending_cursor,last_cleared_at FROM logs.aggregate_retention_state ORDER BY aggregate_id")).all()
             assert len(retention) == aggregates
-        if aggregates or task_43_history or settings_blocker:
+        if aggregates or task_43_history or settings_blocker or entity_detector_blocker:
             refused=subprocess.run([sys.executable,"-B","-m","alembic","downgrade","0018_detector_core"],env=env,capture_output=True,text=True,check=False)
-            reason = settings_blocker or ("downgrade would discard detector history, skipped ranges or preserved findings"
-                                          if task_43_history else "explicit data-preserving migration")
+            reason = ("entity_detector_downgrade_requires_empty_history" if entity_detector_blocker
+                      else settings_blocker or ("downgrade would discard detector history, skipped ranges or preserved findings"
+                                                if task_43_history else "explicit data-preserving migration"))
             assert refused.returncode != 0 and reason in refused.stderr
         else:
             for command in (["downgrade","0017_capture_writer_guard"],["upgrade","head"]):

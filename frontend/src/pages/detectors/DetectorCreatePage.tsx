@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Alert, Button, Checkbox, Collapse, Input, Radio, Select } from "antd";
 import { observer } from "mobx-react-lite";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useStores } from "../../app/providers/StoresProvider";
 import {
   adaptationModes,
@@ -20,6 +20,8 @@ import { featureCaption } from "../../shared/format/measurement";
 import { ConfirmationDialog } from "../../shared/ui/ConfirmationDialog";
 import { FieldHelp } from "../../shared/ui/FieldHelp";
 import { DetectorDateField } from "./DetectorDateField";
+import { TimeOfDayDial } from "./TimeOfDayDial";
+import { EntityHistoryPanel, EntityNormsPanel } from "./EntityDetectorPanels";
 import {
   DetectorHistoryTimeline,
   EvaluationPreview,
@@ -31,6 +33,9 @@ export const DetectorCreatePage = observer(() => {
   const { detectors, session } = useStores();
   const s = detectors.draft;
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const requestedKind =
+    searchParams.get("kind") === "entity" ? "entity" : "general";
   const previousReceipt = useRef(s.command.receipt);
   const catalogOpen = useRef(false);
   const historyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -42,6 +47,7 @@ export const DetectorCreatePage = observer(() => {
       detectors.newDraft();
     }
   }, [detectors, session, s]);
+  useEffect(() => s.setKind(requestedKind), [s, requestedKind]);
   const canWrite = session.has("detectors.write");
   useEffect(() => {
     if (!canWrite || s.frozen) return;
@@ -51,7 +57,7 @@ export const DetectorCreatePage = observer(() => {
       s.lifecycle.cancel("catalog-read");
       s.lifecycle.cancel("catalog");
     };
-  }, [s, s.query, s.frozen, canWrite]);
+  }, [s, s.query, s.kind, s.frozen, canWrite]);
   const historyKey = s.historyKey;
   const frozen = s.frozen;
   useEffect(() => {
@@ -109,8 +115,14 @@ export const DetectorCreatePage = observer(() => {
   };
   return (
     <div className={styles.page}>
-      <Link to="/detectors">К списку детекторов</Link>
-      <h2>Создание детектора</h2>
+      <Link to={s.kind === "entity" ? "/detectors?kind=entity" : "/detectors"}>
+        К списку детекторов
+      </Link>
+      <h2>
+        {s.kind === "entity"
+          ? "Создание детектора сущностей"
+          : "Создание детектора"}
+      </h2>
       <CommandFeedback store={s.command} />
       <form
         className={`${createStyles.form} ${styles.page}`}
@@ -133,7 +145,9 @@ export const DetectorCreatePage = observer(() => {
           <h3 id="detector-general">Общие настройки</h3>
           <p className={createStyles.note}>
             Назовите детектор и выберите агрегат, окна которого он будет
-            оценивать.
+            оценивать.{" "}
+            {s.kind === "entity" &&
+              "Одна общая модель оценивает личные отклонения встреченных сущностей."}
           </p>
           <div className={styles.formFields}>
             {field("name")}
@@ -247,7 +261,16 @@ export const DetectorCreatePage = observer(() => {
           {!s.selected && (
             <p className={createStyles.note}>
               Если подходящего агрегата нет, откройте раздел{" "}
-              <Link to="/aggregates">«Агрегаты»</Link>.
+              <Link
+                to={
+                  s.kind === "entity"
+                    ? "/aggregates?kind=entity"
+                    : "/aggregates"
+                }
+              >
+                «Агрегаты»
+              </Link>
+              .
             </p>
           )}
           {s.selected && (
@@ -272,14 +295,106 @@ export const DetectorCreatePage = observer(() => {
             </section>
           )}
         </section>
+        {s.kind === "entity" && (
+          <section
+            className={createStyles.tile}
+            aria-labelledby="detector-entity-norms"
+          >
+            <h3 id="detector-entity-norms">Нормы для сущностей</h3>
+            <p className={createStyles.note}>
+              Каждая сущность набирает собственную историю. На точке K
+              фиксируется начальная норма; следующий пригодный вход может
+              попасть в общую RCF. Текущая норма использует только
+              предшествующие точки.
+            </p>
+            <div className={styles.formFields}>
+              <div className={styles.field}>
+                <div className={styles.inline}>
+                  <label htmlFor="detector-history-k">
+                    {detectorSettings.historyK.label}
+                  </label>
+                  <FieldHelp
+                    name={detectorSettings.historyK.label}
+                    text={detectorSettings.historyK.help}
+                  />
+                </div>
+                <Input
+                  id="detector-history-k"
+                  inputMode="numeric"
+                  value={s.historyK}
+                  disabled={s.frozen}
+                  aria-invalid={!!s.errors.historyK}
+                  aria-describedby={
+                    s.errors.historyK ? "detector-history-k-error" : undefined
+                  }
+                  onChange={(event) => s.change("historyK", event.target.value)}
+                />
+                {s.errors.historyK && (
+                  <span
+                    id="detector-history-k-error"
+                    role="alert"
+                    className={styles.error}
+                  >
+                    {s.errors.historyK}
+                  </span>
+                )}
+              </div>
+              <div className={styles.field}>
+                <div className={styles.inline}>
+                  <Checkbox
+                    checked={s.includeTimeOfDay}
+                    disabled={
+                      s.frozen ||
+                      !s.selected ||
+                      s.selected.duration_seconds >= 21600
+                    }
+                    onChange={(event) => s.setTimeOfDay(event.target.checked)}
+                  >
+                    {detectorSettings.timeOfDay.label}
+                  </Checkbox>
+                  <FieldHelp
+                    name={detectorSettings.timeOfDay.label}
+                    text={detectorSettings.timeOfDay.help}
+                  />
+                </div>
+                {s.selected && s.selected.duration_seconds >= 21600 && (
+                  <span className={styles.hint}>
+                    Доступно только при окне короче шести часов.
+                  </span>
+                )}
+                {s.errors.includeTimeOfDay && (
+                  <span role="alert" className={styles.error}>
+                    {s.errors.includeTimeOfDay}
+                  </span>
+                )}
+              </div>
+            </div>
+            {s.includeTimeOfDay &&
+              s.selected &&
+              s.selected.duration_seconds < 21600 && (
+                <TimeOfDayDial durationSeconds={s.selected.duration_seconds} />
+              )}
+            <EntityNormsPanel
+              entity={
+                s.currentHistory?.entity_history?.page.items.find(
+                  (item) => item.entity_key === s.selectedEntityKey,
+                ) ?? null
+              }
+              includeTimeOfDay={s.includeTimeOfDay}
+              mode="preview"
+              zone={zone}
+            />
+          </section>
+        )}
         <section
           className={createStyles.tile}
           aria-labelledby="detector-history"
         >
           <h3 id="detector-history">История для прогрева</h3>
           <p className={createStyles.note}>
-            Проверьте, хватит ли сохранённых окон и подходят ли их значения для
-            обучения.
+            {s.kind === "entity"
+              ? "Проверьте две фазы в одном периоде: «Изучение поведения» для личных норм и «Обучение на поведении» для общей RCF."
+              : "Проверьте, хватит ли сохранённых окон и подходят ли их значения для обучения."}
           </p>
           <div className={styles.inline}>
             <span id="detector-period">Период обучения</span>
@@ -325,11 +440,15 @@ export const DetectorCreatePage = observer(() => {
             </div>
           )}
           {(
-            [
-              "includeEmptyWindows",
-              "allowEmptyIncomplete",
-              "allowWarmupGaps",
-            ] as const
+            (s.kind === "entity"
+              ? ["allowWarmupGaps"]
+              : [
+                  "includeEmptyWindows",
+                  "allowEmptyIncomplete",
+                  "allowWarmupGaps",
+                ]) as Array<
+              "includeEmptyWindows" | "allowEmptyIncomplete" | "allowWarmupGaps"
+            >
           )
             .filter(
               (key) => key !== "allowEmptyIncomplete" || s.includeEmptyWindows,
@@ -362,6 +481,7 @@ export const DetectorCreatePage = observer(() => {
               void s.checkHistory();
             }}
           />
+          {s.kind === "entity" && <EntityHistoryPanel draft={s} zone={zone} />}
           <EvaluationPreview draft={s} zone={zone} />
         </section>
         <div

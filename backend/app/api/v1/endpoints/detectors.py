@@ -12,8 +12,10 @@ from ....schemas.detectors import (
     DetectorCommandReceipt,
     DetectorHistoryCheck,
     DetectorHistoryRequest,
+    DetectorKind,
     DetectorPage,
     EmptyCommand,
+    EntityStatusPage,
     ExecutionState,
     UtcDateTime,
 )
@@ -39,8 +41,16 @@ def check_history(body: DetectorHistoryRequest, service: Service, _: Write):
 @router.get("", response_model=DetectorPage)
 def list_detectors(service: Service, _: Read, limit: int = Query(50, ge=1, le=100),
                    offset: int = Query(0, ge=0, le=100000), aggregate_id: UUID | None = None,
-                   execution_state: ExecutionState | None = None, name: str | None = Query(None, max_length=200)):
-    return service.public_list(limit, offset, aggregate_id, execution_state, name)
+                   execution_state: ExecutionState | None = None, name: str | None = Query(None, max_length=200),
+                   kind: DetectorKind | None = None):
+    return service.public_list(limit, offset, aggregate_id, execution_state, name, kind)
+
+
+@router.get("/{detector_id}/entities", response_model=EntityStatusPage)
+def entities(detector_id: UUID, service: Service, _: Read,
+             search: str | None = Query(None, max_length=200),
+             limit: int = Query(20, ge=1, le=50), offset: int = Query(0, ge=0, le=100000)):
+    return service.public_entities(detector_id, search, limit, offset)
 
 
 @router.get("/{detector_id}/activity", response_model=DetectorActivityPage)

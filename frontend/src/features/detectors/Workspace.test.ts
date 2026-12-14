@@ -123,10 +123,155 @@ describe("detector command intents", () => {
   });
 });
 describe("draft and list", () => {
+  it("keeps entity K and time options in create requests while paging history candidates", async () => {
+    const api = {
+      ...service(),
+      history: vi.fn().mockResolvedValue({
+        status: "suitable",
+        entity_history: {
+          page: { total: 0, limit: 20, offset: 0, items: [] },
+        },
+      }),
+    };
+    const aggregate = {
+      id,
+      kind: "entity",
+      state: "active",
+      execution_mode: "current",
+      duration_seconds: 60,
+      paused: false,
+      active_cleanup_id: null,
+    };
+    const aggregates = {
+      list: vi.fn().mockResolvedValue({ items: [aggregate], total: 1 }),
+    };
+    const draft = new DraftStore(
+      api as unknown as DetectorsApi,
+      aggregates as unknown as AggregatesApi,
+    );
+    draft.setKind("entity");
+    await draft.catalog();
+    expect(aggregates.list.mock.calls[0][2].kind).toBe("entity");
+    draft.change("aggregateId", id);
+    draft.change("name", "По сотрудникам");
+    expect(draft.payload()).toBeNull();
+    expect(draft.errors.historyK).toBeTruthy();
+    draft.change("historyK", "3");
+    draft.setTimeOfDay(true);
+    draft.setHistoryOption("includeEmptyWindows", true);
+    draft.setHistoryOption("allowEmptyIncomplete", true);
+    draft.searchEntity("alice");
+    draft.entityPage(40);
+    await draft.checkHistory();
+    expect(api.history.mock.calls[0][0]).toMatchObject({
+      kind: "entity",
+      include_time_of_day: true,
+      entity_search: "alice",
+      entity_offset: 40,
+      include_empty_windows: false,
+      allow_empty_incomplete: false,
+    });
+    expect(exact(api.history.mock.calls[0][0].history_k)).toBe("3");
+    const body = draft.payload();
+    expect(body).toMatchObject({
+      kind: "entity",
+      include_time_of_day: true,
+      include_empty_windows: false,
+    });
+    expect(body).not.toHaveProperty("entity_search");
+    expect(body).not.toHaveProperty("entity_offset");
+    draft.dispose();
+  });
+  it("changes detector kind before pagination and clears filters from the other list", async () => {
+    const api = service();
+    const list = new ListStore(api as unknown as DetectorsApi);
+    list.aggregate = id;
+    list.execution = "running";
+    await list.selectKind("entity");
+    expect(api.list.mock.calls[0][0]).toMatchObject({
+      kind: "entity",
+      offset: 0,
+      limit: 25,
+    });
+    expect(api.list.mock.calls[0][0]).not.toHaveProperty("aggregate_id");
+    expect(api.list.mock.calls[0][0]).not.toHaveProperty("execution_state");
+    list.dispose();
+  });
+  it("reloads the same kind with its page and filters even when the cached page becomes empty", async () => {
+    const api = service();
+    api.list
+      .mockResolvedValueOnce({
+        items: [fixture()],
+        total: 26,
+        limit: 25,
+        offset: 25,
+      })
+      .mockResolvedValueOnce({ items: [], total: 0, limit: 25, offset: 25 })
+      .mockResolvedValueOnce({ items: [], total: 0, limit: 25, offset: 25 });
+    const list = new ListStore(api as unknown as DetectorsApi);
+    const filters = {
+      aggregate: id,
+      execution: "running",
+      kind: "general" as const,
+    };
+    await list.load(25, filters);
+    expect(list.items).toHaveLength(1);
+    await list.selectKind("general");
+    expect(list.items).toHaveLength(0);
+    await list.selectKind("general");
+    expect(api.list).toHaveBeenCalledTimes(3);
+    for (const [params] of api.list.mock.calls)
+      expect(params).toMatchObject({
+        kind: "general",
+        offset: 25,
+        aggregate_id: id,
+        execution_state: "running",
+      });
+    list.dispose();
+  });
+  it("selects the new kind before pagination and ignores the late old-kind page", async () => {
+    const api = service();
+    const old = deferred<{
+      items: ReturnType<typeof fixture>[];
+      total: number;
+      limit: number;
+      offset: number;
+    }>();
+    api.list.mockReturnValueOnce(old.promise).mockResolvedValueOnce({
+      items: [{ ...fixture(), kind: "entity", name: "Новый вид" }],
+      total: 1,
+      limit: 25,
+      offset: 0,
+    });
+    const list = new ListStore(api as unknown as DetectorsApi);
+    const previous = list.load(25, {
+      aggregate: id,
+      execution: "running",
+      kind: "general",
+    });
+    const oldSignal = api.list.mock.calls[0][1] as AbortSignal;
+    await list.selectKind("entity");
+    expect(oldSignal.aborted).toBe(true);
+    expect(api.list).toHaveBeenCalledTimes(2);
+    expect(api.list.mock.calls[1][0]).toMatchObject({
+      kind: "entity",
+      offset: 0,
+      limit: 25,
+    });
+    expect(api.list.mock.calls[1][0]).not.toHaveProperty("aggregate_id");
+    expect(api.list.mock.calls[1][0]).not.toHaveProperty("execution_state");
+    old.resolve({ items: [fixture()], total: 26, limit: 25, offset: 25 });
+    await previous;
+    expect(list.kind).toBe("entity");
+    expect(list.offset).toBe(0);
+    expect(list.items.map((row) => row.name)).toEqual(["Новый вид"]);
+    list.dispose();
+  });
   it("keeps only matching history diagnostics and saves a valid draft after a failed check", async () => {
     const api = { ...service(), history: vi.fn() };
     const aggregate = {
       id,
+      kind: "general",
       state: "active",
       execution_mode: "current",
       duration_seconds: 2,
@@ -221,6 +366,7 @@ describe("draft and list", () => {
         items: [
           {
             id,
+            kind: "general",
             state: "active",
             duration_seconds: 2,
             semantic_basis: "event_time",
@@ -241,6 +387,7 @@ describe("draft and list", () => {
     expect(aggregates.list.mock.calls[0][2]).toEqual({
       limit: 10,
       state: "active",
+      kind: "general",
     });
     s.change("aggregateId", id);
     s.change("name", " RCF ");
@@ -296,6 +443,7 @@ describe("draft and list", () => {
       old = deferred<{ items: never[]; total: number }>();
     const selected = {
       id,
+      kind: "general",
       state: "active",
       name: "Выбранный агрегат",
       source_name: "Источник A",
@@ -339,6 +487,7 @@ describe("draft and list", () => {
     expect(aggregates.list.mock.calls[4][2]).toEqual({
       limit: 10,
       state: "active",
+      kind: "general",
       q: "ошибка",
     });
     s.command.outcome = "unknown";
@@ -361,6 +510,7 @@ describe("draft and list", () => {
       const api = service();
       const selected = {
         id,
+        kind: "general",
         state: "active",
         duration_seconds: 2,
         semantic_basis: "event_time",

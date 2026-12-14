@@ -52,7 +52,8 @@ client = api_client
 database = api_database
 
 
-def save_archive_finding(session, aggregate_id, detector_id, point_id, finding_id):
+def save_archive_finding(session, aggregate_id, detector_id, point_id, finding_id,
+                         legacy_findings=None):
     aggregate = session.execute(select(Aggregate.schedule_id, Aggregate.source_identity,
         Aggregate.source_name, Aggregate.name).where(Aggregate.id == aggregate_id)).one()
     schedule = session.execute(select(AggregateSchedule.id, AggregateSchedule.anchor_utc,
@@ -69,7 +70,12 @@ def save_archive_finding(session, aggregate_id, detector_id, point_id, finding_i
         "aggregate_name": aggregate.name, "grade": 0.8, "confidence": 0.9, "time_basis": "event_time",
         "event_count": 0, "feature_keys": ["n"], "feature_names": ["Count"],
         "exact_values": ["10"], "expected": ["1"], "attribution": [1]}
-    session.add(Finding(id=finding_id, detector_id=detector_id, working_point_id=point_id, created_at=end, data=snapshot))
+    if legacy_findings is None:
+        session.add(Finding(id=finding_id, detector_id=detector_id, working_point_id=point_id,
+            created_at=end, data=snapshot))
+    else:
+        session.execute(legacy_findings.insert(), {"id": finding_id, "detector_id": detector_id,
+            "working_point_id": point_id, "created_at": end, "data": snapshot})
     return start, end, snapshot
 
 
@@ -117,12 +123,16 @@ def seed_migration_settings(engine, *, enabled=None, **choices):
 def test_migration_preserves_existing_archive_finding_and_checkpoint(legacy_database):
     engine, url, migrate = legacy_database
     migrate("upgrade", "0025_findings_read")
+    legacy_meta = MetaData()
+    legacy_meta.reflect(engine, schema="logs", only=["findings"])
+    legacy_findings = legacy_meta.tables["logs.findings"]
     aggregate, identity, checkpoint = seed_migration_settings(engine)
     point_id, finding_id = uuid4(), uuid4()
     db = Database(url)
     try:
         with db.session_factory.begin() as session:
-            _, _, snapshot = save_archive_finding(session, aggregate, identity, point_id, finding_id)
+            _, _, snapshot = save_archive_finding(session, aggregate, identity, point_id,
+                finding_id, legacy_findings=legacy_findings)
         migrate("upgrade", "head")
         with db.session_factory() as session:
             detector = session.get(Detector, identity)
@@ -147,7 +157,9 @@ def test_empty_incomplete_upgrade_preserves_saved_choices_and_receipts(legacy_da
     migrate("check")
     with engine.connect() as connection:
         actual = connection.execute(text("SELECT * FROM logs.detectors ORDER BY id")).mappings().all()
-        assert actual == [{**row, "include_empty_windows": True, "allow_warmup_gaps": False}
+        assert actual == [{**row, "include_empty_windows": True, "allow_warmup_gaps": False,
+                           "kind": "general", "history_k": None, "include_time_of_day": False,
+                           "time_encoding_version": None, "consumed_entity_key": None}
                           for row in detectors]
         assert connection.execute(text("SELECT * FROM logs.detector_commands ORDER BY id")).all() == receipts
     with pytest.raises(IntegrityError, match="immutable detector configuration"), engine.begin() as connection:

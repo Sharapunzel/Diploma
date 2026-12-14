@@ -21,6 +21,7 @@ export const executionStates = [
 ] as const;
 export type ExecutionState = (typeof executionStates)[number];
 export type ModelState = "waiting" | "warming" | "ready" | "error" | "stopped";
+export type DetectorKind = "general" | "entity";
 export const adaptationModes = ["adaptive", "fixed"] as const;
 export const adaptationSpeeds = ["slow", "standard", "fast"] as const;
 export type AdaptationMode = (typeof adaptationModes)[number];
@@ -48,6 +49,7 @@ export type DetectorWindow = {
   zeroed_features?: string[];
 };
 export type DetectorSummary = {
+  kind?: DetectorKind;
   id: string;
   name: string;
   aggregate_id: string;
@@ -87,6 +89,11 @@ export type Warmup = {
   status: "preparing" | "prepared" | "waiting" | "ready";
 };
 export type DetectorCard = DetectorSummary & {
+  history_k?: number | null;
+  include_time_of_day?: boolean;
+  entity_field?: string | null;
+  timezone?: string | null;
+  entity_history?: EntityHistory | null;
   include_empty_windows?: boolean;
   allow_empty_incomplete?: boolean;
   allow_warmup_gaps?: boolean;
@@ -177,6 +184,12 @@ export type DetectorActivityPage = {
 export type HistoryMode = "automatic" | "manual";
 export type EvaluationMode = "after_warmup" | "now" | "custom";
 export type HistoryInput = {
+  kind?: DetectorKind;
+  history_k?: Json | null;
+  include_time_of_day?: boolean;
+  entity_search?: string;
+  entity_limit?: number;
+  entity_offset?: number;
   aggregate_id: string;
   accelerated: boolean;
   include_empty_windows: boolean;
@@ -204,6 +217,7 @@ export type HistoryExclusion = HistoryRange & {
   feature: string | null;
 };
 export type HistoryCheck = {
+  entity_history?: EntityHistory | null;
   status: "suitable" | "unsuitable";
   reason: Reason | null;
   evaluation_reason: Reason | null;
@@ -228,6 +242,72 @@ export type HistoryCheck = {
   eligible_coverage_seconds?: number;
   required_coverage_seconds?: number;
   zeroed_windows?: number;
+};
+
+export type EntityNorm = {
+  feature_key: string;
+  feature_name: string;
+  actual: string | null;
+  initial_median: string | null;
+  initial_mad: string | null;
+  initial_scale: string | null;
+  current_median: string | null;
+  current_mad: string | null;
+  current_scale: string | null;
+  evaluation_current_median?: string | null;
+  evaluation_current_mad?: string | null;
+  evaluation_current_scale?: string | null;
+  deviation_current: string | null;
+  deviation_initial: string | null;
+  quality: string | null;
+  period_start_utc: string | null;
+  period_end_utc: string | null;
+  evaluation_period_start_utc?: string | null;
+  evaluation_period_end_utc?: string | null;
+};
+export type EntityStatus = {
+  entity_key: string;
+  value_type: "string" | "number" | "boolean";
+  value_json: string;
+  n: number;
+  k: number;
+  candidates: number;
+  selected: number;
+  share: number;
+  status: string;
+  reason: string | null;
+  learning_windows: HistoryRange[];
+  candidate_windows: HistoryRange[];
+  selected_windows: HistoryRange[];
+  norms?: EntityNorm[];
+  time_coordinates?: { sin: string; cos: string; midpoint_utc: string } | null;
+  prepared_input?: string[] | null;
+  ml_input?: number[] | null;
+  score?: number | null;
+  grade?: number | null;
+  confidence?: number | null;
+  last_outcome_kind?: "evaluated" | "skipped" | null;
+  last_outcome_reason?: string | null;
+};
+export type EntityPage = {
+  total: number;
+  limit: number;
+  offset: number;
+  items: EntityStatus[];
+};
+export type EntityHistory = {
+  k: number;
+  required_inputs: number;
+  selected_inputs: number;
+  candidate_inputs: number;
+  prepared_entities: number;
+  observed_entities: number;
+  actual_end_utc: string | null;
+  coverage_seconds: number;
+  local_hours: number[];
+  cohort: { entity_key: string; selected_inputs: number }[];
+  cohort_truncated?: boolean;
+  page: EntityPage;
 };
 
 function invalid(): never {
@@ -283,11 +363,185 @@ function number(v: unknown) {
   )
     invalid();
 }
+function finiteNumber(v: unknown): number {
+  if (
+    !(isLosslessNumber(v) || typeof v === "number") ||
+    !Number.isFinite(Number(exact(v)))
+  )
+    invalid();
+  return Number(exact(v));
+}
 function reason(v: unknown) {
   const r = record(v);
   str(r.code);
   str(r.message);
   nullable(r.factor, str);
+}
+function entityRange(v: unknown) {
+  const r = record(v);
+  date(r.start_utc);
+  date(r.end_utc);
+  if (Date.parse(r.start_utc as string) >= Date.parse(r.end_utc as string))
+    invalid();
+}
+function entityNorm(v: unknown) {
+  const r = record(v);
+  str(r.feature_key);
+  str(r.feature_name);
+  for (const key of [
+    "actual",
+    "initial_median",
+    "initial_mad",
+    "initial_scale",
+    "current_median",
+    "current_mad",
+    "current_scale",
+    "deviation_current",
+    "deviation_initial",
+    "quality",
+  ])
+    nullable(r[key], str);
+  for (const key of [
+    "evaluation_current_median",
+    "evaluation_current_mad",
+    "evaluation_current_scale",
+  ])
+    if (r[key] !== undefined) nullable(r[key], str);
+  for (const key of ["period_start_utc", "period_end_utc"])
+    nullable(r[key], date);
+  for (const key of [
+    "evaluation_period_start_utc",
+    "evaluation_period_end_utc",
+  ])
+    if (r[key] !== undefined) nullable(r[key], date);
+}
+function entityStatus(v: unknown) {
+  const r = record(v);
+  str(r.entity_key);
+  member(r.value_type, ["string", "number", "boolean"]);
+  str(r.value_json);
+  for (const key of ["n", "k", "candidates", "selected"])
+    integer(r[key], key === "k" ? 1n : 0n);
+  number(r.share);
+  if (Number(exact(r.share)) > 1) invalid();
+  str(r.status);
+  nullable(r.reason, str);
+  for (const key of [
+    "learning_windows",
+    "candidate_windows",
+    "selected_windows",
+  ]) {
+    if (!Array.isArray(r[key]) || (r[key] as unknown[]).length > 4096)
+      invalid();
+    (r[key] as unknown[]).forEach(entityRange);
+  }
+  if (r.norms !== undefined) {
+    if (!Array.isArray(r.norms)) invalid();
+    r.norms.forEach(entityNorm);
+  }
+  if (r.time_coordinates !== undefined)
+    nullable(r.time_coordinates, (value) => {
+      const coordinates = record(value);
+      str(coordinates.sin);
+      str(coordinates.cos);
+      date(coordinates.midpoint_utc);
+    });
+  if (r.prepared_input !== undefined)
+    nullable(r.prepared_input, (value) => {
+      if (!Array.isArray(value) || value.length > 4096) invalid();
+      value.forEach(str);
+    });
+  if (r.ml_input !== undefined)
+    nullable(r.ml_input, (value) => {
+      if (!Array.isArray(value) || value.length > 4096) invalid();
+      value.forEach(finiteNumber);
+    });
+  for (const key of ["score", "grade", "confidence"])
+    if (r[key] !== undefined) nullable(r[key], finiteNumber);
+  if (r.last_outcome_kind !== undefined)
+    nullable(r.last_outcome_kind, (value) =>
+      member(value, ["evaluated", "skipped"]),
+    );
+  if (r.last_outcome_reason !== undefined) nullable(r.last_outcome_reason, str);
+}
+function entityPageDto(v: unknown): EntityPage {
+  const r = record(v);
+  for (const key of ["total", "offset", "limit"]) integer(r[key], 0n);
+  if (safeInteger(r.limit) > 50 || safeInteger(r.limit) < 1) invalid();
+  if (!Array.isArray(r.items) || r.items.length > safeInteger(r.limit))
+    invalid();
+  return {
+    total: safeInteger(r.total),
+    limit: safeInteger(r.limit),
+    offset: safeInteger(r.offset),
+    items: r.items.map((item) => {
+      entityStatus(item);
+      const row = record(item);
+      return {
+        ...row,
+        n: safeInteger(row.n),
+        k: safeInteger(row.k),
+        candidates: safeInteger(row.candidates),
+        selected: safeInteger(row.selected),
+        share: Number(exact(row.share)),
+        ml_input:
+          row.ml_input === null || row.ml_input === undefined
+            ? row.ml_input
+            : (row.ml_input as unknown[]).map(finiteNumber),
+        score: row.score == null ? row.score : finiteNumber(row.score),
+        grade: row.grade == null ? row.grade : finiteNumber(row.grade),
+        confidence:
+          row.confidence == null
+            ? row.confidence
+            : finiteNumber(row.confidence),
+      } as unknown as EntityStatus;
+    }),
+  };
+}
+function entityHistoryDto(v: unknown): EntityHistory {
+  const r = record(v);
+  for (const key of [
+    "k",
+    "required_inputs",
+    "selected_inputs",
+    "candidate_inputs",
+    "prepared_entities",
+    "observed_entities",
+  ])
+    integer(r[key], key === "k" || key === "required_inputs" ? 1n : 0n);
+  number(r.coverage_seconds);
+  nullable(r.actual_end_utc, date);
+  if (!Array.isArray(r.local_hours) || r.local_hours.length > 24) invalid();
+  r.local_hours.forEach((value: unknown) => {
+    integer(value, 0n);
+    if (safeInteger(value) > 23) invalid();
+  });
+  if (!Array.isArray(r.cohort) || r.cohort.length > 4096) invalid();
+  r.cohort.forEach((value: unknown) => {
+    const row = record(value);
+    str(row.entity_key);
+    integer(row.selected_inputs, 1n);
+  });
+  if (r.cohort_truncated !== undefined) bool(r.cohort_truncated);
+  return {
+    ...r,
+    k: safeInteger(r.k),
+    required_inputs: safeInteger(r.required_inputs),
+    selected_inputs: safeInteger(r.selected_inputs),
+    candidate_inputs: safeInteger(r.candidate_inputs),
+    prepared_entities: safeInteger(r.prepared_entities),
+    observed_entities: safeInteger(r.observed_entities),
+    coverage_seconds: Number(exact(r.coverage_seconds)),
+    local_hours: r.local_hours.map(safeInteger),
+    cohort: r.cohort.map((member) => {
+      const row = record(member);
+      return {
+        entity_key: row.entity_key as string,
+        selected_inputs: safeInteger(row.selected_inputs),
+      };
+    }),
+    page: entityPageDto(r.page),
+  } as unknown as EntityHistory;
 }
 const models = ["waiting", "warming", "ready", "error", "stopped"];
 function windowDto(v: unknown) {
@@ -340,6 +594,7 @@ function warnings(v: unknown) {
 }
 function summary(v: unknown) {
   const r = record(v);
+  if (r.kind !== undefined) member(r.kind, ["general", "entity"]);
   for (const k of ["id", "aggregate_id", "source_id"]) uuid(r[k]);
   for (const k of ["name", "aggregate_name", "source_name"]) str(r[k]);
   date(r.created_at);
@@ -383,6 +638,7 @@ export function decodeCard(body: string, id: string): DetectorCard {
     BigInt(exact(c.seed)) > 2n ** 63n - 1n
   )
     invalid();
+  const entity = r.kind === "entity";
   for (const k of ["feature_keys", "feature_names"])
     if (
       !Array.isArray(r[k]) ||
@@ -390,6 +646,19 @@ export function decodeCard(body: string, id: string): DetectorCard {
       BigInt((r[k] as Json[]).length) !== BigInt(exact(c.dimensions))
     )
       invalid();
+  if (entity) {
+    const numericCoordinates =
+      (r.feature_keys as Json[]).length -
+      (r.include_time_of_day === true ? 2 : 0);
+    if (numericCoordinates < 2 || numericCoordinates % 2 !== 0) invalid();
+    integer(r.history_k, 1n);
+    r.history_k = safeInteger(r.history_k);
+    bool(r.include_time_of_day);
+    str(r.entity_field);
+    str(r.timezone);
+    if (r.entity_history !== undefined && r.entity_history !== null)
+      r.entity_history = entityHistoryDto(r.entity_history) as unknown as Json;
+  }
   date(r.anchor_utc);
   date(r.updated_at);
   if (r.history_mode !== undefined)
@@ -491,6 +760,10 @@ export function decodePage(body: string): DetectorPage {
 }
 export function decodeHistoryCheck(body: string): HistoryCheck {
   const result = record(parseAggregate(body));
+  if (result.entity_history !== undefined && result.entity_history !== null)
+    result.entity_history = entityHistoryDto(
+      result.entity_history,
+    ) as unknown as Json;
   const range = (value: unknown) => {
     const r = record(value);
     date(r.start_utc);
@@ -644,6 +917,7 @@ export class DetectorsApi {
     params: {
       limit: number;
       offset: number;
+      kind?: DetectorKind;
       aggregate_id?: string;
       execution_state?: string;
       name?: string;
@@ -667,6 +941,30 @@ export class DetectorsApi {
     return this.client.request<DetectorCard>(
       `/detectors/${encodeURIComponent(id)}`,
       { signal, decodeResponse: (body) => decodeCard(body, id) },
+    );
+  }
+  entities(
+    id: string,
+    params: { search?: string; limit: number; offset: number },
+    signal?: AbortSignal,
+  ) {
+    const query = new URLSearchParams({
+      limit: String(params.limit),
+      offset: String(params.offset),
+    });
+    if (params.search?.trim()) query.set("search", params.search.trim());
+    return this.client.request<EntityPage>(
+      `/detectors/${encodeURIComponent(id)}/entities?${query}`,
+      {
+        signal,
+        decodeResponse: (body) => {
+          const value = record(parseAggregate(body));
+          const page = entityPageDto(value);
+          if (page.limit !== params.limit || page.offset !== params.offset)
+            invalid();
+          return page;
+        },
+      },
     );
   }
   activity(

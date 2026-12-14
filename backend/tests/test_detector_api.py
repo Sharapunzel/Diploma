@@ -61,7 +61,7 @@ def catalog():
     return PackagedEcsCatalog.load()
 
 
-def _create_aggregate(database):
+def _create_aggregate(database, *, kind="general"):
     identity, schedule_id, source_id = uuid4(), uuid4(), uuid4()
     now = datetime.now(UTC)
     with database.session_factory.begin() as session:
@@ -73,13 +73,24 @@ def _create_aggregate(database):
             source_name="Synthetic source", source_type="kafka", rule={"features": [{"key": "n", "name": "Count", "op": "count"}]},
             rule_hash="f" * 64, original_boundary=now.isoformat(), timezone="UTC", created_at=now,
             created_by=uuid4(), state="active", request_key=uuid4().hex, request_hash="e" * 64,
-            semantic_basis="event_time", execution_mode="current"))
+            semantic_basis="event_time", execution_mode="current", kind=kind,
+            entity_field="user.name" if kind == "entity" else None))
     return identity
 
 
 @pytest.fixture
 def aggregate(database):
     identity = _create_aggregate(database)
+    try:
+        yield identity
+    finally:
+        with database.session_factory.begin() as session:
+            delete_aggregate(session, identity)
+
+
+@pytest.fixture
+def entity_aggregate(database):
+    identity = _create_aggregate(database, kind="entity")
     try:
         yield identity
     finally:
@@ -289,6 +300,32 @@ def test_real_http_auth_csrf_permissions_and_openapi(database, catalog, aggregat
     assert client.post("/api/v1/auth/logout", headers=headers).status_code == 200
     login(database, client, GUEST)
     assert client.get(url).status_code == 403
+
+
+def test_entity_http_create_kind_filter_and_paged_status(database, entity_aggregate, client):
+    aggregate = entity_aggregate
+    _, headers = login(database, client)
+    url = "/api/v1/detectors"
+    payload = body(aggregate, kind="entity", history_k=2,
+        config={"sample_size": 2, "output_after": 2, "trees": 4})
+    assert client.post(url, json=body(aggregate), headers=headers).status_code == 409
+    preview = client.post(url + "/history-check", json={
+        key: value for key, value in payload.items() if key != "name"}, headers=headers)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["entity_history"]["k"] == 2
+    created = client.post(url, json=payload, headers=headers)
+    assert created.status_code == 201, created.text
+    identity = created.json()["detector_id"]
+    entity_page = client.get(url, params={"kind": "entity"}).json()
+    assert entity_page["total"] == 1 and entity_page["items"][0]["id"] == identity
+    assert client.get(url, params={"kind": "general"}).json()["total"] == 0
+    card = client.get(f"{url}/{identity}")
+    assert card.status_code == 200, card.text
+    assert card.json()["kind"] == "entity"
+    assert card.json()["history_k"] == 2 and card.json()["config"]["dimensions"] == 2
+    status = client.get(f"{url}/{identity}/entities", params={"limit": 1})
+    assert status.status_code == 200 and status.json() == {
+        "total": 0, "limit": 1, "offset": 0, "items": []}
 
 
 def test_adaptation_http_preserves_old_create_receipts(database, catalog, aggregate, client):

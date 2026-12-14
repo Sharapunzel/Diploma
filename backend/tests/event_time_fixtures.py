@@ -17,6 +17,7 @@ from app.models import (
     AggregateTimeExclusion,
     Detector,
     DetectorCommand,
+    DetectorEntityState,
     DetectorOutcome,
     DetectorRecovery,
     DetectorWarmup,
@@ -36,6 +37,8 @@ def delete_aggregate(session, identity):
     if detector_ids:
         for model in (DetectorCommand, DetectorOutcome, DetectorRecovery):
             session.execute(delete(model).where(model.detector_id.in_(detector_ids)))
+        session.execute(delete(DetectorEntityState).where(
+            DetectorEntityState.detector_id.in_(detector_ids)))
         session.execute(update(Detector).where(Detector.id.in_(detector_ids)).values(
             active_attempt_id=None, revision=Detector.revision + 1))
         session.execute(delete(DetectorWarmup).where(DetectorWarmup.detector_id.in_(detector_ids)))

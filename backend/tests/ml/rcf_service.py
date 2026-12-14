@@ -123,6 +123,138 @@ def build_detector_service(session, catalog):
         models=BoundedModelFactory(transport=RUNTIME))
 
 
+def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup):
+    """Saved entity points -> one RCF -> mid-window resume -> finding snapshot."""
+    from app.aggregation.entities import entity_key
+    from app.models import Aggregate, AggregateEntity, AggregateSchedule, EntityAggregatePoint
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    database, catalog = setup.database, setup.catalog
+    anchor, duration = setup.anchor, 10
+    schedule_id, aggregate_id = uuid4(), uuid4()
+    rule = {"features": [
+        {"key": "fraction", "name": "Fraction", "op": "sum", "field": "network.bytes"},
+        {"key": "signed", "name": "Signed", "op": "sum", "field": "network.packets"},
+    ]}
+    values = {}
+    for name in ("alice", "bob"):
+        encoded = f'"{name}"'
+        values[name] = entity_key(setup.source_id, "user.name", "string", encoded)
+    with database.session_factory.begin() as session:
+        session.add(AggregateSchedule(id=schedule_id, source_identity=setup.source_id,
+            anchor_utc=anchor, duration_seconds=duration, next_index=19,
+            semantic_basis="event_time", bootstrap_at=anchor, online_start_index=0))
+        session.flush()
+        aggregate = Aggregate(id=aggregate_id, schedule_id=schedule_id,
+            name="Two personal histories", source_identity=setup.source_id,
+            source_name="Synthetic ECS source", source_type="kafka", rule=rule,
+            rule_hash=digest(rule), original_boundary=anchor.isoformat(), timezone="UTC",
+            created_at=anchor, created_by=UUID(int=1), state="active",
+            request_key=uuid4().hex, request_hash=digest({"entity": str(aggregate_id)}),
+            semantic_basis="event_time", execution_mode="current", kind="entity",
+            entity_field="user.name")
+        session.add(aggregate)
+        for name, key in values.items():
+            session.add(AggregateEntity(aggregate_id=aggregate_id, entity_key=key,
+                value_type="string", value_json=f'"{name}"'))
+        session.flush()
+        build_aggregate_service(session, catalog).repository.add_retention_state(
+            aggregate, anchor, enabled=False)
+        for index in range(19):
+            start = anchor + timedelta(seconds=index * duration)
+            end = start + timedelta(seconds=duration)
+            closure_id = uuid4()
+            session.add(WorkingWindowPoint(id=closure_id, schedule_id=schedule_id,
+                window_index=index, start_utc=start, end_utc=end, scheduled_at=end,
+                actual_started_at=end, actual_completed_at=end, event_count=2,
+                event_time_min=start + timedelta(seconds=1),
+                event_time_max=start + timedelta(seconds=2), completeness="complete",
+                completeness_reason="synthetic_complete", evidence_refs={"origin": "test"},
+                time_basis="event_time", features=[]))
+            session.add(AggregateClosure(origin_point_id=closure_id,
+                aggregate_id=aggregate_id, schedule_id=schedule_id,
+                source_identity=setup.source_id, window_index=index,
+                start_utc=start, end_utc=end, time_basis="event_time",
+                origin="initial_history" if index < 18 else "online",
+                snapshot_reference_at=end, closed_at=end, close_not_before_at=end,
+                payload_state="present", point_kind="entity_window"))
+            for name, key in values.items():
+                if name == "alice":
+                    fraction = 0.001 if index % 2 == 0 else 0.00102
+                    signed = -10 + index % 3
+                    if index == 18:
+                        fraction, signed = 0.02, -80
+                else:
+                    fraction = 1000 + (index * 7) % 17
+                    signed = 20 + index % 4
+                session.add(EntityAggregatePoint(id=uuid4(), closure_id=closure_id,
+                    aggregate_id=aggregate_id, window_index=index, entity_key=key,
+                    value_type="string", value_json=f'"{name}"', event_count=1,
+                    event_time_min=start + timedelta(seconds=1),
+                    event_time_max=start + timedelta(seconds=1), features=[
+                        {"key": "fraction", "value": fraction},
+                        {"key": "signed", "value": signed}]))
+        session.flush()
+
+    request = {"aggregate_id": str(aggregate_id), "kind": "entity", "history_k": 2,
+        "history_mode": "manual", "history_start_utc": anchor.isoformat(),
+        "history_end_utc": (anchor + timedelta(seconds=18 * duration)).isoformat(),
+        "config": {"sample_size": 16, "output_after": 16, "trees": 32,
+                   "seed": 42, "adaptation_mode": "fixed"}}
+    with database.session_factory() as session:
+        service = build_detector_service(session, catalog)
+        preview_request = {**request, "config": {key: value for key, value in request["config"].items()
+            if key != "adaptation_mode"}}
+        preview = service.public_history_check(DetectorHistoryRequest.model_validate(preview_request))
+        assert preview.status == "suitable", preview
+        assert preview.entity_history.required_inputs == 32
+        assert preview.entity_history.selected_inputs == 32
+        receipt = service.command("create", UUID(int=1), uuid4().hex,
+                                  payload={**request, "name": "Entity RCF"})
+        identity = receipt["detector_id"]
+        assert service.public_list(kind="entity").total >= 1
+        service.start(identity)
+        service.begin_start(identity)
+        prepared = service.prepare_warmup(identity)
+        assert prepared["state"] == "prepared", prepared
+        assert service.warmup(identity) == {"state": "ready"}
+        card = service.public_card(identity)
+        assert card.entity_history.selected_inputs == 32
+        assert card.first_evaluation_start_utc == anchor + timedelta(seconds=180)
+        first = service.advance_one(identity)
+        assert first["state"] == "evaluated", first
+        mid = service.state(identity)["detector"]
+        assert mid["consumed_index"] == 18 and mid["consumed_entity_key"] is not None
+        service.stop(identity)
+        service.start(identity)
+        service.begin_start(identity)
+        assert service.resume(identity) == {"state": "running"}
+
+    with database.session_factory() as session:
+        service = build_detector_service(session, catalog)
+        second = service.advance_one(identity)
+        assert second["state"] == "evaluated", second
+        final = service.state(identity)["detector"]
+        assert final["consumed_index"] == 18 and final["consumed_entity_key"] is None
+        outcomes = list(session.scalars(select(DetectorOutcome).where(
+            DetectorOutcome.detector_id == identity).order_by(DetectorOutcome.revision)))
+        assert len(outcomes) == 2
+        assert {row.entity_point_id for row in outcomes} == {first["point_id"], second["point_id"]}
+        assert service.advance_one(identity)["state"] == "waiting"
+        findings = list(session.scalars(select(Finding).where(Finding.detector_id == identity)))
+        assert findings
+        snapshot = findings[0].data
+        assert snapshot["kind"] == "entity" and snapshot["entity_field"] == "user.name"
+        assert len(snapshot["initial_norm"]["mad"]) == 2
+        assert len(snapshot["current_norm_before"]["scale"]) == 2
+        assert snapshot["prepared_input"] and snapshot["ml_input"]
+        if snapshot["expected_model_coordinates"] is not None:
+            assert all(item["origin"] in {"aws_rcf", "preceding_median"}
+                       for item in snapshot["expected_model_coordinates"])
+        assert snapshot["event_time_min"] and snapshot["event_time_max"]
+        assert snapshot["membership_provenance"]["closure_id"]
+
+
 def prepare(service, identity):
     # Explicit administrative authorization followed by coordinator acceptance.
     state = service.state(identity)["detector"]["execution_state"]

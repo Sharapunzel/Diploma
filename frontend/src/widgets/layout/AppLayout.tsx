@@ -16,7 +16,7 @@ import { Navigation } from "./Navigation";
 import styles from "./AppLayout.module.css";
 
 export const AppLayout = observer(({ children }: { children: ReactNode }) => {
-  const { layout } = useStores();
+  const { layout, detectors } = useStores();
   const location = useLocation();
   const main = useRef<HTMLElement>(null);
   const mobileTrigger = useRef<HTMLButtonElement>(null);
@@ -24,6 +24,11 @@ export const AppLayout = observer(({ children }: { children: ReactNode }) => {
   const normalizerEditor = /^\/normalizers\/(new|[^/]+(?:\/edit)?)$/.test(
     location.pathname,
   );
+  const detectorId = /^\/detectors\/([^/]+)$/.exec(location.pathname)?.[1];
+  const detectorKind =
+    detectorId && detectorId !== "new"
+      ? detectors.card(detectorId).card?.kind
+      : null;
   const currentPage = normalizerEditor
     ? location.pathname === "/normalizers/new"
       ? "Новый нормализатор"
@@ -42,18 +47,25 @@ export const AppLayout = observer(({ children }: { children: ReactNode }) => {
           : "Карточка агрегата"
       : location.pathname.startsWith("/detectors/")
         ? location.pathname === "/detectors/new"
-          ? "Новый детектор"
-          : "Карточка детектора"
-        : location.pathname.startsWith("/agents/")
-          ? "Карточка агента"
-          : location.pathname.startsWith("/sources/")
-            ? "Карточка источника"
-            : location.pathname === "/external-connections"
-              ? "Внешние подключения"
-              : location.pathname === homePage.path
-                ? homePage.label
-                : (pages.find((page) => page.path === location.pathname)
-                    ?.label ?? "Страница не найдена");
+          ? new URLSearchParams(location.search).get("kind") === "entity"
+            ? "Новый детектор сущностей"
+            : "Новый детектор"
+          : detectorKind === "entity"
+            ? "Детектор сущностей"
+            : "Карточка детектора"
+        : location.pathname === "/detectors" &&
+            new URLSearchParams(location.search).get("kind") === "entity"
+          ? "Детекторы сущностей"
+          : location.pathname.startsWith("/agents/")
+            ? "Карточка агента"
+            : location.pathname.startsWith("/sources/")
+              ? "Карточка источника"
+              : location.pathname === "/external-connections"
+                ? "Внешние подключения"
+                : location.pathname === homePage.path
+                  ? homePage.label
+                  : (pages.find((page) => page.path === location.pathname)
+                      ?.label ?? "Страница не найдена");
 
   useEffect(() => {
     layout.setMobileOpen(false);

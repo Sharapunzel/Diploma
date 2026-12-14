@@ -84,6 +84,7 @@ export function reasonText(reason: Reason | null, context?: string) {
     warmup_input_bytes: "размер входов прогрева",
     model_frame_bytes: "размер сообщения модели",
     warmup_windows: "число окон прогрева",
+    coverage_search: "поиск сбалансированной когорты с нужным охватом",
     preview_rows: "число записей для расчёта",
     statement_width: "ширина расчёта",
     array_elements: "число элементов массивов",

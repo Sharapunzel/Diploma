@@ -5,10 +5,11 @@ from datetime import UTC, datetime, timedelta
 from functools import wraps
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, DateTime, case, delete, func, or_, select, text
+from sqlalchemy import JSON, DateTime, Text, case, delete, func, or_, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import defer
 
-from ...detection.contracts import DetectionError, StaleCandidate, digest
+from ...detection.contracts import DetectionError, StaleCandidate, canonical_size, digest
 from ...detection.execution import (
     LOCK_CLASS,
     LOCK_ID,
@@ -20,14 +21,17 @@ from ...detection.execution import (
 from ...models import (
     Aggregate,
     AggregateClosure,
+    AggregateEntity,
     AggregateSchedule,
     AggregateSnapshot,
     Detector,
     DetectorCommand,
     DetectorCoordinator,
+    DetectorEntityState,
     DetectorOutcome,
     DetectorRecovery,
     DetectorWarmup,
+    EntityAggregatePoint,
     Finding,
     WorkingWindowPoint,
 )
@@ -102,17 +106,20 @@ class SqlAlchemyDetectorRepository:
         keys = self.session.execute(select(DetectorCommand.actor_id, DetectorCommand.key).where(
             DetectorCommand.detector_id == detector_id, DetectorCommand.action == "create"))
         self.session.add_all(DeletedDetectorCreateKey(key_hash=create_key_hash(actor, key)) for actor, key in keys)
-        for model in (DetectorCommand, DetectorRecovery, DetectorOutcome, DetectorWarmup):
+        for model in (DetectorCommand, DetectorRecovery, DetectorOutcome, DetectorWarmup,
+                      DetectorEntityState):
             self.session.execute(delete(model).where(model.detector_id == detector_id))
         self.session.delete(detector)
         self.session.flush()
 
-    def public_page(self, limit, offset, aggregate_id=None, execution_state=None, name=None):
+    def public_page(self, limit, offset, aggregate_id=None, execution_state=None, name=None, kind=None):
         conditions = []
         if aggregate_id is not None:
             conditions.append(Detector.aggregate_id == aggregate_id)
         if execution_state is not None:
             conditions.append(Detector.execution_state == execution_state)
+        if kind is not None:
+            conditions.append(Detector.kind == kind)
         if name:
             match = Detector.name.icontains(name, autoescape=True)
             try:
@@ -169,6 +176,7 @@ class SqlAlchemyDetectorRepository:
         ).outerjoin(AggregateSnapshot, AggregateSnapshot.closure_id == closure.origin_point_id
         ).outerjoin(finding, (finding.detector_id == outcome.detector_id)
                           & (finding.working_point_id == outcome.working_point_id)
+                          & finding.entity_point_id.is_not_distinct_from(outcome.entity_point_id)
         ).where(outcome.detector_id == detector_id)
         evaluated_range = query.where(outcome.window_index.between(first, last),
             or_(closure.time_basis == "event_time", outcome.working_point_id.is_(None)))
@@ -188,6 +196,7 @@ class SqlAlchemyDetectorRepository:
         # Column projections deliberately never instantiate Detector/its checkpoint.
         columns = [getattr(Detector, key) for key in (
             "id", "aggregate_id", "name", "created_at", "config", "feature_keys", "feature_names",
+            "kind", "history_k", "include_time_of_day", "time_encoding_version", "consumed_entity_key",
             "state", "reason", "revision", "accelerated", "step_seconds", "accelerated_used",
             "include_empty_windows", "allow_empty_incomplete", "allow_warmup_gaps",
             "active_attempt_id", "evaluation_start_index", "consumed_index", "evaluated_index",
@@ -200,7 +209,8 @@ class SqlAlchemyDetectorRepository:
         detector = {key: utc(value) for key, value in detector.items()}
         aggregate = self.session.execute(select(Aggregate.schedule_id, Aggregate.name,
             Aggregate.source_identity, Aggregate.source_name, Aggregate.state,
-            Aggregate.execution_mode, Aggregate.semantic_basis
+            Aggregate.execution_mode, Aggregate.semantic_basis, Aggregate.kind,
+            Aggregate.entity_field, Aggregate.timezone, Aggregate.rule
             ).where(Aggregate.id == detector["aggregate_id"])).mappings().one()
         schedule = self.session.execute(select(AggregateSchedule.id, AggregateSchedule.anchor_utc,
             AggregateSchedule.duration_seconds, AggregateSchedule.paused, AggregateSchedule.execution_generation,
@@ -209,7 +219,9 @@ class SqlAlchemyDetectorRepository:
         context = {"detector": detector, "aggregate": dict(aggregate),
             "schedule": {key: utc(value) for key, value in schedule.items()},
             "now": utc(self.session.scalar(select(func.clock_timestamp())))}
-        index = (detector["consumed_index"] + 1 if detector["consumed_index"] is not None
+        index = (detector["consumed_index"] +
+                 (0 if detector["kind"] == "entity" and detector["consumed_entity_key"] else 1)
+                 if detector["consumed_index"] is not None
                  else detector["evaluation_start_index"])
         context["next_start"] = None
         if index is not None:
@@ -237,7 +249,8 @@ class SqlAlchemyDetectorRepository:
             COALESCE((SELECT jsonb_agg(jsonb_build_object(
               'start', i->'start', 'end', i->'end', 'completeness', i->'completeness',
               'quality_reason', i->'quality_reason', 'warning_reasons', i->'warning_reasons',
-              'zeroed_features', i->'zeroed_features') ||
+              'zeroed_features', i->'zeroed_features', 'entity_key', i->'entity_key',
+              'selected', i->'selected', 'phase', i->'phase') ||
               CASE WHEN i ? 'ml_input' THEN jsonb_build_object('ml_input', true) ELSE '{}'::jsonb END ||
               CASE WHEN i ? 'exact' THEN jsonb_build_object('exact', true) ELSE '{}'::jsonb END)
               FROM (SELECT value AS i FROM jsonb_array_elements(inputs) WITH ORDINALITY AS x(value,n)
@@ -252,16 +265,21 @@ class SqlAlchemyDetectorRepository:
                     DetectorRecovery.started_at.desc(), DetectorRecovery.id.desc()).limit(1)).mappings().first()
         return {key: utc(value) for key, value in row.items()} if row else None
 
-    def public_result(self, detector_id, index):
+    def public_result(self, detector_id, index, *, evaluated=False):
         if index is None:
             return None
+        detector = self.session.execute(select(Detector.kind, Detector.consumed_index,
+            Detector.consumed_entity_key, Detector.last_consumed_projection)
+            .where(Detector.id == detector_id)).mappings().first()
+        if detector is None:
+            raise DetectionError("detector_context_not_found")
         # A refused attempt has no snapshot reference. Its independently
         # recorded attempt start is available without inventing such a boundary.
         aggregation_started = case((AggregateClosure.calculation_status == "uncomputed",
             AggregateClosure.execution["started_at"].astext.cast(DateTime(timezone=True))),
             else_=AggregateClosure.snapshot_reference_at)
         end = func.coalesce(AggregateClosure.end_utc, DetectorOutcome.data["end"].astext.cast(DateTime(timezone=True)))
-        row = self.session.execute(select(DetectorOutcome.window_index.label("index"),
+        query = select(DetectorOutcome.window_index.label("index"),
             DetectorOutcome.kind, DetectorOutcome.reason,
             func.coalesce(AggregateClosure.start_utc, DetectorOutcome.data["start"].astext.cast(DateTime(timezone=True))).label("start_utc"),
             end.label("end_utc"), end.label("scheduled_at"),
@@ -277,8 +295,34 @@ class SqlAlchemyDetectorRepository:
             DetectorOutcome.data["feature_error"].label("feature_error"),
             DetectorOutcome.data["late"].as_boolean().label("late")
             ).outerjoin(AggregateClosure, AggregateClosure.origin_point_id == DetectorOutcome.working_point_id).where(
-                DetectorOutcome.detector_id == detector_id, DetectorOutcome.window_index == index)).mappings().first()
-        return {key: utc(value) for key, value in row.items()} if row else None
+                DetectorOutcome.detector_id == detector_id, DetectorOutcome.window_index == index)
+        if evaluated:
+            query = query.where(DetectorOutcome.kind == "evaluated")
+        row = self.session.execute(query.order_by(
+            DetectorOutcome.revision.desc(), DetectorOutcome.id.desc()).limit(1)).mappings().first()
+        if row:
+            return {key: utc(value) for key, value in row.items()}
+        if (evaluated or detector["kind"] != "entity" or detector["consumed_index"] != index
+                or detector["consumed_entity_key"] is not None):
+            return None
+        projection = detector["last_consumed_projection"] or {}
+        skipped = projection.get("outcome") or {}
+        if skipped.get("kind") != "skipped":
+            return None
+        closure_id = (projection.get("window") or {}).get("id")
+        closure = self.session.get(AggregateClosure, UUID(closure_id)) if closure_id else None
+        if closure is None or closure.window_index != index:
+            return None
+        return {"index": index, "kind": "skipped", "reason": skipped.get("reason"),
+            "start_utc": utc(closure.start_utc), "end_utc": utc(closure.end_utc),
+            "scheduled_at": utc(closure.end_utc),
+            "aggregation_started_at": utc(closure.snapshot_reference_at),
+            "aggregation_completed_at": utc(closure.closed_at),
+            "evaluation_started_at": None, "evaluation_completed_at": None,
+            "time_basis": closure.time_basis, "origin": closure.origin,
+            "close_not_before_at": utc(closure.close_not_before_at),
+            "completeness_reason": None, "zeroed_features": [], "feature_error": None,
+            "late": False}
 
     def public_next_point(self, schedule_id, index):
         row = self.session.execute(select(WorkingWindowPoint.start_utc, WorkingWindowPoint.end_utc).where(
@@ -290,6 +334,141 @@ class SqlAlchemyDetectorRepository:
         row = self.session.scalar(select(AggregateClosure).where(
             AggregateClosure.schedule_id == schedule_id, AggregateClosure.window_index == index))
         return snapshot(row) if row else None
+
+    def entity_window(self, schedule_id, index):
+        return self.entity_windows(schedule_id, index, index).get(index)
+
+    def entity_windows(self, schedule_id, first_index, last_index):
+        """A bounded page of canonical entity windows, including empty closures."""
+        if (type(first_index) is not int or type(last_index) is not int
+                or first_index < 0 or last_index < first_index
+                or last_index - first_index >= 4096):
+            raise DetectionError("resource_budget:warmup_windows")
+        joined = AggregateClosure.__table__.outerjoin(WorkingWindowPoint.__table__,
+            WorkingWindowPoint.id == AggregateClosure.origin_point_id)
+        conditions = (AggregateClosure.schedule_id == schedule_id,
+            AggregateClosure.window_index.between(first_index, last_index))
+        size = self.session.scalar(select(func.coalesce(func.sum(
+            func.coalesce(func.octet_length(WorkingWindowPoint.evidence_refs.cast(Text)), 0) + 4096), 0))
+            .select_from(joined).where(*conditions))
+        if size > 64 * 1024**2:
+            raise DetectionError("resource_budget:warmup_input_bytes")
+        rows = self.session.execute(select(AggregateClosure,
+            WorkingWindowPoint.completeness, WorkingWindowPoint.completeness_reason,
+            WorkingWindowPoint.evidence_refs, WorkingWindowPoint.event_count,
+            WorkingWindowPoint.actual_started_at, WorkingWindowPoint.actual_completed_at)
+            .select_from(joined).where(*conditions)
+            .order_by(AggregateClosure.window_index)).all()
+        result = {}
+        for closure, completeness, reason, evidence, count, started, completed in rows:
+            if closure.point_kind != "entity_window":
+                raise DetectionError("detector_kind_mismatch")
+            if (closure.payload_state == "present" and closure.calculation_status == "computed"
+                    and started is None):
+                raise DetectionError("working_point_gap")
+            item = snapshot(closure)
+            item.update({"id": closure.origin_point_id, "completeness": completeness,
+                "completeness_reason": reason, "evidence_refs": deepcopy(evidence),
+                "event_count": count, "actual_started_at": utc(started),
+                "actual_completed_at": utc(completed)})
+            result[closure.window_index] = item
+        return result
+
+    def entity_points(self, aggregate_id, index, after_key=None, limit=100):
+        if type(limit) is not int or not 1 <= limit <= 256:
+            raise DetectionError("entity_page_limit")
+        query = select(EntityAggregatePoint).where(
+            EntityAggregatePoint.aggregate_id == aggregate_id,
+            EntityAggregatePoint.window_index == index)
+        if after_key is not None:
+            query = query.where(EntityAggregatePoint.entity_key > after_key)
+        query = query.order_by(EntityAggregatePoint.entity_key).limit(limit)
+        return self._entity_point_rows(query)
+
+    def entity_points_range(self, aggregate_id, first_index, last_index, after=None, limit=256):
+        if (type(limit) is not int or not 1 <= limit <= 256
+                or type(first_index) is not int or type(last_index) is not int
+                or first_index < 0 or last_index < first_index
+                or last_index - first_index >= 4096):
+            raise DetectionError("entity_page_limit")
+        query = select(EntityAggregatePoint).where(
+            EntityAggregatePoint.aggregate_id == aggregate_id,
+            EntityAggregatePoint.window_index.between(first_index, last_index))
+        if after is not None:
+            if (not isinstance(after, tuple) or len(after) != 2 or
+                    type(after[0]) is not int or not isinstance(after[1], str)):
+                raise DetectionError("entity_page_cursor")
+            query = query.where(or_(EntityAggregatePoint.window_index > after[0],
+                (EntityAggregatePoint.window_index == after[0]) &
+                (EntityAggregatePoint.entity_key > after[1])))
+        return self._entity_point_rows(query.order_by(
+            EntityAggregatePoint.window_index, EntityAggregatePoint.entity_key).limit(limit))
+
+    def _entity_point_rows(self, query):
+        # A page count bounds rows, not their JSON payload. Measure in SQL
+        # before materializing any features in the application process.
+        sizes = self.session.execute(query.with_only_columns(
+            func.coalesce(func.octet_length(EntityAggregatePoint.features.cast(Text)), 0) +
+            func.octet_length(EntityAggregatePoint.value_json) + 4096)).scalars()
+        if sum(sizes) > 64 * 1024**2:
+            raise DetectionError("resource_budget:warmup_input_bytes")
+        rows = self.session.execute(query.options(
+            defer(EntityAggregatePoint.event_time_min),
+            defer(EntityAggregatePoint.event_time_max)).add_columns(
+            func.timezone("UTC", EntityAggregatePoint.event_time_min),
+            func.timezone("UTC", EntityAggregatePoint.event_time_max)))
+        result = []
+        for point, minimum, maximum in rows:
+            value = deepcopy({column.key: getattr(point, column.key)
+                for column in point.__table__.columns
+                if column.key not in {"event_time_min", "event_time_max"}})
+            value["event_time_min"] = minimum.replace(tzinfo=UTC) if minimum else None
+            value["event_time_max"] = maximum.replace(tzinfo=UTC) if maximum else None
+            result.append(value)
+        return result
+
+    def entity_state(self, detector_id, entity_key, *, lock=False):
+        query = select(DetectorEntityState).where(
+            DetectorEntityState.detector_id == detector_id,
+            DetectorEntityState.entity_key == entity_key)
+        row = self.session.scalar(query.with_for_update() if lock else query)
+        return snapshot(row) if row else None
+
+    def entity_states_page(self, detector_id, search=None, limit=50, offset=0):
+        if (type(limit) is not int or not 1 <= limit <= 100
+                or type(offset) is not int or offset < 0):
+            raise DetectionError("entity_page_limit")
+        aggregate_id = self.session.scalar(select(Detector.aggregate_id).where(
+            Detector.id == detector_id))
+        if aggregate_id is None:
+            raise DetectionError("detector_context_not_found")
+        conditions = [AggregateEntity.aggregate_id == aggregate_id]
+        if search:
+            conditions.append(or_(AggregateEntity.value_json.icontains(search, autoescape=True),
+                                  AggregateEntity.entity_key == search))
+        total = self.session.scalar(select(func.count()).select_from(AggregateEntity).where(*conditions))
+        join = AggregateEntity.__table__.outerjoin(DetectorEntityState.__table__,
+            (DetectorEntityState.detector_id == detector_id) &
+            (DetectorEntityState.entity_key == AggregateEntity.entity_key))
+        headers = self.session.execute(select(AggregateEntity.entity_key,
+            func.coalesce(func.octet_length(DetectorEntityState.state.cast(Text)), 0) +
+            func.coalesce(func.octet_length(DetectorEntityState.last_outcome.cast(Text)), 0) +
+            func.octet_length(AggregateEntity.value_json) + 4096)
+            .select_from(join).where(*conditions).order_by(
+                AggregateEntity.value_json, AggregateEntity.entity_key)
+            .limit(limit).offset(offset)).all()
+        if sum(size for _, size in headers) > 16 * 1024**2:
+            raise DetectionError("resource_budget:entity_page_bytes")
+        keys = [key for key, _ in headers]
+        if not keys:
+            return [], total
+        rows = self.session.execute(select(AggregateEntity.entity_key, AggregateEntity.value_type,
+            AggregateEntity.value_json, DetectorEntityState.state,
+            DetectorEntityState.last_outcome, DetectorEntityState.updated_at)
+            .select_from(join).where(AggregateEntity.aggregate_id == aggregate_id,
+                AggregateEntity.entity_key.in_(keys))).mappings()
+        by_key = {row["entity_key"]: deepcopy(dict(row)) for row in rows}
+        return [by_key[key] for key in keys], total
 
     def check_owner(self, owner):
         require_owner(owner)
@@ -336,12 +515,13 @@ class SqlAlchemyDetectorRepository:
         return [snapshot(row) for row in self.session.scalars(select(DetectorRecovery).where(
             DetectorRecovery.detector_id == detector_id).order_by(DetectorRecovery.started_at, DetectorRecovery.id))]
 
-    def last_result(self, detector_id, index):
+    def last_result(self, detector_id, index, *, evaluated=False):
         if index is None:
             return None
         row = self.session.execute(select(Detector.consumed_index, Detector.evaluated_index,
             Detector.last_consumed_projection, Detector.last_evaluated_projection).where(Detector.id == detector_id)).one()
-        result = (row.last_consumed_projection if index == row.consumed_index else
+        result = (row.last_evaluated_projection if evaluated and index == row.evaluated_index else
+                  row.last_consumed_projection if index == row.consumed_index else
                   row.last_evaluated_projection if index == row.evaluated_index else None)
         return deepcopy(result)
 
@@ -349,7 +529,9 @@ class SqlAlchemyDetectorRepository:
         detector, schedule = context["detector"], context["schedule"]
         if detector["evaluation_start_index"] is None:
             return
-        first = (detector["consumed_index"] + 1 if detector["consumed_index"] is not None
+        first = (detector["consumed_index"] +
+                 (0 if detector.get("kind") == "entity" and detector.get("consumed_entity_key") else 1)
+                 if detector["consumed_index"] is not None
                  else detector["evaluation_start_index"])
         # scheduled_at = anchor + (index + 1)*duration, inclusive at DB now.
         elapsed = (context["now"] - schedule["anchor_utc"] - timedelta(seconds=min(schedule["duration_seconds"], 300))) // timedelta(seconds=schedule["duration_seconds"])
@@ -425,7 +607,7 @@ class SqlAlchemyDetectorRepository:
     def worker_context(self, detector_id):
         detector_fields = ("id", "state", "execution_state", "revision", "config_hash", "evaluation_mode",
             "consumed_index", "evaluated_index", "evaluation_start_index", "start_request_id",
-            "active_attempt_id", "execution_generation")
+            "active_attempt_id", "execution_generation", "kind", "consumed_entity_key")
         schedule_fields = ("anchor_utc", "duration_seconds", "online_start_index", "paused", "active_cleanup_id")
         has_checkpoint = case((Detector.execution_state == "starting",
             Detector.checkpoint.is_not(None) & (Detector.checkpoint != JSON.NULL)), else_=False)
@@ -507,7 +689,8 @@ class SqlAlchemyDetectorRepository:
         """Reject an already-stale cursor before loading its removable payload."""
         old = context["detector"]
         row = self.session.execute(select(Detector.revision, Detector.consumed_index,
-            Detector.evaluation_start_index, Detector.execution_generation, Detector.execution_state)
+            Detector.consumed_entity_key, Detector.evaluation_start_index,
+            Detector.execution_generation, Detector.execution_state)
             .where(Detector.id == old["id"])).mappings().first()
         if row is None or any(row[key] != old[key] for key in row):
             raise StaleCandidate("stale_detector_candidate")
@@ -531,6 +714,7 @@ class SqlAlchemyDetectorRepository:
         detector = self._row(Detector, expected["id"], True)
         if (detector.revision != expected["revision"] or detector.config_hash != expected["config_hash"]
                 or detector.consumed_index != expected["consumed_index"]
+                or detector.consumed_entity_key != expected.get("consumed_entity_key")
                 or detector.state == "stopped"
                 or detector.execution_state not in {"starting", "running"}
                 or detector.execution_generation != expected["execution_generation"]
@@ -574,6 +758,45 @@ class SqlAlchemyDetectorRepository:
         detector.checkpoint = checkpoint
         detector.state, detector.reason = "ready", None
         detector.evaluation_start_index = evaluation_start_index
+        detector.accelerated_used = detector.accelerated
+        detector.execution_state, detector.failure_code = "running", None
+        detector.execution_started_at = detector.updated_at
+        attempt.status = "ready"
+        self.session.flush()
+
+    @single_flush
+    def save_entity_warmup(self, context, attempt_id, checkpoint, evaluation_start_index, states):
+        detector = self._checked(context, attempt_id)
+        if detector.kind != "entity":
+            raise DetectionError("detector_kind_mismatch")
+        attempt = self._row(DetectorWarmup, attempt_id, True)
+        if attempt.status != "prepared" or digest(attempt.inputs) != attempt.inputs_hash:
+            raise StaleCandidate("warmup_inputs_changed")
+        if type(evaluation_start_index) is not int or evaluation_start_index < 0:
+            raise DetectionError("warmup_plan_invalid")
+        self.session.execute(delete(DetectorEntityState).where(
+            DetectorEntityState.detector_id == detector.id))
+        batch, size = [], 0
+        for item in states:
+            if (not isinstance(item, dict) or not isinstance(item.get("entity_key"), str)
+                    or len(item["entity_key"]) != 64 or not isinstance(item.get("state"), dict)):
+                raise DetectionError("entity_state_invalid")
+            size += canonical_size(item) + 128
+            if size > 64 * 1024**2:
+                raise DetectionError("resource_budget:entity_state_bytes")
+            batch.append({"detector_id": detector.id, "entity_key": item["entity_key"],
+                          "state": item["state"], "last_outcome": None,
+                          "updated_at": detector.updated_at})
+            if len(batch) == 128:
+                self.session.execute(DetectorEntityState.__table__.insert(), batch)
+                batch = []
+        if batch:
+            self.session.execute(DetectorEntityState.__table__.insert(), batch)
+        detector.checkpoint = checkpoint
+        detector.state, detector.reason = "ready", None
+        detector.evaluation_start_index = evaluation_start_index
+        detector.consumed_index = None
+        detector.consumed_entity_key = None
         detector.accelerated_used = detector.accelerated
         detector.execution_state, detector.failure_code = "running", None
         detector.execution_started_at = detector.updated_at
@@ -628,9 +851,138 @@ class SqlAlchemyDetectorRepository:
         self.session.flush()
 
     @single_flush
+    def save_entity_transition(self, context, window, point, checkpoint, state, outcome, finding, *,
+                               complete_window=False):
+        detector = self._checked(context)
+        if detector.kind != "entity" or detector.state != "ready" or detector.execution_state != "running":
+            raise StaleCandidate("detector_not_ready")
+        if (not isinstance(window, dict) or type(window.get("window_index")) is not int
+                or not isinstance(complete_window, bool)):
+            raise DetectionError("entity_window_invalid")
+        index = window["window_index"]
+        if detector.consumed_index is None:
+            expected_index = detector.evaluation_start_index
+        elif detector.consumed_entity_key is None:
+            expected_index = detector.consumed_index + 1
+        else:
+            expected_index = detector.consumed_index
+        if index != expected_index:
+            raise StaleCandidate("stale_entity_cursor")
+        closure = self.session.get(AggregateClosure, window["id"], populate_existing=True)
+        if (closure is None or closure.schedule_id != context["schedule"]["id"]
+                or closure.aggregate_id != detector.aggregate_id or closure.window_index != index
+                or closure.point_kind != "entity_window"
+                or closure.payload_state != window["payload_state"]
+                or closure.calculation_status != window["calculation_status"]):
+            raise StaleCandidate("input_identity_changed")
+        last_key = detector.consumed_entity_key if detector.consumed_index == index else None
+        next_query = select(EntityAggregatePoint.entity_key).where(
+            EntityAggregatePoint.closure_id == closure.origin_point_id)
+        if last_key is not None:
+            next_query = next_query.where(EntityAggregatePoint.entity_key > last_key)
+        next_key = self.session.scalar(next_query.order_by(EntityAggregatePoint.entity_key).limit(1))
+        if point is None:
+            if not complete_window or state is not None or outcome is not None or finding is not None:
+                raise DetectionError("entity_transition_invalid")
+            if closure.payload_state != "present":
+                raise StaleCandidate("input_identity_changed")
+            if next_key is not None:
+                raise StaleCandidate("entity_window_not_exhausted")
+            detector.consumed_index = index
+            detector.consumed_entity_key = None
+            detector.last_consumed_projection = {
+                "window": {"id": str(closure.origin_point_id), "window_index": index,
+                           "start_utc": closure.start_utc.isoformat(),
+                           "end_utc": closure.end_utc.isoformat()},
+                "outcome": {"kind": "skipped", "reason": window.get("skip_reason") or
+                            ("execution_budget_exceeded" if closure.calculation_status == "uncomputed"
+                             else "entity_absent")}}
+            self.session.flush()
+            return
+        if (not isinstance(point, dict) or point.get("entity_key") != next_key
+                or outcome is None or outcome.get("kind") not in {"evaluated", "skipped"}):
+            raise StaleCandidate("entity_point_order_changed")
+        stored = self.session.get(EntityAggregatePoint, point["id"], populate_existing=True)
+        if (stored is None or stored.closure_id != closure.origin_point_id
+                or stored.aggregate_id != detector.aggregate_id or stored.window_index != index
+                or stored.entity_key != point["entity_key"] or stored.features is None
+                or stored.features != point.get("features") or closure.payload_state != "present"
+                or closure.calculation_status != "computed"):
+            raise StaleCandidate("input_identity_changed")
+        if complete_window:
+            following = self.session.scalar(select(EntityAggregatePoint.entity_key).where(
+                EntityAggregatePoint.closure_id == closure.origin_point_id,
+                EntityAggregatePoint.entity_key > stored.entity_key)
+                .order_by(EntityAggregatePoint.entity_key).limit(1))
+            if following is not None:
+                raise StaleCandidate("entity_window_not_exhausted")
+        if state is not None and not isinstance(state, dict):
+            raise DetectionError("entity_state_invalid")
+        if checkpoint is not None and detector.config.get("adaptation_mode") != "fixed":
+            detector.checkpoint = checkpoint
+        detector.consumed_index = index
+        detector.consumed_entity_key = None if complete_window else stored.entity_key
+        provenance = [snapshot(row) for row in self.session.scalars(select(DetectorRecovery).where(
+            DetectorRecovery.detector_id == detector.id,
+            DetectorRecovery.first_index <= index,
+            DetectorRecovery.last_index >= index))]
+        provenance = [{**r, "id": str(r["id"]), "detector_id": str(r["detector_id"]),
+                       "started_at": r["started_at"].isoformat()} for r in provenance]
+        outcome = {**outcome, "data": {**outcome["data"], "recovery": provenance,
+                    "late": bool(provenance)}}
+        def json_value(value):
+            if isinstance(value, (datetime, UUID)):
+                return value.isoformat() if isinstance(value, datetime) else str(value)
+            if isinstance(value, dict):
+                return {key: json_value(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [json_value(item) for item in value]
+            return value
+        # A window's evidence can be large and shared by thousands of values.
+        # Keep only the identity and outcome in detector and personal cursors;
+        # the finding carries its own durable full evidence snapshot.
+        projection = json_value({"window": {key: window.get(key) for key in (
+            "id", "window_index", "start_utc", "end_utc", "completeness",
+            "completeness_reason", "time_basis", "origin")},
+            "point": {key: point.get(key) for key in (
+                "id", "closure_id", "entity_key", "window_index")},
+            "outcome": {**outcome, "window_index": index}})
+        saved_state = state if state is not None else {
+            "version": 1, "entity_key": stored.entity_key, "recent": [],
+            "initial": None, "last_sequence_index": None, "total_usable": 0}
+        if canonical_size(saved_state) + canonical_size(projection) > 64 * 1024**2:
+            raise DetectionError("resource_budget:entity_state_bytes")
+        statement = pg_insert(DetectorEntityState).values(detector_id=detector.id,
+            entity_key=stored.entity_key, state=saved_state,
+            last_outcome=projection, updated_at=detector.updated_at)
+        updates = {"last_outcome": statement.excluded.last_outcome,
+                   "updated_at": statement.excluded.updated_at}
+        if state is not None:
+            updates["state"] = statement.excluded.state
+        self.session.execute(statement.on_conflict_do_update(
+            index_elements=[DetectorEntityState.detector_id, DetectorEntityState.entity_key],
+            set_=updates))
+        detector.last_consumed_projection = projection
+        if outcome["kind"] == "evaluated":
+            detector.evaluated_index = index
+            detector.last_evaluated_projection = projection
+        self.session.add(DetectorOutcome(id=uuid4(), detector_id=detector.id,
+            working_point_id=closure.origin_point_id, entity_point_id=stored.id,
+            window_index=index, revision=detector.revision, **outcome))
+        if finding is not None:
+            data = {**finding, "recovery": provenance, "late": bool(provenance),
+                "evaluation_started_at": outcome["data"]["actual_started_at"],
+                "evaluation_completed_at": outcome["data"]["actual_completed_at"]}
+            self.session.add(Finding(id=uuid4(), detector_id=detector.id,
+                working_point_id=closure.origin_point_id, entity_point_id=stored.id,
+                created_at=detector.updated_at, late=bool(provenance), data=data))
+        self.session.flush()
+
+    @single_flush
     def save_archive_skip(self, context, first_index, last_index, start, end):
         detector = self._checked(context)
         detector.consumed_index = last_index
+        detector.consumed_entity_key = None
         data = {"first_index": first_index, "start": start.isoformat(), "end": end.isoformat(), "late": False}
         outcome = {"kind": "skipped", "reason": "intentional_archive", "data": data}
         detector.last_consumed_projection = {"point": None, "outcome": {**outcome, "window_index": last_index}}

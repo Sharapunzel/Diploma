@@ -143,7 +143,7 @@ python -B scripts/agent_test_profiles.py smoke-production --browser-only
 python -B scripts/agent_test_profiles.py smoke-production --browser-only --browser-spec detectors.live.spec.ts
 ```
 
-Development содержит **20 specs**: `auth.spec.ts`, `events.spec.ts`, `resources.spec.ts`, `resources.confirm.spec.ts`, `resources.targets.spec.ts`, `ingest.ui.spec.ts`, `normalizers.spec.ts`, `normalizers.ai.spec.ts`, `normalizers.blocks.spec.ts`, `normalizers.feedback.spec.ts`, `normalizers.fix.spec.ts`, `normalizers.source_debug.spec.ts`, `normalizers.templates.spec.ts`, `normalizers.tree.spec.ts`, `aggregates.live.spec.ts`, `aggregates.ui.spec.ts`, `detectors.ui.spec.ts`, `detectors.live.spec.ts`, `findings.ui.spec.ts` и `findings.live.spec.ts`. Семейства `resources.*` и `normalizers.*` включаются автоматически. Старый `resources.policy.spec.ts` проверял удалённое управление Kafka через `/sources`; жизненный цикл, архивные ограничения и несовместимое legacy-правило действующего Kafka API проверяют `backend/tests/test_auth_foundation.py::test_kafka_connections_topics_and_source_lifecycle`, `test_archived_topic_generation_requires_explicit_new_source` и `test_normalizer_legacy_activation_rejected`. Production содержит **5 specs**: `detectors.live.spec.ts`, `aggregates.live.spec.ts`, `findings.live.spec.ts`, `proxy.session.spec.ts` и `events.spec.ts`. Другие специальные live-пути не включаются discovery всего каталога.
+Development содержит **21 specs**: `auth.spec.ts`, `events.spec.ts`, `resources.spec.ts`, `resources.confirm.spec.ts`, `resources.targets.spec.ts`, `ingest.ui.spec.ts`, `normalizers.spec.ts`, `normalizers.ai.spec.ts`, `normalizers.blocks.spec.ts`, `normalizers.feedback.spec.ts`, `normalizers.fix.spec.ts`, `normalizers.source_debug.spec.ts`, `normalizers.templates.spec.ts`, `normalizers.tree.spec.ts`, `aggregates.live.spec.ts`, `aggregates.ui.spec.ts`, `detectors.ui.spec.ts`, `detectors.entity.ui.spec.ts`, `detectors.live.spec.ts`, `findings.ui.spec.ts` и `findings.live.spec.ts`. Семейства `resources.*` и `normalizers.*` включаются автоматически. Старый `resources.policy.spec.ts` проверял удалённое управление Kafka через `/sources`; жизненный цикл, архивные ограничения и несовместимое legacy-правило действующего Kafka API проверяют `backend/tests/test_auth_foundation.py::test_kafka_connections_topics_and_source_lifecycle`, `test_archived_topic_generation_requires_explicit_new_source` и `test_normalizer_legacy_activation_rejected`. Production содержит **5 specs**: `detectors.live.spec.ts`, `aggregates.live.spec.ts`, `findings.live.spec.ts`, `proxy.session.spec.ts` и `events.spec.ts`. Другие специальные live-пути не включаются discovery всего каталога.
 
 `ingest.ui.spec.ts` по умолчанию проверяет текущий управляемый путь. Исторический сценарий удаления испытательного источника без управляемого входа сохранён в конце того же файла и запускается отдельно с `INGEST_LEGACY_BROWSER=1`; он не входит в критерии чистой установки ответвления 1 и не считается прошедшим в обычном браузерном профиле.
 
@@ -600,13 +600,15 @@ python scripts/agent_test_profiles.py smoke-production
 verification service на сети той же PostgreSQL. JVM heap — 512 MiB,
 контейнер — 1 GiB/2 CPU; внутренний TEST_DATABASE_URL использует postgres:5432.
 Тесты mapper replay, реального сервиса/транзакций и обратимости миграции
-выполняются без skip при отсутствующих Java/JAR. Обычные host-наборы их
-не собирают автоматически. Зависимости, ограничения и точная селекция —
+выполняются без skip при отсутствующих Java/JAR. Обычный `backend-db` отбирает
+только корневые тесты `backend/tests/test_*.py` и не включает ML-каталог.
+Зависимости, ограничения и точная селекция —
 в [контракте детекторов](detectors.md). Lifecycle inventory/build/run/cleanup
 общий с остальными профилями. Постоянный detector-worker входит в оба режима,
 полную сборку/ожидание/cleanup и lifecycle up/down/up. Полный ML-набор включает
-`tests/ml/rcf_worker.py` вместе с модельными, сервисными и миграционными тестами.
-Он также включает `tests/test_model_runtime.py` с проверками IPC.
+`tests/ml/rcf_worker.py` и `tests/ml/test_rcf_entity_behaviour.py` вместе с
+модельными, сервисными и миграционными тестами. Он также включает
+`tests/test_model_runtime.py` с проверками IPC.
 
 В worker переиспользуется один JVM-runtime владельца, а каждый кандидат
 создаёт новую модель из checkpoint БД. Lifetime, framing, deadline и отмена —

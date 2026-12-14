@@ -21,7 +21,8 @@ from ...models import (
 from .aggregate_cleanup import document
 
 DEPENDENCY_KEYS = ("id", "revision", "config_hash", "execution_state", "execution_generation",
-    "start_request_id", "active_attempt_id", "consumed_index", "evaluation_start_index", "state", "failure_code")
+    "start_request_id", "active_attempt_id", "consumed_index", "consumed_entity_key",
+    "evaluation_start_index", "kind", "history_k", "state", "failure_code")
 
 
 def running_trained_detector(aggregate_id):
