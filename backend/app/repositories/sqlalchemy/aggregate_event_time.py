@@ -24,9 +24,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ...aggregation.event_time import (
-    MAX_EVENTS,
     MAX_MEMORY_BYTES,
-    MAX_SNAPSHOT_BYTES,
     EventTimeBudgetError,
 )
 from ...models import (
@@ -46,7 +44,7 @@ from ...models import (
 from .aggregate_compiler import aggregate_statement, compile_condition, read_statistics
 
 
-def archive_backed_rows(source_id, records):
+def archive_backed_rows(source_id, records, *, archive_only=False):
     """Expose a bounded archive selection to existing SQL aggregate expressions."""
     fields = (
         "id", "source_id", "connection_id", "processed_record_id", "kafka_topic",
@@ -72,7 +70,7 @@ def archive_backed_rows(source_id, records):
     ).render_derived(name="archived_event_rows", with_types=True)
     archived = select(*(archive.c[name] for name in fields)).where(
         ~select(ParsedLog.id).where(ParsedLog.id == archive.c.id).exists())
-    return union_all(hot, archived).subquery()
+    return archived.subquery() if archive_only else union_all(hot, archived).subquery()
 
 
 def archive_quality_rows(source_id, reference_at):
@@ -80,7 +78,8 @@ def archive_quality_rows(source_id, reference_at):
     fields = ("id", "source_id", "connection_id", "processed_record_id", "kafka_topic",
               "kafka_partition", "kafka_offset", "event_time_utc", "event_time_reason",
               "backend_processed_at", "normalization_diagnostics", "ecs_data")
-    hot = select(*(getattr(ParsedLog, name).label(name) for name in fields)).where(
+    hot = select(*(getattr(ParsedLog, name).label(name) for name in fields),
+                 func.octet_length(ParsedLog.ecs_data.cast(Text)).label("retained_bytes")).where(
         ParsedLog.source_identity == source_id)
     archive = select(
         EventArchiveEvent.event_id.label("id"), EventArchiveEvent.source_id,
@@ -91,6 +90,7 @@ def archive_quality_rows(source_id, reference_at):
         EventArchiveEvent.event_time_reason, EventArchiveEvent.backend_processed_at,
         literal([], type_=JSONB).label("normalization_diagnostics"),
         literal({}, type_=JSONB).label("ecs_data"),
+        EventArchiveEvent.serialized_bytes.label("retained_bytes"),
     ).where(EventArchiveEvent.source_identity == source_id,
             EventArchiveEvent.created_at <= reference_at,
             ~select(ParsedLog.id).where(ParsedLog.id == EventArchiveEvent.event_id).exists())
@@ -125,7 +125,11 @@ def classified_events(source_id, reference_at, event_rows=None):
         (value > reference_at.astimezone(UTC).replace(tzinfo=None), "event_time_future"),
         else_=None)
     pair = func.jsonb_build_array(col.ecs_data, col.normalization_diagnostics).cast(Text)
-    return select(col.id.label("event_id"), col.ecs_data,
+    # The archive locator stores the whole serialized record size. This
+    # conservative estimate avoids treating its placeholder JSON as real ECS.
+    width = (col.retained_bytes if event_rows is not None and "retained_bytes" in col
+             else func.octet_length(col.ecs_data.cast(Text)))
+    return select(col.id.label("event_id"), col.ecs_data, width.label("retained_bytes"),
         value.label("event_time"), reason.label("reason"),
         eligible.label("eligible"),
         col.event_time_reason.label("static_reason"),
@@ -148,7 +152,7 @@ def eligible_events(source_id, start, end, reference_at, event_rows=None):
 
 class SqlAlchemyEventTimeQueries:
     def entity_statistics(self, source_id, start, end, reference_at, compiled, field_path, budget,
-                          memory_limit):
+                          memory_limit, *, member_page):
         """Stream grouped statistics and exact membership from one RR snapshot."""
         event_rows = self._event_rows(source_id, start, end, reference_at, budget)
         eligible = eligible_events(source_id, start, end, reference_at, event_rows)
@@ -166,7 +170,7 @@ class SqlAlchemyEventTimeQueries:
             ).group_by(filtered.c.value_type)).all())
         usable = select(filtered).where(filtered.c.value_type.in_(
             ["string", "number", "boolean"])).subquery()
-        statement = aggregate_statement(usable, compiled, group_column="entity_value")
+        statement = aggregate_statement(usable, compiled, group_column="entity_value", spilling=True)
         self.read_budget(budget.milliseconds())
         statistics = []
         group_bytes = 0
@@ -183,12 +187,11 @@ class SqlAlchemyEventTimeQueries:
                     if group_bytes > memory_limit:
                         raise EventTimeBudgetError("total_memory")
                     statistics.append((row["entity_value_type"], row["entity_value_json"],
-                        read_statistics(row, compiled)))
+                        read_statistics(row, compiled, spilling=True)))
                 budget.check()
         finally:
             cursor.close()
         self.read_budget(budget.milliseconds())
-        membership = []
         cursor = self.session.execute(select(usable.c.event_id,
             usable.c.entity_value.cast(Text).label("entity_value_json"),
             usable.c.value_type).order_by(usable.c.event_id)
@@ -199,11 +202,11 @@ class SqlAlchemyEventTimeQueries:
                 page = cursor.fetchmany(500)
                 if not page:
                     break
-                membership.extend(dict(row) for row in page)
+                member_page(page)
                 budget.check()
         finally:
             cursor.close()
-        return statistics, membership, excluded
+        return statistics, excluded
 
     def event_cohorts(self, source_id, start, end, reference_at, budget, memory_limit):
         """Offsets describe delivery, never the chronological order of events."""
@@ -255,18 +258,14 @@ class SqlAlchemyEventTimeQueries:
                                  self._event_rows(source_id, start, end, reference_at, budget))
         return select(events.c.ecs_data, events.c.event_time).subquery()
 
-    def snapshot_events(self, source_id, start, end, reference_at, budget, *, preview=False, timings=None):
+    def snapshot_events(self, source_id, start, end, reference_at, budget, *, preview=False, timings=None, manifest=None, compact=False):
         began = perf_counter()
-        eligible = eligible_events(source_id, start, end, reference_at,
-                                   self._event_rows(source_id, start, end, reference_at, budget))
+        inputs = (self._quality_rows(source_id, reference_at) if compact else
+                  self._event_rows(source_id, start, end, reference_at, budget))
+        eligible = eligible_events(source_id, start, end, reference_at, inputs)
         self.read_budget(budget.milliseconds())
-        rows, size, width = self.session.execute(select(func.count(),
-            func.coalesce(func.sum(eligible.c.json_bytes + 160), 0),
-            func.coalesce(func.max(eligible.c.json_bytes), 0)).select_from(eligible)).one()
-        if rows > MAX_EVENTS:
-            raise EventTimeBudgetError("membership_events")
-        if size > MAX_SNAPSHOT_BYTES:
-            raise EventTimeBudgetError("snapshot_bytes")
+        rows, width = self.session.execute(select(func.count(),
+            func.coalesce(func.max(eligible.c.retained_bytes if compact else eligible.c.json_bytes), 0)).select_from(eligible)).one()
         if rows == 0:
             # The count and every subsequent read share the caller's RR snapshot.
             # Quality and feature evaluation still run in the snapshot service.
@@ -284,9 +283,8 @@ class SqlAlchemyEventTimeQueries:
         self.read_budget(budget.milliseconds())
         cohort_memory = self.session.scalar(select(func.coalesce(func.sum(
             1536 + 4 * func.coalesce(func.octet_length(cohorts_sql.c.kafka_topic_identity), 0)), 0)))
-        # Include Python manifests, coordinate dictionaries and transient JSON
-        # serialization before fetching either collection across the driver.
-        if rows * 512 + cohort_memory + size > MAX_MEMORY_BYTES:
+        # Only the delivery coordinates remain resident across pages.
+        if cohort_memory > MAX_MEMORY_BYTES:
             raise EventTimeBudgetError("total_memory")
         self.read_budget(budget.milliseconds())
         cohorts = [{"connection": str(row.connection_identity), "topic": row.kafka_topic_identity,
@@ -296,7 +294,8 @@ class SqlAlchemyEventTimeQueries:
         if timings is not None:
             timings["selection"] = perf_counter() - began
         began = perf_counter()
-        manifest = []
+        if manifest is None:
+            manifest = []
         if not preview:
             # One bounded cursor selects membership once. A LIMIT/keyset query
             # per page would repeatedly select/classify the same large window.
@@ -324,7 +323,7 @@ class SqlAlchemyEventTimeQueries:
     def event_statistics(self, source_id, start, end, reference_at, compiled, budget):
         self.read_budget(budget.milliseconds())
         base = self.event_base(source_id, start, end, reference_at, budget)
-        result = read_statistics(self.session.execute(aggregate_statement(base, compiled)).mappings().one(), compiled)
+        result = read_statistics(self.session.execute(aggregate_statement(base, compiled, spilling=True)).mappings().one(), compiled, spilling=True)
         budget.check()
         return result
 

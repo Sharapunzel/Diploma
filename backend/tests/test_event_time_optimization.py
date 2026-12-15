@@ -263,8 +263,10 @@ def test_pid_exists_exact_invalid_missing_and_canonical_membership_are_not_repla
         assert preview.features[0].value is None and preview.features[0].reason == "invalid_input_type"
         assert preview.features[0].valid_count == 3 and preview.features[0].invalid_count == 1
         checked = api.validate(body)
+        actor = uuid4()
+        api.preview(body, actor=actor)
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="PID exact",
-            rule_hash=checked.rule_hash), uuid4(), str(uuid4()))
+            rule_hash=checked.rule_hash), actor, str(uuid4()))
     turns(context, card.id, 9)
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)
@@ -486,7 +488,7 @@ def test_read_budget_does_not_autoflush_pending_write_before_new_timeouts(contex
 def test_snapshot_limits_coalesce_local_settings_and_stop_at_deadline(context, monkeypatch):
     database, catalog, _, _ = context
     settings = select(*(func.current_setting(name) for name in
-        ("statement_timeout", "lock_timeout", "work_mem", "jit")))
+        ("statement_timeout", "lock_timeout", "work_mem", "jit", "temp_file_limit", "max_parallel_workers_per_gather")))
     calls = []
 
     def count_settings(_connection, _cursor, statement, _parameters, _execution, _many):
@@ -502,8 +504,8 @@ def test_snapshot_limits_coalesce_local_settings_and_stop_at_deadline(context, m
                 patch.setattr("app.repositories.sqlalchemy.aggregates.monotonic", lambda: 0.0)
                 api.repository.limits(Limits(work_mem_mb=17), False,
                     OperationBudget(1.25, clock=lambda: 0.0, started=0.0))
-                assert tuple(session.execute(settings).one()) == ("1250ms", "1250ms", "17MB", "off")
-                assert calls == [2, 2]
+                assert tuple(session.execute(settings).one()) == ("1250ms", "1250ms", "17MB", "off", "4GB", "0")
+                assert calls == [2, 4]
                 session.rollback()
                 calls.clear()
                 moments = iter((0.0, 1.0))

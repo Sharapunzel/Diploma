@@ -1,8 +1,8 @@
 """Persistence of a single active window context; caller holds schedule mutex."""
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select, update
 
-from ...models import AggregateHistorySpan, AggregateWindowAttempt
+from ...models import AggregateHistorySpan, AggregateRun, AggregateWindowAttempt
 
 
 class SqlAlchemyAggregateAttemptQueries:
@@ -20,7 +20,12 @@ class SqlAlchemyAggregateAttemptQueries:
         self.session.add(attempt)
         self.session.flush()
 
-    def revoke_window_attempt(self, schedule_id, budget=None):
+    def revoke_window_attempt(self, schedule_id, budget=None, *, preserve_workspace=False):
         if budget is not None:
             self.read_budget(budget.milliseconds())
+        if not preserve_workspace:
+            identity = select(AggregateWindowAttempt.attempt_id).where(
+                AggregateWindowAttempt.schedule_id == schedule_id).scalar_subquery()
+            self.session.execute(update(AggregateRun).where(AggregateRun.id == identity)
+                .values(state="discard", owner=None).execution_options(synchronize_session=False))
         self.session.execute(delete(AggregateWindowAttempt).where(AggregateWindowAttempt.schedule_id == schedule_id))

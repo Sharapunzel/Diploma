@@ -14,7 +14,7 @@ ADMISSION_FOREGROUND_BURST = 1
 
 @dataclass(frozen=True)
 class AggregateJob:
-    aggregate_id: UUID
+    aggregate_id: UUID | tuple[str, UUID]
     kind: str
     queued_at: float
 
@@ -22,19 +22,22 @@ class AggregateJob:
 class WorkerAdmission:
     """Reserve the full per-operation budget before submitting to an executor.
 
-    The unchanged 768 MiB worker retains 256 MiB for Python/catalog/transport.
-    Foreground and maintenance share the remaining 512 MiB; maintenance has
+    Embedded execution shares a 512 MiB allowance. In process mode each
+    slot owns its own allowance. Maintenance has
     at most one active turn and cannot overlap foreground for the same target.
     Only identities enter this queue, never events, vectors or snapshots.
     """
 
-    def __init__(self, operation_memory_mb=256):
+    def __init__(self, operation_memory_mb=256, *, processes=None):
         if type(operation_memory_mb) is not int:
             raise ValueError("aggregate worker operation budget must be a positive integer MiB")
         self.reservation_bytes = max(MIN_RESERVATION_BYTES, operation_memory_mb * MIB)
         if operation_memory_mb <= 0 or self.reservation_bytes > TASK_MEMORY_BYTES:
             raise ValueError("aggregate worker operation budget exceeds the shared 512 MiB admission budget")
-        self.capacity = min(4, TASK_MEMORY_BYTES // self.reservation_bytes)
+        if processes is not None and (type(processes) is not int or not 1 <= processes <= 8):
+            raise ValueError("AGGREGATE_PROCESSES must be between 1 and 8")
+        self.capacity = processes or min(4, TASK_MEMORY_BYTES // self.reservation_bytes)
+        self.task_bytes = self.reservation_bytes * processes if processes else TASK_MEMORY_BYTES
         self.ready = deque()
         self.active = {}
         self.foreground_streak = 0
@@ -100,7 +103,7 @@ class WorkerAdmission:
             "maintenance_active": sum(job.kind == "maintenance" for job in self.active.values()),
             "capacity": self.capacity,
             "reserved_bytes": len(self.active) * self.reservation_bytes,
-            "task_budget_bytes": TASK_MEMORY_BYTES,
+            "task_budget_bytes": self.task_bytes,
             "reservation_bytes": self.reservation_bytes,
             "queue_high_water": self.high_water,
             "deferred_discovery": self.deferred,

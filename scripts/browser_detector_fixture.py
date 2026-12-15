@@ -168,6 +168,7 @@ def prepare_auto_history(database, catalog, actor, connection_id):
             schedule={"boundary": anchor, "timezone": "UTC", "duration_seconds": duration},
             window_start_utc=anchor, time_basis="event_time")
         checked = service.validate(body)
+        service.preview(body, actor=actor)
         aggregate = service.create(CreateAggregateRequest(**body.model_dump(),
             name="Автоматическая история браузера", rule_hash=checked.rule_hash), actor, str(uuid4()))
     publish_status("running", "auto_aggregate_created")
@@ -325,6 +326,7 @@ def run():
                     service = build_aggregate_service(s, catalog)
                     body = AggregatePreviewRequest(source_id=source_id, aggregate_rule=body.aggregate_rule, schedule=body.schedule, window_start_utc=anchor, time_basis="event_time")
                     checked = service.validate(body)
+                    service.preview(body, actor=actor)
                     aggregate_id = str(service.create(CreateAggregateRequest(**body.model_dump(), name="Браузерный агрегат", rule_hash=checked.rule_hash), actor, str(uuid4())).id)
             if sequence == 22:
                 Path("/tmp/detector-browser-fixture.json").write_text(json.dumps({"aggregate":aggregate_id,

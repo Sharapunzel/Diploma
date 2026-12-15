@@ -132,6 +132,17 @@ python -B scripts/agent_test_profiles.py managed-development --managed-archive-e
 VM или второй синтетический агент; Compose-проект, пакетная копия, секреты,
 временные файлы и созданные Docker-ресурсы удаляются после прогона.
 
+Сквозной профиль этапа 2 использует текущую версию из `managed_agent.__version__`.
+В `dist/managed-agent/` нужны DEB для Ubuntu 24.04 amd64 и манифест
+`SHA256SUMS-<версия>.txt` того же выпуска. Профиль сверяет SHA-256 пакета,
+устанавливает его в отдельный контейнер Ubuntu и проверяет версию бинарника.
+Затем он прослеживает синтетическое событие от входа агента через архив,
+агрегат и детектор до сохранённой находки и её связи с исходным событием.
+
+```powershell
+python -B scripts/agent_test_profiles.py managed-development --stage2-merged-path-e2e
+```
+
 Не повторяйте обычный полный `backend-db` после полного `kafka-integration`: его тесты уже выполнены. Проверки Alembic сохраняются в `backend-db --rcf`. Отдельный `backend-db --wal` не требуется, если прошли оба smoke: они уже выполняют тот же WAL bootstrap-сценарий. Он не заменяет общий `check_pgoutput_gate.py`. Исторический исследовательский `check_commit_timestamp_retention.py` не является обязательной ежедневной регрессией.
 
 Профиль `frontend` не запускает Playwright. Стандартный браузерный набор выбирается веткой существующих smoke-профилей:
@@ -945,3 +956,88 @@ python -B scripts/agent_test_profiles.py managed-development --managed-ingest-pe
 монотонные метки каждого счётчика, длительности, вход Tail, долговечные
 `complete` ECS и позиции Kafka. Для запаса по входу генератор задаёт 400
 строк/с; проверяемый факт — чтение Tail не ниже 350/с на каждом участке.
+
+### Каталог полей, статистики и совместимость агрегатов
+
+Запускайте команды по отдельности из корня проекта. Runner создаёт изолированную
+PostgreSQL, затем удаляет ресурсы прогона. Для теста с RCF нужны образы Linux
+и доступ к закреплённым зависимостям JVM.
+
+```powershell
+python -B scripts/agent_test_profiles.py backend-db --pytest tests/test_aggregate_field_catalog.py tests/test_event_archive_db.py::test_field_catalog_observes_archive_only_history
+python -B scripts/agent_test_profiles.py backend-db --pytest tests/test_aggregate_membership_io.py tests/test_aggregate_sql.py::test_disk_sorted_statistics_match_bounded_reference tests/test_event_time_pipeline.py::test_overlap_retains_its_own_input_limits
+python -B scripts/agent_test_profiles.py backend-db --pytest tests/test_aggregate_runs.py
+python -B scripts/agent_test_profiles.py backend-db --pytest tests/aggregate_spill_load.py
+python -B scripts/agent_test_profiles.py backend-db --pytest tests/aggregate_publication_load.py
+python -B scripts/agent_test_profiles.py backend-db --rcf --pytest tests/ml/event_time.py::test_manual_history_evaluates_next_archive_then_resumes_to_online tests/ml/event_time.py::test_entity_source_to_saved_finding
+python -B scripts/agent_test_profiles.py smoke-development --browser-only --browser-spec aggregates.ui.spec.ts
+```
+
+Нагрузочная проверка плана SQL запускается явно из-за размера временной таблицы.
+Она создаёт одну проекцию из 5 млн строк с временем внутри одного окна в 300 с.
+Значение network.bytes циклически принимает числа от 0 до 99. Для первых
+100 тыс. строк проверяются десять групп, для миллиона — общий расчёт тех же
+статистик, для пяти миллионов — сумма и число разных значений.
+На сортировку PostgreSQL отведено 16 МиБ work_mem, на временные файлы одного
+процесса — 4 ГиБ. Таблица проекции занимает место дополнительно. Время в секундах
+включает запрос и интерпретацию. Пик выделений Python измеряется tracemalloc,
+объём записи во временные файлы — разностью счётчика pg_stat_database.temp_bytes.
+В этот замер не входят этапы приёма, архивации и публикации. Поддержку
+конкретного объёма полного рабочего окна проверяйте отдельно.
+
+Для адресной проверки компактного снимка без многомиллионного прогона
+используйте из корня проекта следующие команды.
+
+```text
+python -B scripts/agent_test_profiles.py backend-db --pytest tests/test_aggregate_projection.py tests/aggregate_publication_load.py::test_hot_workspace_boundary tests/aggregate_publication_load.py::test_archive_projection_keeps_full_members_without_duplicate_hot_copy tests/test_aggregate_extended.py tests/test_aggregate_formulas.py tests/test_aggregate_sql.py
+python -B scripts/agent_test_profiles.py backend-db --pytest tests/aggregate_publication_load.py::test_catalog_first_open
+```
+
+Первая команда сравнивает пробу, короткие и порционные окна, границу 8192/8193
+и пересечение архива с горячими данными. Порядок модулей важен для pytest.
+`test_aggregate_extended.py` подключает `test_aggregate_sql` как плагин
+с общими фикстурами до сбора самого `test_aggregate_sql.py`.
+Для сравнения входа полная проекция
+включается только в тесте. В строках `projection` указаны число событий,
+суммарный размер исходного JSONB в текстовом виде, байты переданных строк
+полного и сокращённого входа до записи групп, секунды подготовки каждого.
+Вторая команда измеряет первое открытие и повторный поиск на 500 тыс.
+горячих событий без нормализатора, проверяет создание и добавление редкого поля.
+Оба сценария входят в адресные проверки и используют только одноразовые базы.
+
+Отдельный сценарий `aggregate_publication_load.py` заполняет одноразовую БД
+синтетическими событиями. Подготовка данных занимает несколько минут и требует
+места под исходные таблицы, индексы, WAL, служебные данные и опубликованный состав.
+Набор растёт от 100 тыс. до 1 млн, 5 млн и 10 млн событий в одном двухчасовом окне.
+В каждом случае 200 событий доступны только из архива. Первое правило делит
+данные на 10 групп по user.name. Второе проверяет те же пять статистик без
+группировки. Два старших объёма используют одно правило `count`, одну сетку
+и один процесс расчёта без параллельных SQL-работников. Время начальной
+подготовки и каждой дозагрузки записывается отдельно. Измеряется интервал от
+назначения рабочего окна до подтверждения публикации. Сверка после него
+включает точку, число и полный состав участников с отпечатками и временем
+события через `EXCEPT ALL`, единственность закрытия и продвижение позиции.
+Для сверки локально выбрана сортировка. Это не влияет на план расчёта.
+
+В строке `calculated` указаны число событий, секунды, событий/с, начальные
+показания и максимумы независимых выборок с интервалом 200 мс плюс время
+чтения счётчиков. Первая величина в каждом кортеже — RSS тестового процесса,
+вторая — память выделенного контейнера PostgreSQL вместе с файловым кэшем,
+третья — анонимная и разделяемая память этой группы, четвёртая — версия cgroup.
+Для версии 1 используются `memory.usage_in_bytes` и `total_rss + total_shmem`
+(при отсутствии поля shmem учитывается только RSS). Для версии 2 используются
+`memory.current` и `anon + shmem`. Если cgroup недоступна, код 0 обозначает
+отсутствие общего замера, третья величина берётся из суммы RssAnon серверных
+процессов в pg_stat_activity без общих буферов и файлового кэша. Контейнерные
+счётчики относятся ко всему PostgreSQL, включая его фоновые процессы. Показания
+памяти пересекаются, складывать их нельзя. Краткие пики между выборками могут
+быть пропущены. Пик за жизнь процесса в `metrics` не используется для сравнения.
+Счётчик `staging` показывает объём передачи без индексов и WAL, `temp_bytes` —
+прирост суммарных записей временных файлов БД за расчёт. Все объёмы в байтах.
+Данные этого теста и архив удаляются штатным профилем.
+
+В интерфейсе администратора выберите источник, найдите редкое поле по части
+имени, проверьте его происхождение и выберите одиночное поле для группировки.
+Проверьте то же поле в новом общем правиле. В карточке закрытого окна сравните
+число событий, время ожидания и показания памяти с диагностикой API. В истории
+с задержкой доставки сравните сохранённый состав до и после позднего события.

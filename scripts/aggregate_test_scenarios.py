@@ -52,8 +52,40 @@ with db.session_factory.begin() as s:
   s.add(empty_normalizer);s.flush()
   empty=Source(id=uuid4(),name='No events '+str(uuid4()),connection_id=connection.id,topic_name=str(uuid4()),is_enabled=False,normalizer_id=empty_normalizer.id)
   s.add(empty);empty_source=str(empty.id)
+ large_source=None
+ if os.environ.get('SMOKE_SAVED_WINDOW')=='1':
+  from app.models import ParsedLog,ProcessedKafkaRecord
+  from app.repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
+  targets=['user.name','user.id','user.domain','user.full_name','event.action','event.code','event.dataset']
+  rule={'format_version':1,'variants':[
+   {'key':f'v{i}','priority':i,'when':{'kind':'contains','value':str(i)},
+    'blocks':[{'key':f'b{n}','kind':'map_ecs','target':field,'source':{'literal':''},'required':False}
+              for n,field in enumerate(targets)]} for i in range(16)]}
+  remaining=200000-len(json.dumps(rule).encode())
+  for variant in rule['variants']:
+   for block in variant['blocks']:
+    block['source']['literal']='x'*min(remaining,2000)
+    remaining-=len(block['source']['literal'])
+  assert not remaining
+  compile_rule(rule,PackagedEcsCatalog.load())
+  large=Normalizer(id=uuid4(),name='Large catalog',rule=rule)
+  s.add(large);s.flush()
+  source=Source(id=uuid4(),name='Large history',connection_id=connection.id,topic_name=str(uuid4()),is_enabled=False,normalizer_id=large.id)
+  s.add(source);s.flush()
+  large_source=str(source.id)
+  writer=SqlAlchemyProcessingRepository(s)
+  for offset in range(1029):
+   now=datetime.now(UTC)
+   row=dict(connection_id=connection.id,source_id=source.id,kafka_topic=source.topic_name,
+            kafka_partition=0,kafka_offset=offset,backend_received_at=now,backend_processed_at=now)
+   record=ProcessedKafkaRecord(id=uuid4(),connection_identity=connection.id,kafka_topic_identity=large_source,result_status='complete',**row)
+   document={'host':{'name':'rare'}} if offset==1028 else {'message':'a'*65400}
+   event=ParsedLog(normalizer_version=1,normalizer_name=large.name,source_name=source.name,
+                   connection_name=connection.name,deduplication_key=str(record.id),
+                   fluent_bit_collected_at=now,raw='synthetic',ecs_data=document,**row)
+   assert writer.store_event(record,event)
  progress=s.get(ReplicationProgress,1)
- print(json.dumps({'sources':sources[:2],'saved_window_sources':sources[2:],'empty_source':empty_source,'normalizer':normalizer_id,'connection':str(connection.id),'verified_from':progress.availability_verified_from_at.isoformat()}))
+ print(json.dumps({'sources':sources[:2],'saved_window_sources':sources[2:],'empty_source':empty_source,'large_source':large_source,'normalizer':normalizer_id,'connection':str(connection.id),'verified_from':progress.availability_verified_from_at.isoformat()}))
 db.dispose()
 """
     # argv contains only synthetic credentials for this disposable profile.
@@ -70,6 +102,7 @@ db.dispose()
                "empty_source": data["empty_source"], "anchor": anchor.isoformat()}
     if saved_window:
         fixture["saved_window_sources"] = data["saved_window_sources"]
+        fixture["large_source"] = data["large_source"]
     return fixture
 
 

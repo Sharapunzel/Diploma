@@ -13,6 +13,7 @@ type Config = {
   username: string;
   password: string;
   empty_source: string;
+  large_source: string;
   result: string;
   saved_window?: SourceFixture;
 } & SourceFixture;
@@ -902,12 +903,14 @@ test("extended vector, separate catalog/prompt, lossless file exchange and produ
       ),
     );
   const previewResponse = page.waitForResponse(
-    (r) =>
-      new URL(r.url()).pathname === "/api/v1/aggregates/preview" &&
-      r.request().method() === "POST",
+    async (r) =>
+      new URL(r.url()).pathname.startsWith("/api/v1/aggregates/previews/") &&
+      r.request().method() === "GET" &&
+      r.ok() &&
+      (await r.json()).state === "complete",
   );
   await checkPreview(page);
-  const previewBody = await (await previewResponse).json();
+  const previewBody = (await (await previewResponse).json()).result;
   expect(previewBody.features.map((f: { key: string }) => f.key)).toEqual(
     originalKeys,
   );
@@ -1027,4 +1030,37 @@ test("extended vector, separate catalog/prompt, lossless file exchange and produ
       "/assets/missing-task39.js",
     ])
       expect((await page.request.get(path)).status()).toBe(404);
+});
+
+test("selects a rare entity field in a large live catalog", async ({
+  page,
+}) => {
+  await login(page);
+  await page.goto("/aggregates/new?kind=entity");
+  await selectAggregateSource(page, config!.large_source);
+  const loaded = page.waitForResponse(
+    (r) =>
+      r.url().includes("/field-catalog?") &&
+      new URL(r.url()).searchParams.get("q") === "host.name",
+  );
+  await page.getByLabel("Поиск поля группировки").fill("host.name");
+  const response = await loaded;
+  expect(response.ok()).toBe(true);
+  expect((await response.json()).observation).toMatchObject({
+    rows: 1029,
+    complete: true,
+  });
+  await expect(page.getByText(/Найдено полей — 1/)).toBeVisible();
+  const field = page.getByRole("combobox", {
+    name: "Поле группировки сущностей",
+  });
+  await field.click();
+  await page.getByText(/host.name · keyword/).click();
+  await expect(
+    field.locator("../..").locator(".ant-select-selection-item"),
+  ).toContainText("host.name");
+  await page.screenshot({
+    path: test.info().outputPath("task64-large-catalog.png"),
+    animations: "disabled",
+  });
 });

@@ -4,17 +4,20 @@ from datetime import UTC
 from time import monotonic
 from uuid import UUID
 
-from sqlalchemy import Text, func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session, defer
 from sqlalchemy.orm.attributes import set_committed_value
 
 from ...aggregation.event_time import EventTimeBudgetError
 from ...aggregation.rules import Limits
+from ...aggregation.time_policy import STORAGE_ERRORS
 from ...models import (
     Aggregate,
     AggregateClosure,
     AggregateEntity,
+    AggregateRun,
     AggregateSchedule,
+    AggregateWindowAttempt,
     EntityAggregatePoint,
     EventArchiveEvent,
     HistoricalAggregatePoint,
@@ -29,12 +32,13 @@ from .aggregate_event_time import SqlAlchemyEventTimeQueries
 from .aggregate_field_catalog import SqlAlchemyFieldCatalogQueries
 from .aggregate_overlap import SqlAlchemyAggregateOverlapQueries
 from .aggregate_retention import SqlAlchemyAggregateRetentionQueries
+from .aggregate_runs import SqlAlchemyRunQueries
 
 
 class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEventTimeQueries,
                                    SqlAlchemyAggregateDiscovery, SqlAlchemyAggregateCleanupQueries,
                                    SqlAlchemyAggregateOverlapQueries, SqlAlchemyAggregateRetentionQueries,
-                                   SqlAlchemyAggregateAttemptQueries):
+                                   SqlAlchemyAggregateAttemptQueries, SqlAlchemyRunQueries):
     def __init__(self, session: Session, archive=None):
         self.session = session
         self.archive = archive
@@ -96,8 +100,17 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
         with self.session.no_autoflush:
             self.read_budget(budget.milliseconds())
             budget.check()
-            self.session.execute(select(func.set_config("work_mem", f"{limits.work_mem_mb}MB", True),
-                func.set_config("jit", "off", True)))
+            # A single SQL backend owns the spill budget. Preserve any
+            # stricter DBA limit, including zero, and never raise privileges.
+            self.session.execute(text("""
+                SELECT set_config('work_mem', :memory, true),
+                       set_config('jit', 'off', true),
+                       set_config('max_parallel_workers_per_gather', '0', true),
+                       CASE WHEN has_parameter_privilege('temp_file_limit', 'SET')
+                            AND (setting::bigint < 0 OR setting::bigint > 4194304)
+                            THEN set_config('temp_file_limit', '4GB', true) END
+                FROM pg_settings WHERE name = 'temp_file_limit'
+            """), {"memory": f"{limits.work_mem_mb}MB"})
             budget.check()
 
     def _base(self, source_id, start, end, basis):
@@ -105,9 +118,11 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
             raise ValueError("legacy_calculation_removed")
         from .aggregate_event_time import classified_events
         reference_at = self.now()
+        # Estimation uses the retained locator index. It must not decompress
+        # an entire archive or run an overlap-warmup admission check.
         events = classified_events(source_id, reference_at,
-                                   self._event_rows(source_id, start, end, reference_at))
-        query = select(events.c.ecs_data).where(events.c.static_reason.is_(None), events.c.eligible)
+                                   self._quality_rows(source_id, reference_at))
+        query = select(events.c.retained_bytes).where(events.c.static_reason.is_(None), events.c.eligible)
         if start is not None:
             query = query.where(events.c.event_time >= start.astimezone(UTC).replace(tzinfo=None))
         if end is not None:
@@ -118,7 +133,7 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
         base = self._base(source_id, start, end, basis).subquery()
         if before_read:
             before_read()
-        rows, size = self.session.execute(select(func.count(), func.max(func.octet_length(base.c.ecs_data.cast(Text)))).select_from(base)).one()
+        rows, size = self.session.execute(select(func.count(), func.max(base.c.retained_bytes)).select_from(base)).one()
         if before_read:
             before_read()
         total = self.session.scalar(select(func.count()).select_from(ParsedLog).where(
@@ -233,11 +248,15 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
 
 
     def due(self, limit=100, exclude_ids=()):
+        blocked = select(AggregateWindowAttempt.schedule_id).join(AggregateRun,
+            AggregateRun.id == AggregateWindowAttempt.attempt_id).where(
+                AggregateRun.error.in_(STORAGE_ERRORS))
         query = select(Aggregate.id).join(AggregateSchedule,
             Aggregate.schedule_id == AggregateSchedule.id).where(
                 AggregateSchedule.active_cleanup_id.is_not(None)
                 | ((Aggregate.execution_mode == "current") & (Aggregate.state == "active")
-                   & AggregateSchedule.paused.is_(False))
+                   & AggregateSchedule.paused.is_(False) & AggregateSchedule.id.not_in(blocked)
+                   & (Aggregate.last_error.is_(None) | Aggregate.last_error.not_in(STORAGE_ERRORS)))
             )
         if exclude_ids:
             query = query.where(Aggregate.id.not_in(exclude_ids))

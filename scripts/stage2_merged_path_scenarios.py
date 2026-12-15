@@ -120,6 +120,7 @@ def run_stage2_merged_path(
             checked = request("POST", "aggregates/validate", {
                 k: body[k] for k in ("source_id", "aggregate_rule", "schedule")
             })
+            request("POST", "aggregates/preview", body)
             aggregate = request("POST", "aggregates", {
                 **body, "name": "Stage 2 merged path", "rule_hash": checked["rule_hash"],
             }, status=201, key=str(uuid4()))

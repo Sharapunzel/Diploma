@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from sqlalchemy.exc import DBAPIError
 
+from ...adapters.aggregate_metrics import process_metrics
 from ...aggregation.budget import estimate
 from ...aggregation.event_time import (
     EventTimeBudgetError,
@@ -37,7 +38,7 @@ from ...db_deadline import DatabaseDeadlineExceeded, database_deadline
 from ...ecs import SUPPORTED_TYPES
 from ...models import Aggregate, AggregateSchedule, EntityAggregatePoint, HistoricalAggregatePoint
 from ...repositories.protocols import UnitOfWork
-from ...repositories.protocols.aggregates import AggregateRepository
+from ...repositories.protocols.aggregates import AggregateRepository, AggregateWriter
 from ...schemas.aggregates import (
     AggregateCard,
     AggregatePreviewRequest,
@@ -52,6 +53,7 @@ from ...schemas.aggregates import (
     ValidateRequest,
     ValidationResult,
 )
+from . import aggregate_previews, aggregate_runs
 from .aggregate_execution import AggregateExecutionService
 from .aggregate_field_catalog import AggregateFieldCatalogService
 from .aggregate_snapshot import AggregateSnapshotService
@@ -62,6 +64,8 @@ LOGGER = logging.getLogger(__name__)
 
 def _creation_request_digest(body: CreateAggregateRequest) -> str:
     document = body.model_dump(mode="json")
+    if body.preview_id is None:
+        document.pop("preview_id")
     if body.kind == "general":
         document.pop("kind")
         document.pop("entity_field")
@@ -103,6 +107,8 @@ def guarded(method):
         except DBAPIError as error:
             self.uow.rollback()
             code = getattr(error.orig, "sqlstate", None)
+            if code in {"53100", "53400"}:
+                raise DomainError("aggregate_disk_unavailable", "Недостаточно места для временных данных расчёта", 503) from error
             safe = {"57014": "aggregate_timeout", "40001": "aggregate_retry_required",
                     "40P01": "aggregate_retry_required"}.get(code, "aggregate_database_error")
             raise DomainError(safe, "Расчёт не завершён; повторите запрос или уменьшите стоимость", 503) from error
@@ -123,11 +129,12 @@ def future_index(schedule, now):
 
 class AggregateService:
     def __init__(self, repository: AggregateRepository, windows, evidence, capture,
-                 uow: UnitOfWork, catalog, limits: Limits = Limits(), *, detectors,
+                 uow: UnitOfWork, catalog, limits: Limits = Limits(), *, detectors, writer: AggregateWriter | None = None,
                  field_catalog_limits: FieldCatalogLimits = FieldCatalogLimits()):
         self.repository, self.windows, self.evidence = repository, windows, evidence
         self.capture, self.uow, self.catalog, self.budget_limits = capture, uow, catalog, limits
         self.detectors = detectors
+        self.writer = writer
         self.field_catalog_limits = field_catalog_limits
         self.current_operation_budget = None
         self.current_execution_generation = None
@@ -170,7 +177,7 @@ class AggregateService:
     def _cost(self, compiled, source_id, start, end, basis, duration, preview):
         self.repository.limits(self.budget_limits, preview)
         rows, total, width = self.repository.estimate_rows(source_id, start, end, basis)
-        return estimate(compiled, rows, total, duration, self.budget_limits, preview, width)
+        return estimate(compiled, rows, total, duration, self.budget_limits, preview, width, streaming=True)
 
     def _validate_entity_field(self, body, *, source_catalog=True):
         if body.kind != "entity":
@@ -179,9 +186,15 @@ class AggregateService:
         if definition is None or definition.is_array or definition.type not in SUPPORTED_TYPES:
             raise DomainError("entity_field_unsupported", "Выберите одиночное ECS-поле пригодного типа", 422)
         if source_catalog:
-            page = self.field_catalog(body.source_id, body.entity_field, 100, 0)
-            if not any(item["name"] == body.entity_field for item in page["items"]):
-                raise DomainError("entity_field_unavailable", "Поле отсутствует в каталоге выбранного источника", 422)
+            offset = 0
+            while True:
+                page = self.field_catalog(body.source_id, body.entity_field, 100, offset)
+                if any(item["name"] == body.entity_field for item in page["items"]):
+                    return
+                offset += len(page["items"])
+                if not page["items"] or offset >= page["total"]:
+                    break
+            raise DomainError("entity_field_unavailable", "Поле отсутствует в каталоге выбранного источника", 422)
 
     def _validate(self, body: ValidateRequest):
         self._source(body.source_id)
@@ -245,7 +258,8 @@ class AggregateService:
             reference = self.repository.now()
             if end > reference:
                 raise DomainError("window_not_completed", "Доступно только завершённое окно", 422)
-            candidate = AggregateSnapshotService(self.repository, self.uow, self.catalog, self.budget_limits).build(
+            candidate = AggregateSnapshotService(self.repository, self.uow, self.catalog, self.budget_limits,
+                                                 collect_entity_members=False).build(
                 body.source_id, body.aggregate_rule.model_dump(exclude_none=True), start, end,
                 schedule.duration_seconds, "preview", None, budget, True,
                 **({"entity_field": body.entity_field} if body.entity_field else {}))
@@ -253,6 +267,7 @@ class AggregateService:
             elapsed = monotonic() - started
             diagnostic = execution_diagnostics(context, context.started_at + timedelta(seconds=elapsed),
                 elapsed, "computed", "preview_complete", candidate["timings"])
+            diagnostic.update(process_metrics(candidate["metadata"]["membership_count"]))
             payload = dict(rule_hash=candidate["rule_hash"], start_utc=start, end_utc=end,
             scheduled_at=end, **candidate["values"], completeness=candidate["completeness"],
             completeness_reason=candidate["completeness_reason"], time_basis="event_time",
@@ -294,8 +309,43 @@ class AggregateService:
             raise
 
     @guarded
-    def preview(self, body: AggregatePreviewRequest, entity_limit=50, entity_offset=0):
-        return self._preview(body, entity_limit, entity_offset)
+    def start_preview(self, body, actor):
+        return aggregate_previews.start(self, body, actor)
+
+    @guarded
+    def preview_status(self, identity, actor, action=None, limit=50, offset=0, key=None):
+        if action:
+            return aggregate_previews.status(self, identity, actor, action, limit, offset, key)
+        with self.uow.read_snapshot():
+            status = aggregate_previews.status(self, identity, actor, None, limit, offset, key)
+        if status.get("_recover"):
+            return aggregate_previews.status(self, identity, actor, "recover", limit, offset, key)
+        if status.pop("_renew", False):
+            run = self.repository.run(identity, lock=True)
+            now = self.repository.execution_now()
+            if (run and run.actor == actor and not run.owner and run.state == "queued"
+                    and not aggregate_runs.expired(run, now)):
+                run.expires = now + aggregate_runs.TTL
+            self.uow.commit()
+        return status
+
+    def advance_preview(self, identity):
+        return aggregate_previews.advance(self, identity)
+
+    def preview_due(self, limit, excluded):
+        if self.repository.sweep_runs(8192, aggregate_runs.STALL_SECONDS):
+            self.uow.commit()
+        return self.repository.preview_due(limit, excluded, aggregate_runs.STALL_SECONDS)
+
+    @guarded
+    def preview(self, body: AggregatePreviewRequest, entity_limit=50, entity_offset=0, *, actor=None):
+        if actor is not None:
+            self._validate_entity_field(body)
+        result = self._preview(body, entity_limit, entity_offset)
+        if actor is not None:
+            aggregate_previews.receipt(self.repository, body, actor, result.rule_hash)
+            self.uow.commit()
+        return result
 
     @guarded
     def create(self, body, actor, key):
@@ -316,18 +366,11 @@ class AggregateService:
         first = online_start(body.schedule.anchor_utc, body.schedule.duration_seconds, self.repository.now())
         _, first_end = bounds(body.schedule.anchor_utc, body.schedule.duration_seconds, first)
         close_deadline(first_end, body.schedule.duration_seconds)
-        self._validate(body)
-        preview = self._preview(body)
-        if preview.rule_hash != body.rule_hash:
+        compiled = compile_rule(body.aggregate_rule, self.catalog, self.budget_limits)
+        self._validate_entity_field(body, source_catalog=False)
+        if compiled.sha256 != body.rule_hash:
             raise DomainError("rule_hash_mismatch", "Хэш не совпадает с проверенным правилом", 409)
-        # The RR preview deliberately released the first key lock. Reacquire it
-        # and resolve a concurrent create before the final atomic write.
-        self.repository.idempotency_lock(scoped_key)
-        previous = self.repository.by_key(scoped_key)
-        if previous:
-            if previous.request_hash != digest:
-                raise DomainError("idempotency_conflict", "Ключ уже использован для другого запроса", 409)
-            return self.card(previous.id)
+        aggregate_previews.consume(self.repository, body, actor)
         if not self.windows.lock_source(body.source_id):
             raise DomainError("source_unavailable", "Источник удалён или больше не является собственным", 409)
         now = self.repository.now()
@@ -342,7 +385,7 @@ class AggregateService:
         schedule.next_index = schedule.online_start_index
         aggregate = Aggregate(id=uuid4(), schedule_id=schedule.id, name=body.name,
             source_identity=source.id, source_name=source.name, source_type=source.source_type,
-            rule=body.aggregate_rule.model_dump(exclude_none=True), rule_hash=preview.rule_hash,
+            rule=body.aggregate_rule.model_dump(exclude_none=True), rule_hash=compiled.sha256,
             original_boundary=body.schedule.boundary.isoformat(), timezone=body.schedule.timezone,
             created_at=now, created_by=actor, state="active", request_key=scoped_key,
             request_hash=digest, skipped_ranges=[], semantic_basis="event_time", execution_mode="current",
@@ -368,10 +411,31 @@ class AggregateService:
         self.uow.commit()
         return self.card(aggregate_id)
 
-    def _card(self, aggregate, schedule):
+    def _card(self, aggregate, schedule, *, attempt=None):
         _, next_at = bounds(schedule.anchor_utc, schedule.duration_seconds, schedule.next_index)
         deadline = close_deadline(next_at, schedule.duration_seconds) if aggregate.execution_mode == "current" else None
+        current = None
+        last_error, last_error_at = aggregate.last_error, aggregate.last_error_at
+        if attempt and attempt.execution_generation == schedule.execution_generation:
+            current = {"state": attempt.state, "origin": attempt.origin, "window_index": attempt.window_index,
+                       "started_at": attempt.started_at,
+                       "elapsed_seconds": max(0, (self.repository.execution_now() - attempt.started_at).total_seconds())}
+            workspace = self.repository.run(attempt.attempt_id)
+            if workspace:
+                now = self.repository.execution_now()
+                if workspace.error in aggregate_runs.STORAGE_ERRORS:
+                    last_error, last_error_at = workspace.error, workspace.touched
+                phase = ("paused" if schedule.paused else "waiting" if not workspace.owner else
+                         "stalled" if aggregate_runs.available(workspace, now) else
+                         "publishing" if workspace.state == "complete" else
+                         "calculating" if workspace.proof else "preparing")
+                current.update(workspace.metrics)
+                current.update(phase=phase, elapsed_seconds=aggregate_runs.elapsed(workspace, now),
+                    total_events=workspace.prepared if workspace.proof else None,
+                    queue_seconds=workspace.queued + (max(0, (now - workspace.touched).total_seconds())
+                                                      if phase == "waiting" else 0))
         return AggregateCard(id=aggregate.id, name=aggregate.name, source_id=aggregate.source_identity,
+            current_attempt=current,
             kind=aggregate.kind, entity_field=aggregate.entity_field,
             execution_policy=execution_policy(schedule.duration_seconds), last_execution=schedule.last_execution,
             source_name=aggregate.source_name, source_type=aggregate.source_type,
@@ -382,7 +446,7 @@ class AggregateService:
             archived_at=aggregate.archived_at, deleted_at=aggregate.deleted_at, deleted_by=aggregate.deleted_by,
             skipped_ranges=aggregate.skipped_ranges, next_index=schedule.next_index,
             next_scheduled_at=next_at, lag_seconds=max(0, (self.repository.now() - deadline).total_seconds()) if deadline and aggregate.state == "active" else 0,
-            last_error=aggregate.last_error, last_error_at=aggregate.last_error_at,
+            last_error=last_error, last_error_at=last_error_at,
             semantic_basis=aggregate.semantic_basis, execution_mode=aggregate.execution_mode,
             execution_reason="aggregate_time_semantics_retired" if aggregate.execution_mode == "retired" else None,
             bootstrap_at=schedule.bootstrap_at, online_start_index=schedule.online_start_index,
@@ -394,7 +458,8 @@ class AggregateService:
     @guarded
     def card(self, aggregate_id):
         aggregate, schedule = self._get(aggregate_id)
-        return self._card(aggregate, schedule)
+        attempt = self.repository.window_attempt(schedule.id, OperationBudget(5))
+        return self._card(aggregate, schedule, attempt=attempt)
 
     @guarded
     def list(self, limit, offset, q=None, state=None, kind="general"):
@@ -541,7 +606,7 @@ class AggregateService:
             self.field_catalog_limits).read(source_id, query, limit, offset)
 
     def _execution_service(self):
-        return AggregateExecutionService(self.repository, self.uow, self.catalog, self.budget_limits)
+        return AggregateExecutionService(self.repository, self.uow, self.catalog, self.budget_limits, self.writer)
 
     def aggregate_command(self, aggregate_id, actor, key, action, keep_last=None, operation_id=None):
         from .aggregate_cleanup import AggregateCleanupService
@@ -592,6 +657,9 @@ class AggregateService:
                     self.uow.rollback()
                     return
             self.repository.read_budget(budget.milliseconds())
+            if aggregate.last_error in aggregate_runs.STORAGE_ERRORS:
+                self.uow.rollback()
+                return
             aggregate.last_error, aggregate.last_error_at = code, self.repository.execution_now()
             self.repository.read_budget(budget.milliseconds())
             budget.check()

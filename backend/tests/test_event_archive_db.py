@@ -98,7 +98,7 @@ def context(migrated, tmp_path):
 
 
 def write_event(context, stamp: datetime | None, *, raw="synthetic", action="login",
-                network_bytes=42, source_ip="192.0.2.10") -> UUID:
+                network_bytes=42, source_ip="192.0.2.10", extra_ecs=None) -> UUID:
     database, source_id, connection_id, _ = context
     event_id = uuid4()
     now = datetime.now(UTC)
@@ -123,7 +123,7 @@ def write_event(context, stamp: datetime | None, *, raw="synthetic", action="log
                                "network": {"bytes": network_bytes},
                                "source": {"ip": source_ip},
                                "process": {"entry_leader": {"same_as_process": True}},
-                               "tags": ["alpha", "beta"]},
+                               "tags": ["alpha", "beta"], **(extra_ecs or {})},
             normalization_status="complete", normalization_diagnostics=[],
         )
         assert SqlAlchemyProcessingRepository(session).store_event(record, event)
@@ -534,6 +534,9 @@ def test_event_time_snapshot_keeps_membership_after_release(context):
         assert archive.release_hot(source_id) == 3
         cold = snapshot()
         assert cold == hot
+        discovered = repository.scan_page(source_id, None, reference, OperationBudget(30))
+        assert {event["event_id"] for event in discovered} == expected
+        assert all(event["reason"] is None for event in discovered)
         cold_calculations = {(origin, preview): calculation(origin, preview=preview)
                              for origin, preview in modes}
         cold_entities = {(origin, preview): entity_calculation(origin, preview=preview)
@@ -602,7 +605,7 @@ def test_narrow_aggregate_and_field_catalog_ignore_large_raw_outside_window(cont
         def catalog():
             session.rollback()
             limits = FieldCatalogLimits()
-            return (repository.catalog_preflight(source_id, limits.events),
+            return (repository.catalog_preflight(source_id, lambda: None),
                     set(repository.catalog_paths(source_id, limits, lambda: None)))
 
         modes = (("preview", True), ("initial_history", False), ("online", False))
@@ -617,7 +620,9 @@ def test_narrow_aggregate_and_field_catalog_ignore_large_raw_outside_window(cont
         cold = [calculate(*mode) for mode in modes]
         assert catalog() == fields
         session.rollback()
-        assert repository.estimate_rows(source_id, start, end, "event_time")[0] == 1
+        rows, _, width = repository.estimate_rows(source_id, start, end, "event_time")
+        assert rows == 1
+        assert width == session.get(EventArchiveEvent, inside).serialized_bytes + 64
         for expected, intermediate, actual in zip(hot, mixed, cold, strict=True):
             for result in (intermediate, actual):
                 assert result["values"] == expected["values"]
@@ -627,6 +632,342 @@ def test_narrow_aggregate_and_field_catalog_ignore_large_raw_outside_window(cont
                 assert result["metadata"]["facts"] == expected["metadata"]["facts"]
     finally:
         session.close()
+
+
+def test_catalog_reuses_archive_until_overlap_or_archive_changes(context, monkeypatch):
+    _, source_id, _, _ = context
+    stamp = datetime(2026, 1, 3, tzinfo=UTC)
+    for index in range(3):
+        write_event(context, stamp + timedelta(seconds=index),
+            extra_ecs={"host": {"name": "rare"}} if not index else {})
+    session, archive, _, deletion = services(context, allow_release=True)
+    with session:
+        assert copy_all(archive, source_id) == 3
+        assert archive.release_hot(source_id) == 3
+        repository = SqlAlchemyAggregateRepository(session, archive)
+        uow = SqlAlchemyUnitOfWork(session)
+        reads = []
+        pages = archive.aggregate_pages
+
+        def counted(*args, **kwargs):
+            for records in pages(*args, **kwargs):
+                reads.extend(record["id"] for record in records)
+                yield records
+
+        monkeypatch.setattr(archive, "aggregate_pages", counted)
+
+        def observed(expected):
+            with uow.read_snapshot():
+                assert repository.catalog_preflight(source_id, lambda: None) == expected
+                return set(repository.catalog_paths(source_id, FieldCatalogLimits(), lambda: None))
+
+        rare = ("host", "name")
+        first = observed(3)
+        assert rare in first and len(reads) == 3
+        reads.clear()
+        assert observed(3) == first
+        write_event(context, stamp + timedelta(days=1), extra_ecs={"user": {"id": "new"}})
+        after = observed(4)
+        assert rare in after and ("user", "id") in after and not reads
+        assert copy_all(archive, source_id) == 4
+        assert observed(4) == after and reads
+        reads.clear()
+        assert archive.release_hot(source_id) == 1
+        assert observed(4) == after and reads
+        reads.clear()
+        preview = deletion.preview(source_id, stamp, stamp + timedelta(days=1))
+        assert deletion.confirm(uuid4(), "rare-day", preview).status == "completed"
+        remaining = observed(1)
+        assert reads and rare not in remaining and ("user", "id") in remaining
+
+
+@pytest.mark.parametrize("gap", [True, False], ids=["straddling", "before"])
+@pytest.mark.parametrize("mode", ["preview", "working"])
+def test_hot_window_skips_unneeded_archive_frame(context, gap, mode):
+    from test_aggregate_projection import feature, request, trial
+
+    from app.aggregate_composition import build_aggregate_service
+    from app.models import AggregateClosure, AggregateMembership, WorkingWindowPoint
+    from app.schemas.aggregates import CreateAggregateRequest
+
+    database, source, _, root = context
+    catalog, actor = PackagedEcsCatalog.load(), uuid4()
+    start = datetime(2026, 1, 3, 12, 1, tzinfo=UTC)
+    end = start + timedelta(minutes=1)
+    for offset in ((-1, 1) if gap else (-2, -1)):
+        write_event(context, start + timedelta(minutes=offset))
+    session, archive, _, _ = services(context, allow_release=True)
+    with session:
+        assert copy_all(archive, source) == 2
+        assert archive.release_hot(source) == 2
+        locations = session.execute(select(EventArchiveEvent.part_id, EventArchiveEvent.frame_ordinal)
+            .where(EventArchiveEvent.source_identity == source)).all()
+        assert len(locations) == 2 and locations[0] == locations[1]
+        assert not session.scalar(select(EventArchiveEvent.event_id).where(
+            EventArchiveEvent.source_identity == source, EventArchiveEvent.event_time >= start,
+            EventArchiveEvent.event_time < end))
+    hot = write_event(context, start)
+    body = request(source, start, {"features": [feature("count")]})
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        api.repository.archive.files = ArchiveFileStore(root)
+        identity, result, _, _ = trial(api, body, actor)
+        assert result.features[0].value == 1
+        if mode == "working":
+            api.repository.now = lambda: start + timedelta(seconds=1)
+            card = api.create(CreateAggregateRequest(**body.model_dump(), name="Gap",
+                preview_id=identity, rule_hash=result.rule_hash), actor, uuid4().hex)
+            assert card.next_index == 1
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        api.repository.archive.files = None
+        if mode == "preview":
+            identity = api.start_preview(body, actor)["id"]
+            for _ in range(3):
+                api.advance_preview(identity)
+                status = api.preview_status(identity, actor)
+                if status["state"] in {"complete", "failed"}:
+                    break
+            assert status["state"] == "complete", status["error"]
+            assert status["result"].event_count == status["result"].features[0].value == 1
+            return
+        try:
+            for _ in range(10):
+                outcome = api.advance(card.id)
+                assert outcome["state"] != "preparing"
+                if outcome["state"] == "closed":
+                    break
+        except DomainError as failure:
+            api.record_worker_error(card.id, failure.code)
+            raise
+        assert outcome["calculation_status"] == "computed"
+        point = session.get(WorkingWindowPoint, outcome["point_id"])
+        assert point.event_count == point.features[0]["value"] == 1
+        assert session.scalars(select(AggregateMembership.event_id).where(
+            AggregateMembership.closure_id == point.id)).one() == hot
+        assert session.scalar(select(func.count()).select_from(AggregateClosure).where(
+            AggregateClosure.schedule_id == card.schedule_id)) == 1
+        current = api.card(card.id)
+        assert current.next_index == 2 and current.last_error is None
+
+
+@pytest.mark.parametrize("action", ["retry", "pause", "cancel", "exhaust"])
+def test_preview_retries_busy_archive_without_new_post(context, action):
+    from test_aggregate_projection import feature, request
+
+    from app.aggregate_composition import build_aggregate_service
+
+    database, source, _, root = context
+    start = datetime(2026, 1, 3, 12, 1, tzinfo=UTC)
+    write_event(context, start)
+    actor = uuid4()
+    body = request(source, start, {"features": [feature("count")]})
+    with database.session_factory() as session, database.session_factory() as holding:
+        api = build_aggregate_service(session, PackagedEcsCatalog.load())
+        api.repository.archive.files = ArchiveFileStore(root)
+        identity = api.start_preview(body, actor)["id"]
+        try:
+            holding.execute(text("SELECT pg_advisory_xact_lock(48001, hashtext(:s))"), {"s": str(source)})
+            turn = api.advance_preview(identity)
+        finally:
+            holding.rollback()
+        status = api.preview_status(identity, actor)
+        assert status["state"] == "queued", status["error"]
+        assert turn["state"] == "waiting" and identity in api.preview_due(100, set())
+        run = api.repository.run(identity)
+        spent = run.elapsed
+        assert spent > 0 and not run.owner and not run.proof and run.position == 0
+        if action == "cancel":
+            assert api.preview_status(identity, actor, action)["state"] == "discard"
+            assert identity not in api.preview_due(100, set())
+            return
+        if action == "pause":
+            assert api.preview_status(identity, actor, action)["state"] == "paused"
+            assert identity not in api.preview_due(100, set())
+            assert api.preview_status(identity, actor, "resume")["state"] == "queued"
+            assert api.repository.run(identity).elapsed == spent
+        if action == "exhaust":
+            api.repository.run(identity, lock=True).elapsed = 48
+            api.uow.commit()
+            assert api.advance_preview(identity)["state"] == "failed"
+            assert api.preview_status(identity, actor)["error"] == "execution_budget_exceeded"
+            assert identity not in api.preview_due(100, set())
+            return
+        for _ in range(2):
+            assert api.advance_preview(identity)["state"] == "progress"
+        complete = api.preview_status(identity, actor)
+        assert complete["state"] == "complete" and not complete["error"]
+        assert complete["result"].features[0].value == 1
+        assert api.repository.run(identity).elapsed >= spent
+        assert identity not in api.preview_due(100, set())
+
+
+def test_missing_archive_root_blocks_only_affected_window(context, monkeypatch):
+    from test_aggregate_projection import feature, request, trial
+
+    from app.aggregate_composition import build_aggregate_service
+    from app.models import AggregateClosure, WorkingWindowPoint
+    from app.schemas.aggregates import CreateAggregateRequest
+
+    database, source, _, root = context
+    catalog, actor = PackagedEcsCatalog.load(), uuid4()
+    start = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=5)
+    write_event(context, start)
+    session, archive, _, _ = services(context, allow_release=True)
+    with session:
+        assert copy_all(archive, source) == 1
+        assert archive.release_hot(source) == 1
+    write_event(context, start + timedelta(minutes=1))
+    body = request(source, start, {"features": [feature("count")]})
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        api.repository.archive.files = ArchiveFileStore(root)
+        identity, result, _, _ = trial(api, body, actor)
+        api.repository.now = lambda: start + timedelta(seconds=1)
+        card = api.create(CreateAggregateRequest(**body.model_dump(), name="Archive",
+            preview_id=identity, rule_hash=result.rule_hash), actor, uuid4().hex)
+        assert card.next_index == 1
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        api.repository.archive.files = None
+        for _ in range(10):
+            if api.advance(card.id)["state"] == "preparing":
+                break
+        else:
+            pytest.fail("No archive preparation")
+        with monkeypatch.context() as patch:
+            patch.setattr(api.repository, "try_archive_read_lock", lambda *_: False)
+            with pytest.raises(DomainError) as busy:
+                api.advance(card.id)
+            assert busy.value.code == "archive_busy"
+            api.record_worker_error(card.id, busy.value.code)
+            assert card.id in api.due()
+            api.uow.rollback()
+        with pytest.raises(DomainError) as failure:
+            api.advance(card.id)
+        api.record_worker_error(card.id, failure.value.code)
+        assert card.id not in api.due()
+        assert failure.value.code == api.card(card.id).last_error == "archive_unavailable"
+        attempt = session.get(AggregateWindowAttempt, card.schedule_id)
+        row = api.repository.run(attempt.attempt_id, lock=True)
+        row.elapsed = attempt.hard_budget_seconds
+        api.uow.commit()
+        with pytest.raises(DomainError) as blocked:
+            api.advance(card.id)
+        assert blocked.value.code == "archive_unavailable"
+        assert api.card(card.id).next_index == 1 and card.id not in api.due()
+        closures = select(func.count()).select_from(AggregateClosure).where(
+            AggregateClosure.schedule_id == card.schedule_id)
+        assert not session.scalar(closures)
+        api.uow.rollback()
+        trial_id = api.start_preview(body, actor)["id"]
+        api.advance_preview(trial_id)
+        status = api.preview_status(trial_id, actor)
+        assert status["state"] == "failed" and status["error"] == "archive_unavailable"
+        hot = body.model_copy(update={"window_start_utc": start + timedelta(minutes=1)})
+        assert trial(api, hot, actor)[1].features[0].value == 1
+        api.repository.archive.files = ArchiveFileStore(root)
+        api.aggregate_command(card.id, actor, uuid4().hex, "pause")
+        api.aggregate_command(card.id, actor, uuid4().hex, "unpause")
+        assert card.id in api.due()
+        api.uow.rollback()
+        for _ in range(10):
+            outcome = api.advance(card.id)
+            if outcome["state"] == "closed":
+                break
+        assert outcome["calculation_status"] == "computed"
+        point = session.get(WorkingWindowPoint, outcome["point_id"])
+        assert point.event_count == point.features[0]["value"] == 1
+        assert session.scalar(closures) == 1 and api.card(card.id).next_index == 2
+
+
+@pytest.mark.parametrize("change", ["none", "generation", "overlap"])
+def test_catalog_continues_verified_archive_pages(context, monkeypatch, change):
+    from test_aggregate_projection import feature, request
+
+    from app.aggregate_composition import build_aggregate_service
+    from app.repositories.sqlalchemy import aggregate_field_catalog as queries
+    from app.services.implementations import aggregate_field_catalog as scenario
+
+    database, source, _, root = context
+    catalog = PackagedEcsCatalog.load()
+    start = datetime(2026, 1, 3, tzinfo=UTC)
+    keys = [write_event(context, start + timedelta(seconds=i),
+        extra_ecs={"host": {"name": "rare"}} if i == 5 else {}) for i in range(6)]
+    session, archive, _, _ = services(context, allow_release=True)
+    with session:
+        assert copy_all(archive, source) == 6
+        release = 5 if change == "overlap" else 6
+        assert archive.release_hot(source, release) == release
+    clock, visits = [0.0], []
+    monkeypatch.setattr(scenario, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    discover = queries.SqlAlchemyFieldCatalogQueries._discover_paths
+    pages = EventArchiveServiceImpl.aggregate_pages
+
+    def split(*args, **kwargs):
+        for records in pages(*args, **kwargs):
+            for record in records:
+                visits.append(record["id"])
+                yield [record]
+
+    def advance(*args, **kwargs):
+        found = discover(*args, **kwargs)
+        if kwargs.get("records"):
+            clock[0] += 6
+        return found
+
+    monkeypatch.setattr(EventArchiveServiceImpl, "aggregate_pages", split)
+    monkeypatch.setattr(queries.SqlAlchemyFieldCatalogQueries, "_discover_paths", advance)
+    for step in range(4):
+        if step == 1:
+            assert len(visits) == 5
+            with database.session_factory() as session:
+                api = build_aggregate_service(session, catalog)
+                api.repository.archive.files = None
+                with pytest.raises(DomainError) as missing:
+                    api.field_catalog(source, "host.name", 50, 0)
+                assert missing.value.code == "archive_unavailable"
+            if change != "none":
+                session, archive, _, _ = services(context, allow_release=True)
+                with session:
+                    if change == "generation":
+                        archive.repository.bump_generation(source)
+                        session.commit()
+                    else:
+                        assert archive.release_hot(source) == 1
+        with database.session_factory() as session:
+            api = build_aggregate_service(session, catalog)
+            api.repository.archive.files = ArchiveFileStore(root)
+            try:
+                page = api.field_catalog(source, "host.name", 50, 0)
+                break
+            except DomainError as pending:
+                assert pending.code == "field_catalog_building"
+    else:
+        pytest.fail(f"Archive did not advance: {len(visits)} visits, {len(set(visits))} unique")
+    if change == "none":
+        assert step == 1 and len(visits) == 6
+    else:
+        assert step == 2 and visits[:5] == visits[5:10] and len(visits) == 11
+    assert len(set(visits)) == 6
+    assert visits[-6:] == [str(key) for key in keys]
+    assert page["observation"]["complete"] and page["observation"]["rows"] == 6
+    assert [item["name"] for item in page["items"]] == ["host.name"]
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        api.repository.archive.files = None
+        with pytest.raises(DomainError) as missing:
+            api.field_catalog(source, "host.name", 50, 0)
+        assert missing.value.code == "archive_unavailable"
+        api.repository.archive.files = ArchiveFileStore(root)
+        body = request(source, start, {"features": [feature("count")]}, True)
+        body.entity_field = "host.name"
+        assert api.validate(body).entity_field == "host.name"
+        actor = uuid4()
+        preview = api.start_preview(body, actor)
+        assert preview["state"] == "queued"
+        api.preview_status(preview["id"], actor, "cancel")
+        assert len(visits) == (6 if change == "none" else 11)
 
 
 def test_field_catalog_observes_archive_only_history(context):
@@ -641,7 +982,7 @@ def test_field_catalog_observes_archive_only_history(context):
 
         def observed():
             session.rollback()
-            return (repository.catalog_preflight(source_id, limits.events),
+            return (repository.catalog_preflight(source_id, lambda: None),
                     sorted(repository.catalog_paths(source_id, limits, lambda: None)))
 
         hot = observed()
@@ -650,7 +991,15 @@ def test_field_catalog_observes_archive_only_history(context):
         assert observed() == hot
         assert archive.release_hot(source_id) == 3
         assert observed() == hot
-        assert repository.catalog_preflight(source_id, 2) == (3, 0)
+        assert repository.catalog_preflight(source_id, lambda: None) == 3
+        from app.services.implementations.aggregate_field_catalog import (
+            AggregateFieldCatalogService,
+        )
+        fields = AggregateFieldCatalogService(repository, SqlAlchemyUnitOfWork(session),
+                                              PackagedEcsCatalog.load(), FieldCatalogLimits(events=2))
+        with pytest.raises(DomainError) as rejected:
+            fields.read(source_id, None, 1, 0)
+        assert rejected.value.details == {"factor": "events"}
     finally:
         session.close()
 

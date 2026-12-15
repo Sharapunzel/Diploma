@@ -5,6 +5,10 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import Text, delete, func, select
+from test_event_time_pipeline import context, create, migrated, turns, write_event
+
 from app.aggregate_composition import build_aggregate_service
 from app.config import Settings
 from app.core.errors import DomainError
@@ -21,9 +25,6 @@ from app.models import (
     WorkingWindowPoint,
 )
 from app.repositories.sqlalchemy.detectors import SqlAlchemyDetectorRepository
-from fastapi.testclient import TestClient
-from sqlalchemy import Text, delete, func, select
-from test_event_time_pipeline import context, create, migrated, turns, write_event
 
 __all__ = ["context", "migrated"]
 
@@ -102,6 +103,9 @@ def test_http_rejects_unrepresentable_online_deadline_before_create(context):
         assert client.get("/api/v1/aggregates").status_code == 200
         assert client.get(f"/api/v1/aggregates/{ordinary.id}").status_code == 200
         body["schedule"]["boundary"] = "9999-12-31T23:45:00Z"
+        assert client.post("/api/v1/aggregates", json=body, headers=headers).status_code == 409
+        preview = {k: v for k, v in body.items() if k not in {"name", "rule_hash"}}
+        assert client.post("/api/v1/aggregates/preview", json=preview, headers=headers).status_code == 200
         accepted = client.post("/api/v1/aggregates", json=body, headers=headers)
         assert accepted.status_code == 201, accepted.text
         assert client.post("/api/v1/aggregates", json=body, headers=headers).json() == accepted.json()

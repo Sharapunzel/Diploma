@@ -68,7 +68,7 @@ it("updates draft thresholds without inventing a measured duration", () => {
     screen.getByText("Записей в окне:").parentElement?.textContent,
   ).toContain("0");
   view.rerender(<BudgetView duration="300" />);
-  expect(thresholds.getByText("30 с")).toBeTruthy();
+  expect(thresholds.getByText("240 с")).toBeTruthy();
   expect(thresholds.queryByText("4 с")).toBeNull();
 });
 
@@ -82,12 +82,12 @@ it("does not reuse a previous policy when an explicit draft duration is invalid"
   expect(
     thresholds.getByText("Укажите корректную длительность окна"),
   ).toBeTruthy();
-  expect(thresholds.queryByText("30 с")).toBeNull();
+  expect(thresholds.queryByText("240 с")).toBeNull();
   view.rerender(<BudgetView policy={executionPolicyFixture()} />);
-  expect(thresholds.getByText("30 с")).toBeTruthy();
+  expect(thresholds.getByText("240 с")).toBeTruthy();
   view.rerender(<BudgetView duration="5" policy={executionPolicyFixture()} />);
   expect(thresholds.getByText("4 с")).toBeTruthy();
-  expect(thresholds.queryByText("30 с")).toBeNull();
+  expect(thresholds.queryByText("240 с")).toBeNull();
 });
 
 it("labels a precommit measurement without presenting unknown ACK latency as zero", () => {
@@ -258,6 +258,48 @@ it("presents Russian resource bricks without rounding precise numbers or hiding 
   ]);
   expect(screen.queryByText("time_guarantee")).toBeNull();
   expect(screen.getByText(/не гарантия своевременного расчёта/)).toBeTruthy();
+});
+
+it("distinguishes partial entity absence from a completed empty window", () => {
+  const empty = previewFixture({
+    kind: "entity",
+    entity_field: "user.name",
+    features: [],
+    entity_total: 0,
+    selected_entity: null,
+  });
+  const view = render(<ResultView zone="UTC" result={empty} partial />);
+  expect(screen.getByText(/В обработанной части окна пока нет/)).toBeTruthy();
+  expect(screen.queryByText(/В этом окне нет/)).toBeNull();
+  view.rerender(
+    <ResultView zone="UTC" result={{ ...empty, entity_total: 1 }} partial />,
+  );
+  expect(screen.getByText(/Выберите значение сущности/)).toBeTruthy();
+  expect(screen.queryByText(/пока нет/)).toBeNull();
+  view.rerender(<ResultView zone="UTC" result={empty} />);
+  expect(
+    screen.getByText(/В этом окне нет пригодных значений группировки/),
+  ).toBeTruthy();
+  expect(screen.queryByText(/пока нет/)).toBeNull();
+});
+
+it("distinguishes process RSS, lifetime peak and missing readings", () => {
+  const view = render(<BudgetView execution={executionFixture()} />);
+  expect(screen.getByText(/RSS.*Нет данных/)).toBeTruthy();
+  view.rerender(
+    <BudgetView
+      execution={executionFixture({
+        processed_events: 0,
+        process_rss_bytes: 4096,
+        process_peak_bytes: 8192,
+        queue_seconds: 1.5,
+      })}
+    />,
+  );
+  expect(screen.getByText(/Обработано событий: 0/)).toBeTruthy();
+  expect(screen.getByText(/RSS.*4096 байт.*8192 байт/)).toBeTruthy();
+  expect(screen.getByText(/PostgreSQL в эти значения не входит/)).toBeTruthy();
+  expect(screen.getByText(/Время до запуска: 1.5 с/)).toBeTruthy();
 });
 
 it("does not invent zero-valued outputs for an old point with unavailable metadata", () => {

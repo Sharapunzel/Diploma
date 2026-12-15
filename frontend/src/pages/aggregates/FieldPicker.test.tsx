@@ -7,9 +7,10 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import type { AggregatesApi, FieldCatalog } from "../../app/api/aggregates";
-import { ApiError } from "../../app/api/client";
+import { AggregatesApi, type FieldCatalog } from "../../app/api/aggregates";
+import { ApiError, type ApiClient } from "../../app/api/client";
 import userEvent from "@testing-library/user-event";
+import { EntityFieldPicker } from "./EntityFieldPicker";
 import { FieldPicker } from "./RuleNodes";
 afterEach(cleanup);
 function selectKey(input: HTMLElement, key: "ArrowDown" | "Enter") {
@@ -189,4 +190,68 @@ it("retries a failed catalog locally without replacing the saved field", async (
   expect(screen.queryByRole("button", { name: "Повторить" })).toBeNull();
   expect(screen.getAllByText(/saved.field/).length).toBeGreaterThan(0);
   expect(change).not.toHaveBeenCalled();
+});
+
+it("cancels archive catalog continuation on source change without applying late fields", async () => {
+  const old = deferred(),
+    current = deferred();
+  const request = vi
+    .fn()
+    .mockRejectedValueOnce(new ApiError(503, "field_catalog_building"))
+    .mockReturnValueOnce(old.promise)
+    .mockReturnValueOnce(current.promise);
+  const api = new AggregatesApi({ request } as unknown as ApiClient);
+  const picker = (source: string) => (
+    <EntityFieldPicker
+      api={api}
+      source={source}
+      value=""
+      disabled={false}
+      onChange={vi.fn()}
+    />
+  );
+  const view = render(picker("first"));
+  await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+  view.rerender(picker("second"));
+  expect(request.mock.calls[1][1].signal.aborted).toBe(true);
+  await waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+  expect(request.mock.calls[2][0]).toContain("/second/");
+  await act(async () => current.resolve(page("network.bytes")));
+  await act(async () => old.resolve({ ...page("source.bytes"), total: 9 }));
+  await screen.findByText(/Найдено полей — 1/);
+  expect(screen.queryByText(/Найдено полей — 9/)).toBeNull();
+  view.unmount();
+  expect(request.mock.calls[2][1].signal.aborted).toBe(true);
+});
+
+it("clears previous entity choices during search and reports a failed update", async () => {
+  const update = deferred();
+  const api = {
+    fieldCatalog: vi
+      .fn()
+      .mockResolvedValueOnce(page("network.bytes"))
+      .mockReturnValueOnce(update.promise),
+  } as unknown as AggregatesApi;
+  render(
+    <EntityFieldPicker
+      api={api}
+      source="own"
+      value=""
+      disabled={false}
+      onChange={vi.fn()}
+    />,
+  );
+  await screen.findByText(/Найдено полей — 1/);
+  const picker = screen.getByRole("combobox");
+  expect(picker.hasAttribute("disabled")).toBe(false);
+  fireEvent.change(screen.getByLabelText("Поиск поля группировки"), {
+    target: { value: "host" },
+  });
+  await screen.findByText("Обновляем каталог полей…");
+  expect(picker.hasAttribute("disabled")).toBe(true);
+  await waitFor(() => expect(api.fieldCatalog).toHaveBeenCalledTimes(2));
+  update.reject(new ApiError(503, "field_catalog_timeout"));
+  await screen.findByText(/Каталог не получен за отведённое время/);
+  expect(picker.hasAttribute("disabled")).toBe(true);
+  expect(screen.queryByText(/Найдено полей/)).toBeNull();
 });

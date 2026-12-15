@@ -107,10 +107,12 @@ export function FeatureTable({
 export function ResultView({
   result,
   zone,
+  partial = false,
   showBudget = true,
 }: {
   result: Preview;
   zone: string;
+  partial?: boolean;
   showBudget?: boolean;
 }) {
   return (
@@ -235,7 +237,9 @@ export function ResultView({
             </>
           ) : result.entity_total === 0 ? (
             <p role="status">
-              В этом окне нет пригодных значений группировки и точек сущностей.
+              {partial
+                ? "В обработанной части окна пока нет пригодных значений группировки. Сущности могут появиться в следующих порциях."
+                : "В этом окне нет пригодных значений группировки и точек сущностей."}
             </p>
           ) : (
             <p role="status">

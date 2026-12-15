@@ -7,6 +7,7 @@ import {
   type CreateInput,
   type Operator,
   type Preview,
+  type PreviewStatus,
   type Validation,
   type ExecutionDiagnostics,
   previewExecutionFailure,
@@ -25,7 +26,12 @@ import {
 import { processIssues, validInstant } from "./processValidation";
 import { selectedWindow, suggestPreviewWindow } from "./time";
 
-type CreateIntent = { body: CreateInput; key: string; signature: string };
+type CreateIntent = {
+  body: CreateInput;
+  key: string;
+  signature: string;
+  context: string;
+};
 const createScopes = new WeakMap<
   object,
   { actor: string; intents: Map<string, CreateIntent> }
@@ -49,10 +55,15 @@ export class DraftStore {
   operators: Operator[] = [];
   validation: Validation | null = null;
   preview: Preview | null = null;
+  trial: PreviewStatus | null = null;
+  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   lastExecution: ExecutionDiagnostics | null = null;
   error: unknown = null;
   localError = "";
   success = "";
+  creationNotice = "";
+  private commandIssue: { action: string; error: ApiError } | null = null;
+  checkingCommand = false;
   dirty = false;
   autoCleanupEnabled = false;
   unknownCreate = false;
@@ -76,6 +87,8 @@ export class DraftStore {
         rule: observable.ref,
         validation: observable.ref,
         preview: observable.ref,
+        trial: observable.ref,
+        refreshTimer: false,
         lastExecution: observable.ref,
         retry: false,
         createIntents: false,
@@ -92,7 +105,6 @@ export class DraftStore {
     this.createIntents = scope.intents;
     const intent = scope.intents.get("create");
     if (!intent) return;
-    this.retry = intent;
     this.unknownCreate = true;
     this.copyState = this.copyId ? "ready" : "none";
     this.name = intent.body.name;
@@ -106,6 +118,9 @@ export class DraftStore {
     this.window = intent.body.window_start_utc;
     this.rule = clone(intent.body.aggregate_rule);
     this.text = printAggregate(this.rule, true);
+    // Compare the restored editable fields even before operator metadata
+    // loads. The consumed preview ID belongs only to the original request.
+    this.retry = { ...intent, context: this.context };
     this.dirty = true;
   }
   private saveCreateIntent(inFlight = false) {
@@ -177,13 +192,173 @@ export class DraftStore {
       !this.busy
     );
   }
+  get commandError() {
+    return this.commandIssue?.error ?? null;
+  }
+  get stopping() {
+    return this.trial?.error === "preview_stopping";
+  }
+  get partial() {
+    return !!this.preview && this.trial?.state !== "complete";
+  }
+  get activeTrial() {
+    return (
+      !!this.trial && ["running", "queued", "paused"].includes(this.trial.state)
+    );
+  }
+  private stopPolling() {
+    if (this.refreshTimer !== null) clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
+    this.lifecycle.cancel("trial-read");
+  }
+  private forgetTrial(cancel = true) {
+    this.stopPolling();
+    const id = this.trial?.id;
+    const cancelRequested =
+      this.commandIssue?.action === "cancel" || this.stopping;
+    this.commandIssue = null;
+    this.checkingCommand = false;
+    this.trial = null;
+    this.preview = null;
+    this.lastExecution = null;
+    this.entityOffset = 0;
+    this.selectedEntityKey = "";
+    if (
+      id &&
+      cancel &&
+      !cancelRequested &&
+      (id !== this.retry?.body.preview_id ||
+        (!this.unknownCreate && !this.lifecycle.isPending("create")))
+    )
+      void this.api.previewAction(id, "cancel").catch(() => undefined);
+  }
+  private acceptTrial(status: PreviewStatus) {
+    if (status.result && status.result.rule_hash !== this.validation?.rule_hash)
+      throw new ApiError(0, "invalid_response");
+    if (status.state === "discard") {
+      this.forgetTrial(false);
+      this.error = null;
+      this.success = "Проба отменена.";
+      return;
+    }
+    this.trial = status;
+    this.checkingCommand = false;
+    if (
+      this.stopping ||
+      status.state === "failed" ||
+      status.state === "complete" ||
+      (this.commandIssue?.action === "pause" && status.state === "paused") ||
+      (this.commandIssue?.action === "resume" && status.state !== "paused")
+    )
+      this.commandIssue = null;
+    this.preview = this.stopping ? null : status.result;
+    this.lastExecution = status.result?.execution ?? null;
+    this.success =
+      status.state === "complete" ? "Предварительный расчёт завершён." : "";
+    this.error =
+      status.state === "failed"
+        ? new ApiError(422, status.error ?? "preview_failed")
+        : null;
+    if (status.state === "queued" || status.state === "running")
+      this.refreshTimer = setTimeout(() => void this.readTrial(), 600);
+  }
+  async readTrial() {
+    this.stopPolling();
+    if (!this.trial || this.lifecycle.isPending("create")) return;
+    const id = this.trial.id;
+    const r = this.lifecycle.begin("trial-read");
+    try {
+      const status = await this.api.previewStatus(
+        id,
+        this.entityOffset,
+        this.selectedEntityKey,
+        r.signal,
+      );
+      if (r.current() && this.trial?.id === id) this.acceptTrial(status);
+    } catch (e) {
+      if (r.current())
+        runInAction(() => {
+          this.error = e;
+          this.preview = null;
+          this.lastExecution = null;
+          if (e instanceof ApiError && e.status === 404) {
+            if (this.stopping || this.commandIssue?.action === "cancel") {
+              this.error = null;
+              this.success = "Проба недоступна или отменена.";
+            }
+            this.forgetTrial(false);
+          } else
+            this.refreshTimer = setTimeout(() => void this.readTrial(), 3000);
+        });
+    }
+  }
+  async controlTrial(action: "pause" | "resume" | "cancel") {
+    if (!this.trial || this.busy || this.stopping || this.checkingCommand)
+      return;
+    this.stopPolling();
+    this.commandIssue = null;
+    this.error = null;
+    const id = this.trial.id;
+    return this.lifecycle.once("trial-command", async () => {
+      const r = this.lifecycle.begin("check");
+      try {
+        const state = await this.api.previewAction(id, action, r.signal);
+        if (!r.current() || this.trial?.id !== id) return;
+        if (action === "cancel")
+          runInAction(() => {
+            this.forgetTrial(false);
+            this.success = "Проба отменена.";
+          });
+        else if (this.entityOffset || this.selectedEntityKey)
+          await this.readTrial();
+        else this.acceptTrial(state);
+      } catch (e) {
+        if (r.current())
+          runInAction(() => {
+            if (
+              e instanceof ApiError &&
+              e.code === "preview_stopping" &&
+              this.trial
+            ) {
+              this.trial = {
+                ...this.trial,
+                state: "running",
+                result: null,
+                error: e.code,
+              };
+              this.error = null;
+            } else if (
+              e instanceof ApiError &&
+              e.code === "preview_command_not_saved"
+            ) {
+              this.commandIssue = { action, error: e };
+            } else if (
+              !(e instanceof ApiError) ||
+              !e.status ||
+              e.status >= 500 ||
+              e.code === "invalid_response"
+            ) {
+              this.checkingCommand = true;
+              this.commandIssue = {
+                action,
+                error: new ApiError(503, "preview_command_unknown"),
+              };
+            } else this.error = e;
+            this.preview = null;
+            this.refreshTimer = setTimeout(() => void this.readTrial(), 1000);
+          });
+      }
+    });
+  }
   invalidate() {
+    this.forgetTrial();
     this.dirty = true;
     this.validation = null;
     this.preview = null;
     this.lastExecution = null;
     this.error = null;
     this.success = "";
+    this.creationNotice = "";
     this.lifecycle.cancel("check");
   }
   setField(
@@ -201,7 +376,8 @@ export class DraftStore {
     if (!this.editable || this.lifecycle.isPending("create")) return;
     if (this[key] === value) return;
     if (key === "timeBasis" && value !== "event_time") return;
-    this.invalidate();
+    if (key !== "name") this.invalidate();
+    else this.dirty = true;
     this[key] = value;
     if (key === "source") this.entityField = "";
     if (key === "source" || key === "entityField") {
@@ -342,9 +518,8 @@ export class DraftStore {
   }
   async validate() {
     if (!this.editable || this.busy || this.invalidNodes.size) return;
+    this.forgetTrial();
     this.validation = null;
-    this.preview = null;
-    this.lastExecution = null;
     this.error = null;
     let body: AggregateInput;
     try {
@@ -372,7 +547,8 @@ export class DraftStore {
     });
   }
   async runPreview() {
-    if (!this.validation || this.busy) return;
+    if (!this.validation || this.busy || this.activeTrial) return;
+    this.forgetTrial();
     if (!validInstant(this.window)) {
       this.localError =
         "Выберите начало завершённого окна для предварительного расчёта.";
@@ -402,30 +578,18 @@ export class DraftStore {
         ? { entity_key: this.selectedEntityKey }
         : {}),
     };
-    const hash = this.validation.rule_hash;
     this.error = null;
     this.preview = null;
     this.lastExecution = null;
     return this.lifecycle.once("preview", async () => {
       const r = this.lifecycle.begin("check");
       try {
-        const result = await this.api.preview(
-          body,
-          r.signal,
-          50,
-          this.entityOffset,
-        );
-        if (
-          r.current() &&
-          this.context === context &&
-          result.rule_hash === hash
-        )
-          runInAction(() => {
-            this.preview = result;
-            this.lastExecution = result.execution;
-            this.success =
-              "Предварительный расчёт завершён. Данные не сохранены.";
-          });
+        const result = await this.api.startPreview(body, r.signal);
+        if (r.current() && this.context === context) this.acceptTrial(result);
+        else
+          void this.api
+            .previewAction(result.id, "cancel")
+            .catch(() => undefined);
       } catch (e) {
         if (r.current() && this.context === context)
           runInAction(() => {
@@ -438,12 +602,13 @@ export class DraftStore {
   selectEntity(key: string) {
     if (this.kind !== "entity" || this.busy) return;
     this.selectedEntityKey = key;
-    void this.runPreview();
+    if (this.preview) this.preview = { ...this.preview, selected_entity: null };
+    void this.readTrial();
   }
   selectEntityPage(offset: number) {
     if (this.kind !== "entity" || this.busy) return;
     this.entityOffset = offset;
-    void this.runPreview();
+    void this.readTrial();
   }
   private createBody(ruleHash: string): CreateInput {
     return {
@@ -452,6 +617,7 @@ export class DraftStore {
       window_start_utc: this.window,
       time_basis: "event_time",
       rule_hash: ruleHash,
+      ...(this.trial ? { preview_id: this.trial.id } : {}),
       auto_cleanup_enabled: this.autoCleanupEnabled,
     };
   }
@@ -462,12 +628,19 @@ export class DraftStore {
       this.unknownCreate && this.retry
         ? this.retry.body
         : this.createBody(this.validation!.rule_hash);
+    this.stopPolling();
     const signature = printAggregate(body);
     if (!this.unknownCreate && this.retry?.signature !== signature)
-      this.retry = { body: clone(body), signature, key: crypto.randomUUID() };
+      this.retry = {
+        body: clone(body),
+        signature,
+        context: this.context,
+        key: crypto.randomUUID(),
+      };
     const retry = this.retry!;
     const submittedContext = this.context;
     const submittedName = this.name;
+    this.creationNotice = "";
     this.error = null;
     return this.lifecycle.once("create", async () => {
       const r = this.lifecycle.begin("mutation");
@@ -477,23 +650,25 @@ export class DraftStore {
         if (!r.current()) return;
         runInAction(() => {
           // A replay can confirm an older intent after the user edited the draft.
-          const currentBody = (() => {
-            try {
-              return printAggregate(
-                this.createBody(
-                  this.validation?.rule_hash ?? retry.body.rule_hash,
-                ),
-              );
-            } catch {
-              return "";
-            }
-          })();
-          this.dirty = currentBody !== retry.signature;
+          this.dirty =
+            this.context !== retry.context ||
+            this.name !== retry.body.name ||
+            this.autoCleanupEnabled !==
+              (retry.body.auto_cleanup_enabled ?? false) ||
+            this.invalidNodes.size > 0;
           this.unknownCreate = false;
+          if (!this.dirty || this.trial?.id === retry.body.preview_id)
+            this.forgetTrial(this.trial?.id !== retry.body.preview_id);
+          else if (
+            this.trial &&
+            (this.checkingCommand ||
+              ["running", "queued"].includes(this.trial.state))
+          )
+            this.refreshTimer = setTimeout(() => void this.readTrial(), 600);
           this.retry = null;
           this.saveCreateIntent();
           if (this.dirty)
-            this.success = `Прежний запрос подтверждён: ${result.id}. Изменённый черновик сохранён на экране.`;
+            this.creationNotice = `Прежний запрос подтверждён: ${result.id}. Изменённый черновик сохранён на экране.`;
         });
         if (
           this.dirty ||
@@ -512,12 +687,18 @@ export class DraftStore {
               e.status >= 500 ||
               e.code === "invalid_response";
             this.saveCreateIntent();
+            if (
+              this.trial &&
+              (!this.unknownCreate || this.trial.id !== retry.body.preview_id)
+            )
+              this.refreshTimer = setTimeout(() => void this.readTrial(), 600);
           });
       }
     });
   }
   dispose() {
     this.saveCreateIntent(this.lifecycle.isPending("create"));
+    this.forgetTrial();
     this.lifecycle.dispose();
     this.copyError = null;
     this.copyState = "none";
@@ -527,6 +708,7 @@ export class DraftStore {
     this.window = "";
     this.error = null;
     this.success = "";
+    this.creationNotice = "";
     this.localError = "";
     this.unknownCreate = false;
     this.invalidNodes.clear();

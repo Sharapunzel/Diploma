@@ -26,6 +26,7 @@ from ....schemas.aggregates import (
     PointCard,
     PointPage,
     PreviewResult,
+    PreviewStatus,
     SourceFieldCatalogPage,
     ValidateRequest,
     ValidationResult,
@@ -63,10 +64,28 @@ def validate(body: ValidateRequest, service: Service, _: Write):
 
 
 @router.post("/preview", response_model=EntityPreviewResult | PreviewResult)
-def preview(body: AggregatePreviewRequest, service: Service, _: Write,
+def preview(body: AggregatePreviewRequest, service: Service, principal: Write,
             entity_limit: int = Query(50, ge=1, le=100),
             entity_offset: int = Query(0, ge=0, le=100000)):
-    return service.preview(body, entity_limit, entity_offset)
+    return service.preview(body, entity_limit, entity_offset, actor=principal[1].id)
+
+
+@router.post("/previews", response_model=PreviewStatus, status_code=202)
+def start_preview(body: AggregatePreviewRequest, service: Service, principal: Write):
+    return service.start_preview(body, principal[1].id)
+
+
+@router.get("/previews/{identity}", response_model=PreviewStatus)
+def preview_status(identity: UUID, service: Service, principal: Write,
+                   limit: int = Query(50, ge=1, le=100), offset: int = Query(0, ge=0),
+                   entity_key: str | None = Query(None, pattern=r"^[0-9a-f]{64}$")):
+    return service.preview_status(identity, principal[1].id, limit=limit, offset=offset, key=entity_key)
+
+
+@router.post("/previews/{identity}/{action}", response_model=PreviewStatus)
+def preview_command(identity: UUID, action: Literal["pause", "resume", "cancel"],
+                    service: Service, principal: Write):
+    return service.preview_status(identity, principal[1].id, action)
 
 
 @router.post("", response_model=AggregateCard, status_code=201)

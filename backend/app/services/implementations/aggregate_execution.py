@@ -1,13 +1,15 @@
 """Bounded fair aggregate turns with generation-fenced candidate commits."""
 
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 from time import monotonic
-from uuid import uuid5
+from uuid import UUID, uuid5
 
 from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError
 
+from ...adapters.aggregate_membership import membership_buffers
+from ...adapters.aggregate_metrics import process_metrics
 from ...aggregation.event_time import (
     EventTimeBudgetError,
     EventTimeRangeError,
@@ -15,7 +17,7 @@ from ...aggregation.event_time import (
     bounds,
     close_deadline,
 )
-from ...aggregation.rules import RuleError
+from ...aggregation.rules import AggregateRule, RuleError, compile_rule
 from ...aggregation.time_policy import (
     FINALIZATION_SECONDS,
     RecoveryTimeError,
@@ -27,6 +29,7 @@ from ...aggregation.worker_admission import FOREGROUND_BURST
 from ...core.errors import DomainError
 from ...db_deadline import DatabaseDeadlineExceeded, database_deadline
 from ...models import AggregateClosure, EntityAggregatePoint, WorkingWindowPoint
+from . import aggregate_runs as runs
 from .aggregate_attempts import (
     AggregateAttemptService,
     CommitResolutionError,
@@ -45,7 +48,8 @@ def execution_allowed(aggregate, schedule):
 
 
 class AggregateExecutionService:
-    def __init__(self, repository, uow, catalog, limits):
+    def __init__(self, repository, uow, catalog, limits, writer=None):
+        self.writer = writer
         self.repository, self.uow, self.catalog, self.limits = repository, uow, catalog, limits
         self.current_operation_budget = None
         self.current_execution_generation = None
@@ -140,8 +144,10 @@ class AggregateExecutionService:
         if metadata.state == "active" and metadata.execution_mode == "current" and not plan.active_cleanup_id:
             budget = self._budget(OperationBudget(execution_policy(plan.duration_seconds)["hard_budget_seconds"], started=started))
         attempts = AggregateAttemptService(self.repository, self.uow, self._locked)
+        if metadata.last_error in runs.STORAGE_ERRORS and not plan.active_cleanup_id and not plan.paused:
+            raise runs.blocked(metadata.last_error)
         preceding = self.repository.window_attempt(plan.id, budget)
-        if preceding is not None:
+        if preceding is not None and self.repository.run(preceding.attempt_id) is None:
             self.current_window = (preceding.schedule_id, preceding.window_index)
             self.repository.read_budget(budget.milliseconds())
             reference = self.repository.execution_now()
@@ -166,14 +172,22 @@ class AggregateExecutionService:
         if aggregate.execution_mode == "retired":
             self.uow.rollback()
             return {"state": "retired"}
+        if aggregate.last_error in runs.STORAGE_ERRORS and not schedule.paused:
+            raise runs.blocked(aggregate.last_error)
         active = self.repository.window_attempt(schedule.id, budget)
         if active is not None:
+            workspace = self.repository.run(active.attempt_id, lock=True)
+            if workspace and schedule.paused:
+                self.uow.rollback()
+                return {"state": "paused"}
             if not attempts.matches(aggregate, schedule, active, budget):
                 self.repository.revoke_window_attempt(schedule.id, budget)
                 self.uow.commit()
                 return {"state": "candidate_cancelled"}
             self.repository.read_budget(budget.milliseconds())
             reference = self.repository.execution_now()
+            if workspace:
+                return self._resume(attempt_context(active), workspace, reference, started)
             remaining = self._remaining(active, reference)
             active_row, active = active, attempt_context(active)
             # Map the persisted UTC deadline to this process's monotonic clock;
@@ -265,15 +279,38 @@ class AggregateExecutionService:
                 if attempt.origin == "initial_history":
                     cohort = self.repository.history_context(attempt.aggregate_id, attempt.cohort_key, budget)
                 self.uow.rollback()
-            candidate = AggregateSnapshotService(self.repository, self.uow, self.catalog, self.limits).build(
-                source, rule, attempt.start_utc, attempt.end_utc, duration, attempt.origin,
-                cohort, budget, **({"entity_field": entity_field} if entity_field else {}))
-            return self._publish(attempt, candidate, budget, started)
+            with membership_buffers() as buffers:
+                snapshots = AggregateSnapshotService(self.repository, self.uow, self.catalog,
+                                                     self.limits, buffers=buffers, page_limit=runs.FIRST_PAGE if self.writer else None)
+                try:
+                    candidate = snapshots.build(source, rule, attempt.start_utc, attempt.end_utc,
+                        duration, attempt.origin, cohort, budget, **({"entity_field": entity_field} if entity_field else {}))
+                except EventTimeBudgetError as error:
+                    if not self.writer or error.factor != "total_memory":
+                        raise
+                    candidate = None
+                if candidate is None:
+                    aggregate, schedule = self._locked(attempt.aggregate_id, budget)
+                    active = self.repository.window_attempt(schedule.id, budget)
+                    if (not active or active.attempt_id != attempt.attempt_id
+                            or not attempts.matches(aggregate, schedule, attempt, budget)):
+                        self.uow.rollback()
+                        return {"state": "candidate_cancelled"}
+                    now = self.repository.execution_now()
+                    workspace = runs.new_run(attempt.attempt_id, None, {}, now)
+                    workspace.elapsed = attempt.hard_budget_seconds - budget.remaining()
+                    self.repository.add_run(workspace)
+                    self.uow.commit()
+                    return {"state": "preparing", "work_available": True}
+                return self._publish(attempt, candidate, budget, started)
         except CommitResolutionError as error:
             raise error.original
         except (EventTimeBudgetError, DBAPIError, DatabaseDeadlineExceeded) as error:
             finalization = self._finalization()
             self.uow.rollback()
+            if failure := runs.storage_failure(error):
+                attempts.reject(attempt, finalization, storage_error=failure)
+                raise runs.blocked(failure) from error
             timed_out = (isinstance(error, DatabaseDeadlineExceeded)
                 or isinstance(getattr(error, "orig", None), DatabaseDeadlineExceeded)
                 or (getattr(error.orig, "sqlstate", None) in {"57014", "55P03"}
@@ -295,7 +332,9 @@ class AggregateExecutionService:
         except DomainError as error:
             finalization = self._finalization()
             self.uow.rollback()
-            if error.code == "source_unavailable":
+            if failure := runs.storage_failure(error):
+                attempts.reject(attempt, finalization, storage_error=failure)
+            elif error.code == "source_unavailable":
                 attempts.reject(attempt, finalization)
             elif error.code not in {"cleanup_in_progress", "aggregate_inactive", "aggregate_deleted", "aggregate_time_semantics_retired"}:
                 attempts.retryable(attempt, finalization)
@@ -304,6 +343,76 @@ class AggregateExecutionService:
             finalization = self._finalization()
             self.uow.rollback()
             attempts.retryable(attempt, finalization)
+            raise
+
+    def _resume(self, attempt, workspace, now, started):
+        attempts = AggregateAttemptService(self.repository, self.uow, self._locked)
+        self.current_window = (attempt.schedule_id, attempt.window_index)
+        if workspace.error in runs.STORAGE_ERRORS:
+            raise runs.blocked(workspace.error)
+        if not runs.available(workspace, now):
+            self.uow.rollback()
+            return {"state": "attempt_running"}
+        used = runs.elapsed(workspace, now)
+        if used >= attempt.hard_budget_seconds or attempt.state == "finalizing":
+            self.uow.rollback()
+            return attempts.resolve(attempt, expired=True, budget=self._finalization())
+        budget = self._budget(OperationBudget(attempt.hard_budget_seconds, started=started - used))
+        ticket = runs.claim(workspace, now)
+        attempt.owner = ticket.owner
+        self.uow.commit()
+        try:
+            aggregate = self.repository.get(attempt.aggregate_id)
+            source, field = aggregate.source_identity, aggregate.entity_field
+            rule = deepcopy(aggregate.rule)
+            duration = int((attempt.end_utc - attempt.start_utc).total_seconds())
+            cohort = (self.repository.history_context(attempt.aggregate_id, attempt.cohort_key, budget)
+                      if not ticket.proof and attempt.origin == "initial_history" else None)
+            self.uow.rollback()
+            if ticket.state == "complete":
+                if not ticket.proof or not ticket.result or ticket.position != ticket.prepared:
+                    raise ValueError("aggregate_incomplete")
+                candidate = {**ticket.proof, "values": runs.decode(ticket.result["values"]),
+                    "reference": datetime.fromisoformat(ticket.proof["reference"]), "manifest": (),
+                    "ticket": ticket, "compiled": compile_rule(AggregateRule.model_validate(rule),
+                                                                self.catalog, self.limits)}
+                return self._publish(attempt, candidate, budget, started)
+            service = runs.AggregateRunService(self.repository, self.uow, self.writer, self.catalog, self.limits)
+            with runs.watch_owner(self.writer, ticket, budget):
+                service.turn(ticket, source, rule, attempt.start_utc, attempt.end_utc,
+                             duration, attempt.origin, cohort, field, budget)
+            return {"state": "progress", "work_available": True}
+        except CommitResolutionError as error:
+            raise error.original
+        except Exception as error:
+            final = self._finalization()
+            self.uow.rollback()
+            self.repository.read_budget(final.milliseconds())
+            run = self.repository.run(ticket.id, lock=True)
+            if run is None or run.owner != ticket.owner:
+                self.uow.rollback()
+                if isinstance(error, DomainError) and error.code == "aggregate_turn_revoked":
+                    return {"state": "candidate_cancelled"}
+                # The last page may already be durable. Never replay it here.
+                raise
+            if (isinstance(error, (RuleError, ValidationError, EventTimeRangeError))
+                    or isinstance(error, DomainError) and error.code == "source_unavailable"
+                    or nontransient_database_error(error)):
+                self.uow.rollback()
+                attempts.reject(attempt, final)
+                raise
+            runs.release(run, self.repository.execution_now())
+            run.elapsed = max(run.elapsed, budget.seconds - budget.remaining())
+            run.error = getattr(error, "code", "aggregate_retry_required")
+            if failure := runs.storage_failure(error):
+                run.error = failure
+                self.uow.commit()
+                raise runs.blocked(failure) from error
+            self.uow.commit()
+            if budget.remaining() <= 0 and (isinstance(error, (DatabaseDeadlineExceeded, EventTimeBudgetError))
+                    or isinstance(getattr(error, "orig", None), DatabaseDeadlineExceeded)
+                    or getattr(getattr(error, "orig", None), "sqlstate", None) in {"57014", "55P03"}):
+                return attempts.resolve(attempt, expired=True, budget=final)
             raise
 
     def _publish(self, attempt, candidate, budget, started):
@@ -323,6 +432,12 @@ class AggregateExecutionService:
                 or not attempts.matches(aggregate, schedule, attempt, budget)):
             self.uow.rollback()
             return {"state": "candidate_cancelled"}
+        ticket = candidate.get("ticket")
+        if ticket:
+            workspace = runs.checked(self.repository, ticket, expected=ticket.position)
+            if workspace.state != "complete" or workspace.actor is not None or not workspace.result:
+                raise ValueError("aggregate_incomplete")
+            self.repository.limits(self.limits, False, budget)
         point_id = uuid5(attempt.schedule_id, "event-time-window:" + str(attempt.window_index))
         self.repository.read_budget(budget.milliseconds())
         now = self.repository.now()
@@ -341,6 +456,13 @@ class AggregateExecutionService:
         elapsed = max(0, attempt.hard_budget_seconds - budget.remaining())
         diagnostic = execution_diagnostics(attempt, attempt.started_at + timedelta(seconds=elapsed),
             elapsed, "computed", "before_commit", candidate["timings"])
+        diagnostic.update(process_metrics(candidate["metadata"]["membership_count"]))
+        if ticket:
+            runs.measure(workspace)
+            diagnostic.update(workspace.metrics)
+            measured = self.repository.execution_now()
+            diagnostic["measured_at"] = measured.isoformat()
+            diagnostic["execution_deadline_at"] = (measured + timedelta(seconds=budget.remaining())).isoformat()
         closure = AggregateClosure(origin_point_id=point_id, aggregate_id=attempt.aggregate_id,
             schedule_id=attempt.schedule_id, source_identity=aggregate.source_identity,
             window_index=attempt.window_index, start_utc=attempt.start_utc, end_utc=attempt.end_utc,
@@ -349,7 +471,28 @@ class AggregateExecutionService:
             payload_state="present", point_kind="entity_window" if aggregate.kind == "entity" else "working",
             calculation_status="computed", execution=diagnostic)
         self.repository.add_event_point(point, closure, candidate["manifest"], candidate["metadata"], budget)
-        if aggregate.kind == "entity":
+        if ticket:
+            if aggregate.kind == "entity":
+                groups = self.repository.groups(ticket.id, UUID(ticket.result["version"]))
+                count, batch = 0, []
+                for item in groups:
+                    count += 1
+                    decoded = runs.decode(item)
+                    batch.append(EntityAggregatePoint(id=uuid5(point_id, item["entity_key"]),
+                        closure_id=point_id, aggregate_id=aggregate.id, window_index=attempt.window_index,
+                        **{k: decoded[k] for k in ("entity_key", "value_type", "value_json", "event_count",
+                            "event_time_min", "event_time_max", "features")}))
+                    if len(batch) == 128:
+                        self.repository.add_entity_points(batch, point_id, (), budget)
+                        batch = []
+                if batch:
+                    self.repository.add_entity_points(batch, point_id, (), budget)
+                if count != ticket.result["entity_total"]:
+                    raise ValueError("entity_membership_mismatch")
+            self.repository.read_budget(budget.milliseconds())
+            self.repository.publish_members(point_id, ticket, candidate["compiled"], aggregate.entity_field)
+            workspace.state = "discard"
+        elif aggregate.kind == "entity":
             points = [EntityAggregatePoint(id=uuid5(point_id, item["entity_key"]),
                 closure_id=point_id, aggregate_id=aggregate.id, window_index=attempt.window_index,
                 entity_key=item["entity_key"], value_type=item["value_type"],
@@ -359,7 +502,7 @@ class AggregateExecutionService:
             self.repository.add_entity_points(points, point_id,
                 candidate["entity_membership"], budget)
         attempts.clear(schedule, attempt, budget)
-        aggregate.last_error, aggregate.last_error_at = None, attempt.started_at + timedelta(seconds=elapsed)
+        aggregate.last_error, aggregate.last_error_at = None, (measured if ticket else attempt.started_at + timedelta(seconds=elapsed))
         schedule.last_execution = diagnostic
         self.repository.read_budget(budget.milliseconds())
         budget.check()
@@ -371,7 +514,8 @@ class AggregateExecutionService:
             self.uow.rollback()
             try:
                 resolved = attempts.resolve(attempt, expired=budget.remaining() <= 0,
-                    reject_absent=nontransient_database_error(error), rollback_proven=True, budget=finalization)
+                    reject_absent=nontransient_database_error(error), rollback_proven=True, budget=finalization,
+                    storage_error=runs.storage_failure(error))
             except (DBAPIError, EventTimeBudgetError, DomainError, DatabaseDeadlineExceeded) as resolution_error:
                 raise CommitResolutionError(resolution_error) from error
             if resolved is not None:
@@ -382,7 +526,7 @@ class AggregateExecutionService:
         return {"state": "closed", "point_id": point_id, "origin": attempt.origin,
             "calculation_status": "computed", "execution": diagnostic,
             "timings": {**candidate["timings"], "save": commit_started - save_started,
-                "commit": committed - commit_started, "total": committed - started}}
+                "commit": committed - commit_started, "total": committed - (budget.started if ticket else started)}}
 
     def _scan(self, aggregate_id, source_id, schedule_id, generation, after):
         self.database_deadline_enabled = False

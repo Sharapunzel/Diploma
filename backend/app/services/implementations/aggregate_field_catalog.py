@@ -21,13 +21,27 @@ class AggregateFieldCatalogService:
         self.repository, self.uow, self.catalog, self.limits = repository, uow, catalog, limits
 
     def read(self, source_id, q, limit, offset):
-        deadline = time.monotonic() + self.limits.deadline_seconds
+        started = time.monotonic()
+        deadline = started + self.limits.deadline_seconds
+        # Keep each HTTP call below the proxy timeout. Only a completed
+        # physical page earns a new inactivity interval, never a retry/lock.
+        stop = started + 25
+        advanced = False
 
         def remaining_budget():
-            remaining = int((deadline - time.monotonic()) * 1000)
+            now = time.monotonic()
+            if now >= stop and advanced and now < deadline:
+                raise DomainError("field_catalog_building", "Продолжается построение каталога полей", 503)
+            remaining = int((min(deadline, stop) - now) * 1000)
             if remaining < 1:
                 raise DomainError("field_catalog_timeout", "Каталог полей не рассчитан за отведённое время", 503)
             return remaining
+
+        def progress():
+            nonlocal deadline, advanced
+            remaining_budget()
+            advanced = True
+            deadline = time.monotonic() + self.limits.deadline_seconds
 
         def before_read():
             self.repository.catalog_limits(remaining_budget(), self.limits.work_mem_mb)
@@ -44,20 +58,20 @@ class AggregateFieldCatalogService:
                     raise DomainError("own_source_required", "Каталог доступен только для собственного ECS-источника", 422)
                 normalizer_id = source.normalizer_id
                 before_read()
-                rows, size = self.repository.catalog_preflight(source_id, self.limits.events,
-                                                               before_read)
-                check_limit(rows, self.limits.events, "events")
-                check_limit(size, self.limits.json_bytes, "json_bytes")
+                rows = self.repository.catalog_preflight(source_id, before_read)
+                if self.limits.events is not None:
+                    check_limit(rows, self.limits.events, "events")
                 fields = {tuple(name.split(".")): field for name, field in self.catalog.fields.items()}
                 observed = set()
-                visited = 0
-                for path in self.repository.catalog_paths(source_id, self.limits, before_read):
-                    visited += 1
-                    check_limit(visited, self.limits.nodes, "nodes")
+                seen_paths = set()
+                for path in self.repository.catalog_paths(source_id, self.limits, before_read, progress):
+                    seen_paths.add(path)
+                    check_limit(len(seen_paths), self.limits.nodes, "nodes")
                     check_limit(len(path), self.limits.depth, "depth")
                     if path in fields:
                         observed.add(fields[path].name)
                         check_limit(len(observed), self.limits.paths, "paths")
+                visited = len(seen_paths)
                 predicted = {}
                 identity = None
                 if normalizer_id is not None:
@@ -68,7 +82,7 @@ class AggregateFieldCatalogService:
                     identity = {"id": str(metadata[0]), "version": metadata[1]}
                     # SQL JSONB text bounds transport, not the compiler's Python
                     # JSON size: PostgreSQL expands small floats to decimals.
-                    check_limit(size + metadata[2], self.limits.json_bytes, "json_bytes")
+                    check_limit(metadata[2], self.limits.json_bytes, "json_bytes")
                     before_read()
                     raw = self.repository.catalog_normalizer_rule(normalizer_id)
                     remaining_budget()
@@ -123,10 +137,12 @@ class AggregateFieldCatalogService:
                     "observation": {"scope": "all_retained_events", "complete": True, "rows": rows},
                     "normalizer": identity}
         except FieldCatalogBudgetError as error:
-            raise DomainError("field_catalog_budget_exceeded", "Полный каталог превышает бюджет; уменьшите объём сохранённых данных или сложность нормализатора", 422,
+            raise DomainError("field_catalog_budget_exceeded", "Превышено ограничение структуры каталога. Проверьте вложенность и размер отдельного документа.", 422,
                 {"factor": error.factor}) from None
         except DBAPIError as error:
             code = getattr(error.orig, "sqlstate", None)
+            if code == "57014" and advanced and time.monotonic() + .01 >= stop and deadline > stop:
+                raise DomainError("field_catalog_building", "Продолжается построение каталога полей", 503) from None
             if code in {"57014", "55P03"}:
                 raise DomainError("field_catalog_timeout", "Каталог полей не рассчитан за отведённое время", 503) from None
             raise

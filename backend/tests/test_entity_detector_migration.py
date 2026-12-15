@@ -63,7 +63,7 @@ def test_entity_detector_empty_cycle_and_durable_downgrade_guard(isolated_migrat
     assert rejected.returncode != 0
     assert "entity_detector_downgrade_requires_empty_history" in rejected.stderr
     with database.session_factory.begin() as session:
-        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "0050_entity_detectors"
+        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "0052_aggregate_runs"
         assert session.scalar(text("SELECT count(*) FROM logs.detector_entity_states "
             "WHERE detector_id=:id"), {"id": detector_id}) == 1
         session.execute(text("DELETE FROM logs.detector_entity_states WHERE detector_id=:id"),

@@ -4,12 +4,13 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from uuid import UUID, uuid4
 
 import pytest
-from event_time_fixtures import delete_aggregate
+from event_time_fixtures import delete_aggregate, source_workspaces
 from sqlalchemy import delete, func, select
 
 from app.aggregate_composition import build_aggregate_service
@@ -45,16 +46,22 @@ def migrated():
 
 @pytest.fixture
 def context():
+    with pipeline_context(cluster_identity="event-time-test") as owned:
+        yield owned
+
+
+@contextmanager
+def pipeline_context(*, cluster_identity):
     database = Database(os.environ["TEST_DATABASE_URL"])
     assert database.engine.url.database != "diploma_db"
     source_id, connection_id = uuid4(), uuid4()
     with database.session_factory.begin() as session:
-        session.add(KafkaConnection(id=connection_id, name=str(connection_id), bootstrap_servers=["kafka:9092"], cluster_identity="event-time-test"))
+        session.add(KafkaConnection(id=connection_id, name=str(connection_id), bootstrap_servers=["kafka:9092"], cluster_identity=cluster_identity))
         session.flush()
         session.add(Source(id=source_id, connection_id=connection_id, name=str(source_id), topic_name=str(source_id), is_enabled=True))
-    catalog = PackagedEcsCatalog.load()
     try:
-        yield database, catalog, source_id, connection_id
+        with source_workspaces(database, source_id):
+            yield database, PackagedEcsCatalog.load(), source_id, connection_id
     finally:
         with database.session_factory.begin() as session:
             aggregates = list(session.scalars(select(Aggregate).where(Aggregate.source_identity == source_id)))
@@ -102,6 +109,7 @@ def create(context, anchor, duration=300, *, auto_cleanup_enabled=False, where=N
         checked = api.validate(body)
         request = CreateAggregateRequest(**body.model_dump(), name="Event time", rule_hash=checked.rule_hash,
                                          auto_cleanup_enabled=auto_cleanup_enabled)
+        api.preview(body, actor=UUID(int=1))
         return api.create(request, UUID(int=1), str(uuid4())), request
 
 
@@ -160,6 +168,7 @@ def test_entity_preview_and_closed_group_points_share_typed_membership(context):
         assert selected.excluded_values.get("missing") == 1
         create_body = CreateAggregateRequest(**body.model_dump(), name="Entities",
             rule_hash=checked.rule_hash)
+        api.preview(body, actor=UUID(int=1))
         card = api.create(create_body, UUID(int=1), str(uuid4()))
     turns(context, card.id, 12)
     with database.session_factory() as session:
@@ -197,6 +206,7 @@ def test_entity_cleanup_counts_windows_and_clears_all_groups_together(context):
         alice = next(value.entity_key for value in preview.entities if value.value_json == '"alice"')
         bob = next(value.entity_key for value in preview.entities if value.value_json == '"bob"')
         charlie = entity_key(source_id, "user.name", "string", '"charlie"')
+        api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Cleanup groups",
             rule_hash=digest), UUID(int=1), str(uuid4()))
     turns(context, card.id, 20)
@@ -262,6 +272,7 @@ def test_entity_http_routes_filter_before_pagination_and_require_exact_key(conte
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)
         digest = api.validate(body).rule_hash
+        api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="HTTP entity",
             rule_hash=digest), UUID(int=1), str(uuid4()))
         with pytest.raises(DetectionError, match="detector_kind_mismatch"):
@@ -341,6 +352,7 @@ def test_entity_publish_failure_rolls_back_whole_group_set(context, monkeypatch)
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)
         digest = api.validate(body).rule_hash
+        api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Atomic groups",
             rule_hash=digest), UUID(int=1), str(uuid4()))
     with database.session_factory() as session:
@@ -390,6 +402,8 @@ def test_entity_scalar_types_and_two_aggregates_keep_distinct_points(context):
         assert preview_page.entity_total == 3
         assert len(preview_page.entities) == 1
         assert preview_page.entities[0].entity_key in keys
+        api.preview(body, actor=UUID(int=1))
+        api.preview(body, actor=UUID(int=1))
         cards = [api.create(CreateAggregateRequest(**body.model_dump(), name=name,
             rule_hash=digest), UUID(int=1), str(uuid4())) for name in ("First", "Second")]
     for card in cards:
@@ -424,6 +438,7 @@ def test_entity_long_values_close_without_btree_limit_or_truncation(context):
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)
         digest = api.validate(body).rule_hash
+        api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Long values",
             rule_hash=digest), UUID(int=1), str(uuid4()))
     turns(context, card.id, 12)
@@ -1215,3 +1230,49 @@ def test_automatic_history_growth_preserves_incompatible_custom_evaluation_time(
             assert current.reason.code == "evaluation_before_warmup"
     finally:
         lock.close()
+
+
+@pytest.mark.parametrize("factor", ["MAX_EVENTS", "MAX_SNAPSHOT_BYTES"])
+@pytest.mark.parametrize("entity", [False, True])
+def test_overlap_retains_its_own_input_limits(context, monkeypatch, factor, entity):
+    from app.aggregation.event_time import EventTimeBudgetError, OperationBudget
+    from app.aggregation.rules import AggregateRule, compile_rule
+    from app.repositories.sqlalchemy import aggregate_overlap
+
+    database, catalog, source_id, _ = context
+    start = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=5)
+    for i in range(2):
+        write_event(context, (start + timedelta(seconds=i)).isoformat(), offset=i,
+                    ecs={"user": {"name": "sample"}})
+    body = AggregatePreviewRequest(source_id=source_id,
+        kind="entity" if entity else "general", entity_field="user.name" if entity else None,
+        aggregate_rule={"features": [{"key": "n", "name": "Events", "op": "count"}]},
+        schedule={"boundary": start, "timezone": "UTC", "duration_seconds": 10},
+        window_start_utc=start, time_basis="event_time")
+    with database.session_factory() as session:
+        service = build_aggregate_service(session, catalog)
+        request = CreateAggregateRequest(**body.model_dump(), name="Warmup",
+                                         rule_hash=service.validate(body).rule_hash)
+        service.preview(body, actor=UUID(int=1))
+        card = service.create(request, UUID(int=1), str(uuid4()))
+    turns(context, card.id, 10)
+    write_event(context, start.isoformat(), offset=2, ecs={"user": {"name": "late"}})
+    assert aggregate_overlap.MAX_EVENTS == 100_000
+    assert aggregate_overlap.MAX_SNAPSHOT_BYTES == 64 * 1024**2
+    with database.session_factory() as session:
+        service = build_aggregate_service(session, catalog)
+        compiled = compile_rule(AggregateRule.model_validate(body.aggregate_rule), catalog,
+                                service.budget_limits)
+        args = (card.schedule_id, start, start + timedelta(seconds=10), [0], compiled)
+        if entity:
+            query = service.repository.entity_overlap_inputs
+            args += ("user.name",)
+        else:
+            query = service.repository.overlap_statistics
+        with service.uow.read_snapshot():
+            monkeypatch.setattr(aggregate_overlap, "MAX_EVENTS", 2)
+            query(*args, OperationBudget(10))
+            monkeypatch.setattr(aggregate_overlap, factor, 1)
+            with pytest.raises(EventTimeBudgetError) as error:
+                query(*args, OperationBudget(10))
+            assert error.value.factor == "overlap_input_bytes"

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { Button, Input, Pagination, Select } from "antd";
+import { Input, Pagination, Select } from "antd";
 import type { AggregatesApi, SourceField } from "../../app/api/aggregates";
+import { AggregateError } from "./AggregateError";
 import { FieldLabel } from "./AggregateHelp";
 import styles from "./Aggregates.module.css";
 
@@ -26,13 +27,14 @@ export function EntityFieldPicker({
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
+    setFields([]);
+    setTotal(0);
+    setError(null);
     if (!source) {
-      setFields([]);
-      setTotal(0);
+      setLoading(false);
       return () => controller.abort();
     }
     setLoading(true);
-    setError(null);
     const timer = setTimeout(() => {
       void api
         .fieldCatalog(source, query, offset, controller.signal, 50)
@@ -77,7 +79,7 @@ export function EntityFieldPicker({
         aria-label="Поле группировки сущностей"
         className={styles.fullWidth}
         value={value || undefined}
-        disabled={disabled || !source}
+        disabled={disabled || !source || loading || error !== null}
         loading={loading}
         placeholder="Выберите одиночное поле"
         onChange={onChange}
@@ -100,15 +102,18 @@ export function EntityFieldPicker({
         }
       />
       {error !== null && (
-        <div role="alert">
-          Каталог полей недоступен.{" "}
-          <Button onClick={() => setRetry((x) => x + 1)}>Повторить</Button>
-        </div>
+        <AggregateError error={error} onRetry={() => setRetry((x) => x + 1)} />
       )}
-      {!error && (
-        <p className={styles.notice}>
-          Поля: {total}; страница {offset / 50 + 1}. Показаны все найденные
-          значения, пригодность указана для каждого поля.
+      {source && !error && (
+        <p className={styles.notice} role="status">
+          {loading ? (
+            <>
+              <span>Обновляем каталог полей…</span> При первом открытии
+              проверяем всю историю источника.
+            </>
+          ) : (
+            `Найдено полей — ${total}. Страница ${offset / 50 + 1}.`
+          )}
         </p>
       )}
       {total > 50 && (

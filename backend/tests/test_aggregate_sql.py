@@ -42,6 +42,33 @@ def calculate(database, catalog, rule, events):
     return interpret_result(read_statistics(row, compiled), compiled)
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("values", [[], [None], [1, 1, 3, 5, None], [2**63 - 2, 2**63 - 1], ["bad", 1]])
+def test_disk_sorted_statistics_match_bounded_reference(database, catalog, values, grouped):
+    features = [{"key": op, "name": op, "op": op, "field": "network.bytes",
+                 **({"percentile": .75} if op == "percentile" else {})}
+                for op in ("median", "mode_count", "percentile", "mode_share", "distinct_count", "sum")]
+    compiled = compile_rule(AggregateRule.model_validate({"features": features}), catalog)
+    statements = [select(literal({"@timestamp": "2026-01-01T00:00:00Z",
+                                  "network": {"bytes": value}}, type_=JSONB).label("ecs_data"),
+                         literal(group, type_=JSONB).label("entity_value"))
+                  for group in ("first", "second") for value in (values or [None])]
+    base = union_all(*statements).subquery()
+    if not values:
+        base = select(base).where(false()).subquery()
+    outcomes = []
+    with database.connect() as connection:
+        for spilling in (False, True):
+            stmt = aggregate_statement(base, compiled, group_column="entity_value" if grouped else None,
+                                       spilling=spilling)
+            if spilling:
+                assert "array_agg(" not in str(stmt.compile(dialect=database.dialect))
+            outcomes.append({r.get("entity_value_json"): interpret_result(
+                read_statistics(r, compiled, spilling=spilling), compiled)
+                for r in connection.execute(stmt).mappings()})
+    assert outcomes[1] == outcomes[0]
+
+
 def test_authentication_scalar_array_distinct_and_ratio(database, catalog):
     rule = {"where": {"op": "has_any", "field": "event.category", "value": ["authentication"]},
             "features": [

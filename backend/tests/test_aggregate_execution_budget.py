@@ -6,6 +6,11 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4, uuid5
 
 import pytest
+from sqlalchemy import func, null, select
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from test_aggregate_execution_priority import add_card, service
+from test_event_time_pipeline import context, migrated, write_event
+
 from app.aggregation.event_time import EventTimeBudgetError, OperationBudget
 from app.aggregation.time_policy import execution_diagnostics
 from app.core.errors import DomainError
@@ -18,10 +23,6 @@ from app.models import (
 )
 from app.schemas.aggregates import AggregatePreviewRequest
 from app.services.implementations.aggregate_snapshot import AggregateSnapshotService
-from sqlalchemy import func, null, select
-from sqlalchemy.exc import DBAPIError, IntegrityError
-from test_aggregate_execution_priority import add_card, service
-from test_event_time_pipeline import context, migrated, write_event
 
 __all__ = ["context", "migrated"]
 
@@ -77,7 +78,7 @@ def assert_terminal(context, case, index=2, status="uncomputed"):
             for field in ("event_count", "features", "event_time_min", "event_time_max", "snapshot_reference_at",
                     "snapshot_metadata", "completeness", "completeness_reason", "evidence_refs"):
                 assert getattr(point, field) is None
-            assert point.execution.hard_budget_seconds == 30
+            assert point.execution.hard_budget_seconds == 240
             for model in (AggregateSnapshot, AggregateMembership):
                 assert api.repository.session.scalar(select(func.count()).select_from(model).where(
                     model.closure_id == point.id)) == 0
@@ -93,7 +94,7 @@ def test_hard_timeout_rolls_back_partial_candidate_closes_once_and_next_window_c
         if phase == "snapshot":
             def exceed(*args, **kwargs):
                 candidate = original(*args, **kwargs)
-                clock[0] += 30.01
+                clock[0] += 240.01
                 args[-1].check()
                 return candidate
             monkeypatch.setattr(AggregateSnapshotService, "build", exceed)
@@ -102,7 +103,7 @@ def test_hard_timeout_rolls_back_partial_candidate_closes_once_and_next_window_c
             def exceed(point, closure, members, metadata, budget):
                 add(point, closure, members, metadata, budget)
                 if closure.calculation_status == "computed":
-                    clock[0] += 30.01
+                    clock[0] += 240.01
                     budget.check()
             api.repository.add_event_point = exceed
         result = api.advance(case.card.id)
@@ -125,7 +126,7 @@ def test_restart_expired_attempt_preserves_identity_deadline_and_never_rebuilds(
     with context[0].session_factory() as session:
         before = session.get(AggregateWindowAttempt, case.card.schedule_id)
         identity, deadline = before.attempt_id, before.deadline_at
-    clock[0] += 31
+    clock[0] += 241
     with timed_service(context, case, clock) as api:
         assert api.advance(case.card.id)["calculation_status"] == "uncomputed"
     point = assert_terminal(context, case)
@@ -194,7 +195,7 @@ def test_confirmed_pause_revokes_expired_candidate_without_terminal_or_cursor_ch
         original(*args, **kwargs)
         with service(context, case) as command:
             command.aggregate_command(case.card.id, UUID(int=1), "budget-pause", "pause")
-        clock[0] += 31
+        clock[0] += 241
         args[-1].check()
     monkeypatch.setattr(AggregateSnapshotService, "build", pause_then_expire)
     with timed_service(context, case, clock) as api:
@@ -214,7 +215,7 @@ def test_lost_ack_after_successful_commit_past_deadline_remains_computed(context
             calls.append(1)
             original()
             if len(calls) == 2:
-                clock[0] += 31
+                clock[0] += 241
                 raise RuntimeError("commit acknowledgement lost")
         api.uow.commit = lost_ack
         assert api.advance(case.card.id)["calculation_status"] == "computed"
@@ -235,7 +236,7 @@ def test_known_resource_cap_is_not_reclassified_as_timeout_after_restart(context
         assert session.get(AggregateWindowAttempt, case.card.schedule_id) is None
         assert session.scalar(select(AggregateClosure).where(AggregateClosure.schedule_id == case.card.schedule_id,
             AggregateClosure.window_index == 2)) is None
-    clock[0] += 31
+    clock[0] += 241
     monkeypatch.setattr(AggregateSnapshotService, "build", original)
     with timed_service(context, case, clock) as api:
         assert api.advance(case.card.id)["calculation_status"] == "computed"
@@ -320,7 +321,7 @@ def test_known_source_error_does_not_become_timeout_on_later_retry(context, monk
     assert error.value.code == "source_unavailable"
     with context[0].session_factory() as session:
         assert session.get(AggregateWindowAttempt, case.card.schedule_id) is None
-    clock[0] += 31
+    clock[0] += 241
     monkeypatch.setattr(AggregateSnapshotService, "build", original)
     with timed_service(context, case, clock) as api:
         assert api.advance(case.card.id)["calculation_status"] == "computed"
@@ -333,7 +334,7 @@ def test_finalization_lost_ack_is_resolved_with_same_service_budget(context, mon
     original_build = AggregateSnapshotService.build
     def exceed(*args, **kwargs):
         original_build(*args, **kwargs)
-        clock[0] += 30.01
+        clock[0] += 240.01
         args[-1].check()
     monkeypatch.setattr(AggregateSnapshotService, "build", exceed)
     with timed_service(context, case, clock) as api:
@@ -366,7 +367,7 @@ def test_crash_without_rollback_proof_waits_then_finalizes_without_new_rr(contex
     monkeypatch.setattr(AggregateSnapshotService, "build", lambda *_args, **_kwargs: pytest.fail("no rollback proof"))
     with timed_service(context, case, clock) as api:
         assert api.advance(case.card.id)["state"] == "attempt_running"
-    clock[0] += 30.01
+    clock[0] += 240.01
     with timed_service(context, case, clock) as api:
         result = api.advance(case.card.id)
         assert result["calculation_status"] == "uncomputed"
@@ -408,7 +409,7 @@ def test_expired_finalization_budget_yields_without_a_second_allowance(context, 
     original_build = AggregateSnapshotService.build
     def exceed(*args, **kwargs):
         original_build(*args, **kwargs)
-        clock[0] += 30.01
+        clock[0] += 240.01
         args[-1].check()
     monkeypatch.setattr(AggregateSnapshotService, "build", exceed)
     with timed_service(context, case, clock) as api:
@@ -449,7 +450,7 @@ def test_lifecycle_revokes_attempt_before_expiry_without_terminal_or_cursor(cont
             else:
                 api.aggregate_command(case.card.id, UUID(int=1), "revoke-" + action, action,
                     0 if action == "cleanup" else None)
-        clock[0] += 30.01
+        clock[0] += 240.01
         args[-1].check()
     monkeypatch.setattr(AggregateSnapshotService, "build", revoked)
     with timed_service(context, case, clock) as api:
@@ -498,7 +499,7 @@ def test_manual_cleanup_deletes_numeric_payload_only_and_preserves_terminal_diag
     original = AggregateSnapshotService.build
     def exceed(*args, **kwargs):
         original(*args, **kwargs)
-        clock[0] += 30.01
+        clock[0] += 240.01
         args[-1].check()
     monkeypatch.setattr(AggregateSnapshotService, "build", exceed)
     with timed_service(context, case, clock) as api:
@@ -535,9 +536,9 @@ def test_uncomputed_storage_rejects_sql_null_reason_or_execution(context, model,
     start = case.anchor + timedelta(seconds=2 * case.duration)
     end = start + timedelta(seconds=case.duration)
     attempt = SimpleNamespace(attempt_id=uuid4(), origin="online", window_index=2,
-        start_utc=start, end_utc=end, started_at=now-timedelta(seconds=31),
-        deadline_at=now-timedelta(seconds=1), hard_budget_seconds=30)
-    diagnostic = execution_diagnostics(attempt, now, 31, "uncomputed", "finalization")
+        start_utc=start, end_utc=end, started_at=now-timedelta(seconds=241),
+        deadline_at=now-timedelta(seconds=1), hard_budget_seconds=240)
+    diagnostic = execution_diagnostics(attempt, now, 241, "uncomputed", "finalization")
     identity = uuid5(case.card.schedule_id, "event-time-window:2")
     if model is AggregateClosure:
         values = {"origin_point_id": identity, "aggregate_id": case.card.id, "schedule_id": case.card.schedule_id,
@@ -557,3 +558,64 @@ def test_uncomputed_storage_rejects_sql_null_reason_or_execution(context, model,
             session.execute(model.__table__.insert().values(**{**values, field: null()}))
         assert error.value.orig.diag.constraint_name.endswith(constraint)
         session.rollback()
+
+
+def test_pre_upgrade_reservation_keeps_its_original_deadline(context, monkeypatch):
+    case = budget_case(context)
+    clock = controlled_budget(monkeypatch)
+    with monkeypatch.context() as legacy:
+        legacy.setattr("app.services.implementations.aggregate_execution.execution_policy",
+                       lambda _: {"hard_budget_seconds": 30})
+
+        def crash(*args, **kwargs):
+            raise SystemExit("legacy attempt reserved")
+
+        legacy.setattr(AggregateSnapshotService, "build", crash)
+        with timed_service(context, case, clock) as api, pytest.raises(SystemExit):
+            api.advance(case.card.id)
+    clock[0] += 2
+    with timed_service(context, case, clock) as api:
+        active = api.card(case.card.id).current_attempt
+        assert active.state == "running" and active.elapsed_seconds == 2 and active.window_index == 2
+    clock[0] += 29
+    with timed_service(context, case, clock) as api:
+        assert api.advance(case.card.id)["calculation_status"] == "uncomputed"
+        point = api.point_at(case.card.id, 2)
+        assert point.execution.policy_version == "window_execution_v1"
+        assert point.execution.hard_budget_seconds == 30
+        assert api.card(case.card.id).execution_policy.hard_budget_seconds == 240
+        assert api.card(case.card.id).current_attempt is None
+        assert api.repository.schedule(case.card.schedule_id).next_index == 3
+
+
+@pytest.mark.parametrize("sqlstate", ["53100", "53400"])
+def test_short_disk_failure_does_not_expire_or_advance(context, monkeypatch, sqlstate):
+    from sqlalchemy import text
+
+    case = budget_case(context)
+    clock = controlled_budget(monkeypatch)
+    with timed_service(context, case, clock) as api, monkeypatch.context() as patch:
+        def reject(*args, **kwargs):
+            api.repository.session.execute(text(
+                "DO $$ BEGIN RAISE EXCEPTION 'synthetic quota' USING ERRCODE = '53100'; END $$"
+                if sqlstate == "53100" else
+                "DO $$ BEGIN RAISE EXCEPTION 'synthetic quota' USING ERRCODE = '53400'; END $$"))
+        patch.setattr(AggregateSnapshotService, "build", reject)
+        with pytest.raises(DomainError) as failure:
+            api.advance(case.card.id)
+        assert failure.value.code == "aggregate_disk_unavailable"
+        api.record_worker_error(case.card.id, failure.value.code)
+    clock[0] += 241
+    with timed_service(context, case, clock) as api:
+        assert case.card.id not in api.due()
+        with pytest.raises(DomainError) as blocked:
+            api.advance(case.card.id)
+        assert blocked.value.code == "aggregate_disk_unavailable"
+        assert api.card(case.card.id).last_error == blocked.value.code
+        assert api.repository.schedule(case.card.schedule_id).next_index == 2
+        assert not api.repository.closure_at(case.card.schedule_id, 2)
+        for action in ("pause", "unpause"):
+            api.aggregate_command(case.card.id, UUID(int=1), uuid4().hex, action)
+        assert case.card.id in api.due()
+        assert api.advance(case.card.id)["calculation_status"] == "computed"
+    assert assert_terminal(context, case, status="computed").event_count == 1

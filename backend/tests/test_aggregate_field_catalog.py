@@ -100,6 +100,133 @@ def assign(database, source_id, rule=None):
     return identity
 
 
+def test_large_catalog_transport_boundaries(database, catalog, source, capsys, monkeypatch):
+    targets = ["user.name", "user.id", "user.domain", "user.full_name",
+               "event.action", "event.code", "event.dataset"]
+    rule = {"format_version": 1, "variants": [
+        {"key": f"v{i}", "priority": i, "when": {"kind": "contains", "value": str(i)},
+         "blocks": [{"key": f"b{n}", "kind": "map_ecs", "target": name,
+                     "source": {"literal": ""}, "required": False}
+                    for n, name in enumerate(targets)]} for i in range(16)]}
+    remaining = MAX_RULE_BYTES - len(json.dumps(rule).encode())
+    for variant in rule["variants"]:
+        for block in variant["blocks"]:
+            block["source"]["literal"] = "x" * min(remaining, 2000)
+            remaining -= len(block["source"]["literal"])
+    compile_rule(rule, catalog)
+    normalizer = assign(database, source, rule)
+    document = {"message": "a" * 65400}
+    write_events(database, source, [document] * 1024)
+    for extra in (False, True):
+        if extra:
+            write_events(database, source, [document] * 3 + [{"host": {"name": "rare"}}])
+        with database.session_factory() as session:
+            size = session.scalar(select(func.sum(func.octet_length(ParsedLog.ecs_data.cast(Text))))
+                                  .where(ParsedLog.source_identity == source))
+            stored, sql = session.execute(select(Normalizer.rule, func.octet_length(Normalizer.rule.cast(Text)))
+                                          .where(Normalizer.id == normalizer)).one()
+        utf8 = len(json.dumps(stored, ensure_ascii=False, allow_nan=False).encode())
+        with capsys.disabled():
+            print(f"ECS={size} rule={utf8} SQL={sql} total={size + sql}")
+        assert utf8 == MAX_RULE_BYTES
+        assert (size > 64 * 1024 ** 2) == extra
+        assert size + sql > 64 * 1024 ** 2
+        result = read(database, catalog, source)
+        assert result["observation"]["rows"] == (1028 if extra else 1024)
+        assert result["observation"]["complete"]
+        assert {item["name"] for item in result["items"]} >= set(targets) | {"message"}
+        with monkeypatch.context() as patch:
+            from app.repositories.sqlalchemy.aggregate_field_catalog import (
+                SqlAlchemyFieldCatalogQueries,
+            )
+
+            patch.setattr(SqlAlchemyFieldCatalogQueries, "_discover_paths",
+                          lambda *_a, **_kw: pytest.fail("search re-parsed unchanged history"))
+            assert read(database, catalog, source, q="host.name")["total"] == int(extra)
+    with catalog_client(database, catalog) as owner:
+        response = owner.client.get(f"/api/v1/aggregates/sources/{source}/field-catalog",
+                                    params={"q": "host.name", "limit": 1})
+        assert response.status_code == 200
+        assert response.json()["items"][0]["name"] == "host.name"
+    app = create_app(Settings(environment="test", database_url=os.environ["TEST_DATABASE_URL"]),
+                     database=database, ecs_catalog=catalog, start_consumers=False)
+
+    def dependency(session=Depends(get_session)):
+        return service(session, catalog)
+
+    app.dependency_overrides[get_aggregate_service] = dependency
+    with catalog_client(database, catalog, app, write=True) as owner:
+        csrf = owner.client.get("/api/v1/auth/session").json()["csrf_token"]
+        for kind in ("general", "entity"):
+            body = aggregate_cases.request(source, duration=300).model_dump(mode="json")
+            if kind == "entity":
+                body.update(kind=kind, entity_field="host.name")
+            headers = {"X-CSRF-Token": csrf, "Idempotency-Key": str(uuid4())}
+            validation = {k: body[k] for k in ("source_id", "aggregate_rule", "schedule", "kind", "entity_field")}
+            checked = owner.client.post("/api/v1/aggregates/validate", json=validation, headers=headers)
+            assert checked.status_code == 200, checked.text
+            result = owner.client.post("/api/v1/aggregates/preview", json=body, headers=headers)
+            assert result.status_code == 200, result.text
+            body.update(name="Catalog test", rule_hash=checked.json()["rule_hash"])
+            created = owner.client.post("/api/v1/aggregates", json=body, headers=headers)
+            assert created.status_code == 201, created.text
+            assert created.json()["kind"] == kind
+            assert created.json()["entity_field"] == body["entity_field"]
+
+
+def test_growing_catalog_reuses_ranges_after_leaf_eviction(database, catalog, source, monkeypatch):
+    from app.repositories.sqlalchemy import aggregate_field_catalog as queries
+
+    monkeypatch.setattr(queries, "_BLOCKS_PER_PAGE", 1)
+    monkeypatch.setattr(queries, "_PAGES_PER_SUMMARY", 2)
+    monkeypatch.setattr(queries, "_PAGE_CAPACITY", 1)
+    discover = queries.SqlAlchemyFieldCatalogQueries._discover_paths
+    loads = []
+
+    def track(self, *args, **kwargs):
+        loads.append(kwargs["page"])
+        return discover(self, *args, **kwargs)
+
+    monkeypatch.setattr(queries.SqlAlchemyFieldCatalogQueries, "_discover_paths", track)
+    write_events(database, source, [{"message": "regular"}] * 200)
+    assert read(database, catalog, source, q="message")["total"] == 1
+    assert len(set(loads)) > 2
+    loads.clear()
+    rare = write_events(database, source, [{"host": {"name": "rare"}}])[0]
+    assert read(database, catalog, source, q="host.name")["total"] == 1
+    assert 0 < len(loads) <= 2
+    loads.clear()
+    with database.session_factory.begin() as session:
+        event = session.get(ParsedLog, rare)
+        event.ecs_data = {"user": {"id": "changed"}}
+    assert read(database, catalog, source, q="host.name")["total"] == 0
+    assert read(database, catalog, source, q="user.id")["total"] == 1
+    assert len(loads) <= 4
+
+
+def test_catalog_cache_invalidates_only_changed_pages(database, catalog, source, monkeypatch):
+    from app.repositories.sqlalchemy import aggregate_field_catalog as queries
+
+    monkeypatch.setattr(queries, "_BLOCKS_PER_PAGE", 1)
+    write_events(database, source, [{"message": "regular"}] * 100)
+    rare = write_events(database, source, [{"host": {"name": "rare"}}])[0]
+    loads = []
+    discover = queries.SqlAlchemyFieldCatalogQueries._discover_paths
+
+    def track(self, *args, **kwargs):
+        loads.append(kwargs["page"])
+        return discover(self, *args, **kwargs)
+
+    monkeypatch.setattr(queries.SqlAlchemyFieldCatalogQueries, "_discover_paths", track)
+    assert read(database, catalog, source, q="host.name")["total"] == 1
+    assert len(set(loads)) > 1
+    loads.clear()
+    with database.session_factory.begin() as session:
+        session.execute(delete(ParsedLog).where(ParsedLog.id == rare))
+    assert read(database, catalog, source, q="host.name")["total"] == 0
+    assert len(loads) <= 1
+
+
 def read(database, catalog, source_id, limits=None, **kwargs):
     with database.session_factory() as session:
         api = service(session, catalog)
@@ -111,14 +238,14 @@ def read(database, catalog, source_id, limits=None, **kwargs):
 
 
 @contextmanager
-def catalog_client(database, catalog, app=None):
-    """Own exactly one read-only role/user and all sessions created for it."""
+def catalog_client(database, catalog, app=None, *, write=False):
+    """Own exactly one test role/user and all sessions created for it."""
     role, user = uuid4(), uuid4()
     username = user.hex
     try:
         with database.session_factory.begin() as session:
             priority = session.scalar(select(func.max(Role.priority))) + 1
-            session.add(Role(id=role, name=str(role), priority=priority, permissions=["aggregates.read"]))
+            session.add(Role(id=role, name=str(role), priority=priority, permissions=["aggregates.read", "aggregates.write"] if write else ["aggregates.read"]))
             session.flush()
             session.add(User(id=user, username=username, display_name=username, role_id=role,
                 password_hash=hash_password("synthetic-password")))
@@ -427,7 +554,7 @@ def test_normalizer_node_budget_bounds_sibling_enumeration(catalog, kind, observ
     normalizer_id = uuid4()
     repository = SimpleNamespace(catalog_limits=lambda *args: None, now=lambda: datetime.now(UTC),
         source=lambda _: SimpleNamespace(source_type="kafka", normalizer_id=normalizer_id),
-        catalog_preflight=lambda *args: (observed_nodes, 0),
+        catalog_preflight=lambda *args: observed_nodes,
         catalog_paths=lambda *args: iter([()] * observed_nodes),
         catalog_normalizer_size=lambda _: (normalizer_id, 1, MAX_RULE_BYTES),
         catalog_normalizer_rule=lambda _: raw)
@@ -583,3 +710,34 @@ def test_http_permissions_legacy_catalogs_and_opt_in_metadata(database, catalog,
                     assert client.get(route, params=params).status_code == 422
             csrf = client.get("/api/v1/auth/session").json()["csrf_token"]
             assert client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": csrf}).status_code == 200
+
+
+def test_catalog_extends_only_on_confirmed_page_and_bounds_entire_request(database, catalog, source, monkeypatch):
+    from app.repositories.sqlalchemy import aggregate_field_catalog as queries
+    from app.services.implementations import aggregate_field_catalog as scenario
+
+    clock = [0.0]
+    monkeypatch.setattr(scenario, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(queries, "_BLOCKS_PER_PAGE", 1)
+    original = queries.SqlAlchemyFieldCatalogQueries._discover_paths
+
+    def advance(*args, **kwargs):
+        paths = original(*args, **kwargs)
+        clock[0] += 6
+        return paths
+
+    monkeypatch.setattr(queries.SqlAlchemyFieldCatalogQueries, "_discover_paths", advance)
+    write_events(database, source, [{"message": "row"}] * 200 + [{"host": {"name": "last"}}])
+    wait = []
+    for _ in range(4):
+        try:
+            page = read(database, catalog, source, q="host.name")
+            break
+        except DomainError as pending:
+            assert pending.code == "field_catalog_building"
+            wait.append(clock[0])
+    else:
+        pytest.fail("No full catalog after bounded continuations")
+    assert wait and clock[0] > 25
+    assert page["observation"]["rows"] == 201 and page["observation"]["complete"]
+    assert page["items"][0]["name"] == "host.name"

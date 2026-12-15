@@ -112,6 +112,22 @@ function measuredApi(preview: ReturnType<typeof vi.fn>) {
       budget: { execution_policy: executionPolicyFixture() },
     }),
     preview,
+    startPreview: async (body: unknown, signal: AbortSignal) => ({
+      id: "trial",
+      state: "complete",
+      result: await preview(body, signal, 50, 0),
+    }),
+    previewStatus: async (
+      id: string,
+      offset: number,
+      key: string,
+      signal: AbortSignal,
+    ) => ({
+      id,
+      state: "complete",
+      result: await preview({ entity_key: key }, signal, 50, offset),
+    }),
+    previewAction: vi.fn().mockResolvedValue({ state: "discard" }),
   } as unknown as AggregatesApi;
 }
 it.each([false, true])(
@@ -347,10 +363,259 @@ it("offers the first completed window while preserving the exact original bounda
   store.dispose();
 });
 
+it.each(["confirm", "cancel", "uncertain resume", "uncertain cancel"])(
+  "keeps the edited trial independent of creation A on %s",
+  async (action) => {
+    vi.useFakeTimers();
+    const a = previewFixture(),
+      b = previewFixture({ rule_hash: "b".repeat(64) });
+    const api = {
+      ...measuredApi(vi.fn()),
+      validate: vi
+        .fn()
+        .mockResolvedValueOnce({ rule_hash: a.rule_hash })
+        .mockResolvedValueOnce({ rule_hash: b.rule_hash }),
+      startPreview: vi
+        .fn()
+        .mockResolvedValueOnce({ id: "A", state: "complete", result: a })
+        .mockResolvedValueOnce({ id: "B", state: "queued", result: null }),
+      previewStatus: vi
+        .fn()
+        .mockResolvedValue({ id: "B", state: "complete", result: b }),
+      create: vi
+        .fn()
+        .mockRejectedValueOnce(new ApiError(503, "unknown"))
+        .mockResolvedValue(aggregateFixture()),
+    } as unknown as AggregatesApi;
+    const store = draft(api);
+    try {
+      await store.validate();
+      await store.runPreview();
+      await store.create();
+      expect(store.unknownCreate).toBe(true);
+      store.setField("duration", "600");
+      await store.validate();
+      await store.runPreview();
+      expect(store.trial?.id).toBe("B");
+      expect(api.previewAction).not.toHaveBeenCalled();
+      const command =
+        action === "uncertain resume"
+          ? "resume"
+          : action === "uncertain cancel"
+            ? "cancel"
+            : null;
+      const paused = {
+        id: "B",
+        state: "paused" as const,
+        processed_events: 1,
+        total_events: 2,
+        result: b,
+        error: null,
+      };
+      if (command) {
+        vi.mocked(api.previewAction)
+          .mockResolvedValueOnce(paused)
+          .mockRejectedValueOnce(new ApiError(503, "preview_command_unknown"));
+        vi.mocked(api.previewStatus).mockResolvedValue(paused);
+        await store.controlTrial("pause");
+        expect(store.trial?.state).toBe("paused");
+        await store.controlTrial(command);
+        expect(store.checkingCommand).toBe(true);
+        expect(api.previewStatus).not.toHaveBeenCalled();
+      }
+      if (action === "cancel") {
+        store.setField("duration", "900");
+        expect(api.previewAction).toHaveBeenCalledExactlyOnceWith(
+          "B",
+          "cancel",
+        );
+      }
+      expect(await store.create()).toBeUndefined();
+      const calls = vi.mocked(api.create).mock.calls;
+      expect(calls[0][0].preview_id).toBe("A");
+      expect(calls[1].slice(0, 2)).toEqual(calls[0].slice(0, 2));
+      expect(store.dirty).toBe(true);
+      expect(store.unknownCreate).toBe(false);
+      await vi.advanceTimersByTimeAsync(command ? 30000 : 1500);
+      expect(api.startPreview).toHaveBeenCalledTimes(2);
+      if (command) {
+        expect(api.previewStatus).toHaveBeenCalledExactlyOnceWith(
+          "B",
+          0,
+          "",
+          expect.any(AbortSignal),
+        );
+        expect(store.trial?.state).toBe("paused");
+        expect(store.checkingCommand).toBe(false);
+        expect(store.stopping).toBe(false);
+        expect(store.busy).toBe(false);
+        expect(store.commandError?.code).toBe("preview_command_unknown");
+        expect(store.creationNotice).toContain(aggregateFixture().id);
+        expect(store.preview).toBe(b);
+        expect(
+          vi
+            .mocked(api.previewAction)
+            .mock.calls.map(([id, action]) => [id, action]),
+        ).toEqual([
+          ["B", "pause"],
+          ["B", command],
+        ]);
+        expect(api.create).toHaveBeenCalledTimes(2);
+      } else if (action === "confirm") {
+        expect(store.creationNotice).toContain(aggregateFixture().id);
+        expect(store.success).toContain("Предварительный расчёт завершён");
+        expect(store.duration).toBe("600");
+        expect(api.previewStatus).toHaveBeenCalledExactlyOnceWith(
+          "B",
+          0,
+          "",
+          expect.any(AbortSignal),
+        );
+        expect(store.preview).toBe(b);
+        expect(store.canCreate).toBe(true);
+      } else {
+        expect(api.previewStatus).not.toHaveBeenCalled();
+        expect(store.trial).toBeNull();
+      }
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["pause", "cancel"] as const)(
+  "retains a rejected %s through polling until a manual retry",
+  async (action) => {
+    vi.useFakeTimers();
+    const result = previewFixture();
+    const queued = { id: "A", state: "queued", result };
+    const api = {
+      ...measuredApi(vi.fn()),
+      startPreview: vi.fn().mockResolvedValue(queued),
+      previewStatus: vi.fn().mockResolvedValue(queued),
+      previewAction: vi
+        .fn()
+        .mockRejectedValueOnce(new ApiError(409, "preview_command_not_saved"))
+        .mockResolvedValue({
+          ...queued,
+          state: action === "pause" ? "paused" : "discard",
+        }),
+    } as unknown as AggregatesApi;
+    const store = draft(api);
+    try {
+      await store.validate();
+      await store.runPreview();
+      await store.controlTrial(action);
+      expect(store.stopping).toBe(false);
+      expect(store.checkingCommand).toBe(false);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(api.previewStatus).toHaveBeenCalledTimes(2);
+      expect(store.trial?.state).toBe("queued");
+      expect(store.commandError?.code).toBe("preview_command_not_saved");
+      expect(api.previewAction).toHaveBeenCalledTimes(1);
+      await store.controlTrial(action);
+      expect(api.previewAction).toHaveBeenCalledTimes(2);
+      expect(store.commandError).toBeNull();
+      if (action === "pause") expect(store.trial?.state).toBe("paused");
+      else expect(store.trial).toBeNull();
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["pause", "cancel"] as const)(
+  "resolves an uncertain %s only by reading its status",
+  async (action) => {
+    vi.useFakeTimers();
+    const queued = { id: "A", state: "queued", result: previewFixture() };
+    const api = {
+      ...measuredApi(vi.fn()),
+      startPreview: vi.fn().mockResolvedValue(queued),
+      previewAction: vi
+        .fn()
+        .mockRejectedValue(new ApiError(503, "preview_command_unknown")),
+      previewStatus: vi
+        .fn()
+        .mockResolvedValueOnce(queued)
+        .mockResolvedValue({
+          ...queued,
+          state: action === "pause" ? "paused" : "discard",
+        }),
+    } as unknown as AggregatesApi;
+    const store = draft(api);
+    try {
+      await store.validate();
+      await store.runPreview();
+      await store.controlTrial(action);
+      expect(store.checkingCommand).toBe(true);
+      await store.controlTrial(action);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(store.checkingCommand).toBe(false);
+      expect(store.commandError?.code).toBe("preview_command_unknown");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(store.commandError).toBeNull();
+      expect(api.previewStatus).toHaveBeenCalledTimes(2);
+      expect(api.previewAction).toHaveBeenCalledTimes(1);
+    } finally {
+      store.dispose();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("awaits the actual pause and resumes polling after preview_stopping", async () => {
+  vi.useFakeTimers();
+  const result = previewFixture();
+  const api = {
+    ...measuredApi(vi.fn()),
+    startPreview: vi
+      .fn()
+      .mockResolvedValue({ id: "A", state: "running", result }),
+    previewAction: vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError(409, "preview_stopping"))
+      .mockResolvedValue({ state: "discard" }),
+    previewStatus: vi
+      .fn()
+      .mockResolvedValueOnce({
+        id: "A",
+        state: "running",
+        error: "preview_stopping",
+        result: null,
+      })
+      .mockResolvedValueOnce({ id: "A", state: "paused", result }),
+  } as unknown as AggregatesApi;
+  const store = draft(api);
+  try {
+    await store.validate();
+    await store.runPreview();
+    await store.controlTrial("pause");
+    expect(store.stopping).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(store.canCreate).toBe(false);
+    expect(store.stopping).toBe(true);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(store.trial?.state).toBe("paused");
+    expect(store.canCreate).toBe(true);
+    expect(api.previewAction).toHaveBeenCalledTimes(1);
+  } finally {
+    store.dispose();
+    vi.useRealTimers();
+  }
+});
+
 it("replays an unknown request with its exact body/key while the edited process is invalid", async () => {
   const api = {
     validate: vi.fn().mockResolvedValue({ rule_hash: "hash" } as Validation),
-    preview: vi.fn().mockResolvedValue({ rule_hash: "hash" } as Preview),
+    startPreview: vi.fn().mockResolvedValue({
+      id: "trial",
+      state: "complete",
+      result: { rule_hash: "hash" } as Preview,
+    }),
+    previewAction: vi.fn().mockResolvedValue({ state: "discard" }),
     create: vi
       .fn()
       .mockRejectedValueOnce(new ApiError(503, "http_error"))
@@ -388,38 +653,56 @@ it("replays an unknown request with its exact body/key while the edited process 
   store.dispose();
 });
 
-it("restores only the unresolved create intent for the same actor after navigation", async () => {
-  const api = {
-    validate: vi.fn().mockResolvedValue({ rule_hash: "hash" } as Validation),
-    preview: vi.fn().mockResolvedValue({ rule_hash: "hash" } as Preview),
-    create: vi
-      .fn()
-      .mockRejectedValueOnce(new ApiError(503, "http_error"))
-      .mockResolvedValue({ id: "saved" } as Aggregate),
-  } as unknown as AggregatesApi;
-  const owner = {};
-  const first = draft(api);
-  first.bindScope(owner, "actor-one");
-  await first.validate();
-  await first.runPreview();
-  await first.create();
-  const [body, key] = vi.mocked(api.create).mock.calls[0];
-  first.dispose();
-  const returned = new DraftStore(api);
-  returned.bindScope(owner, "actor-one");
-  expect(returned.unknownCreate).toBe(true);
-  expect(returned.canCreate).toBe(true);
-  await returned.create();
-  expect(printAggregate(vi.mocked(api.create).mock.calls[1][0])).toBe(
-    printAggregate(body),
-  );
-  expect(vi.mocked(api.create).mock.calls[1][1]).toBe(key);
-  returned.dispose();
-  const actor = new DraftStore(api);
-  actor.bindScope(owner, "actor-two");
-  expect(actor.unknownCreate).toBe(false);
-  actor.dispose();
-});
+it.each([false, true])(
+  "restores only the unresolved create intent after navigation, edited=%s",
+  async (edited) => {
+    const api = {
+      validate: vi.fn().mockResolvedValue({ rule_hash: "hash" } as Validation),
+      startPreview: vi.fn().mockResolvedValue({
+        id: "trial",
+        state: "complete",
+        result: { rule_hash: "hash" } as Preview,
+      }),
+      previewAction: vi.fn().mockResolvedValue({ state: "discard" }),
+      create: vi
+        .fn()
+        .mockRejectedValueOnce(new ApiError(503, "http_error"))
+        .mockResolvedValue({ id: "saved" } as Aggregate),
+    } as unknown as AggregatesApi;
+    const owner = {};
+    const first = draft(api);
+    first.bindScope(owner, "actor-one");
+    await first.validate();
+    await first.runPreview();
+    await first.create();
+    const [body, key] = vi.mocked(api.create).mock.calls[0];
+    first.dispose();
+    const returned = new DraftStore(api);
+    returned.bindScope(owner, "actor-one");
+    expect(returned.unknownCreate).toBe(true);
+    expect(returned.canCreate).toBe(true);
+    expect(returned.trial).toBeNull();
+    if (edited) returned.setField("name", "Исправленное имя");
+    const saved = await returned.create();
+    expect(returned.dirty).toBe(edited);
+    expect(saved?.id).toBe(edited ? undefined : "saved");
+    if (edited) expect(returned.name).toBe("Исправленное имя");
+    else expect(returned.success).toBe("");
+    expect(returned.trial).toBeNull();
+    expect(api.startPreview).toHaveBeenCalledTimes(1);
+    expect(api.previewAction).not.toHaveBeenCalled();
+    expect(body.preview_id).toBe("trial");
+    expect(printAggregate(vi.mocked(api.create).mock.calls[1][0])).toBe(
+      printAggregate(body),
+    );
+    expect(vi.mocked(api.create).mock.calls[1][1]).toBe(key);
+    returned.dispose();
+    const actor = new DraftStore(api);
+    actor.bindScope(owner, "actor-two");
+    expect(actor.unknownCreate).toBe(false);
+    actor.dispose();
+  },
+);
 
 it("does not bypass unknown creation from copy A by opening new or copy B", async () => {
   const api = {
@@ -466,4 +749,74 @@ it("does not bypass unknown creation from copy A by opening new or copy B", asyn
   changed.bindScope(owner, "actor-two");
   expect(changed.unknownCreate).toBe(false);
   changed.dispose();
+});
+
+it("keeps creation available while a partial preview refreshes and ignores late replies", async () => {
+  const result = previewFixture();
+  const partial = {
+    id: "owned",
+    state: "running",
+    processed_events: 2,
+    total_events: 3,
+    result,
+  };
+  let reply!: (status: typeof partial) => void;
+  const api = {
+    ...measuredApi(vi.fn()),
+    startPreview: vi
+      .fn()
+      .mockResolvedValue({ ...partial, result: null, processed_events: 0 }),
+    previewStatus: vi
+      .fn()
+      .mockResolvedValueOnce(partial)
+      .mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            reply = resolve;
+          }),
+      ),
+    previewAction: vi.fn().mockResolvedValue({ ...partial, state: "paused" }),
+    create: vi.fn().mockResolvedValue(aggregateFixture()),
+  } as unknown as AggregatesApi;
+  const store = draft(api);
+  await store.validate();
+  await store.runPreview();
+  expect(store.canCreate).toBe(false);
+  await store.readTrial();
+  expect(store.partial).toBe(true);
+  const pending = store.readTrial();
+  expect(store.canCreate).toBe(true);
+  await store.controlTrial("pause");
+  reply({ ...partial, state: "complete" });
+  await pending;
+  expect(store.trial?.state).toBe("paused");
+  expect(store.canCreate).toBe(true);
+  await store.create();
+  expect(api.create).toHaveBeenCalledWith(
+    expect.objectContaining({ preview_id: "owned" }),
+    expect.any(String),
+    expect.any(AbortSignal),
+  );
+  expect(api.startPreview).toHaveBeenCalledTimes(1);
+  expect(store.canCreate).toBe(false);
+  store.dispose();
+});
+
+it("cancels the owned trial on changed settings and cannot restore a stale result", async () => {
+  const api = {
+    ...measuredApi(vi.fn()),
+    startPreview: vi.fn().mockResolvedValue({
+      id: "old",
+      state: "queued",
+      result: previewFixture(),
+    }),
+  } as unknown as AggregatesApi;
+  const store = draft(api);
+  await store.validate();
+  await store.runPreview();
+  expect(store.canCreate).toBe(true);
+  store.setField("duration", "240");
+  expect(api.previewAction).toHaveBeenCalledWith("old", "cancel");
+  expect(store.canCreate).toBe(false);
+  store.dispose();
 });

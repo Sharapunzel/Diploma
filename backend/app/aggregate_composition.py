@@ -1,6 +1,7 @@
 """Shared server composition for HTTP and background aggregate scenarios."""
 
 import os
+from contextlib import contextmanager
 
 from sqlalchemy.orm import Session
 
@@ -37,8 +38,16 @@ def build_aggregate_service(session: Session, catalog: EcsCatalog) -> AggregateS
     except ArchiveFileError:
         files = None
     archive = EventArchiveServiceImpl(SqlAlchemyEventArchiveRepository(session), files)
+
+    bind = session.get_bind()
+
+    @contextmanager
+    def writer():
+        with Session(bind, expire_on_commit=False) as independent:
+            yield SqlAlchemyAggregateRepository(independent), SqlAlchemyUnitOfWork(independent)
+
     return AggregateService(SqlAlchemyAggregateRepository(session, archive),
         SqlAlchemyWorkingWindowRepository(session), SqlAlchemyCoverageEvidenceRepository(session),
         CaptureGuard(SqlAlchemyCaptureStateRepository(session), PostgreSQLReplicationSlotAdapter(session)),
         SqlAlchemyUnitOfWork(session), catalog, limits,
-        detectors=SqlAlchemyDetectorRepository(session))
+        detectors=SqlAlchemyDetectorRepository(session), writer=writer)

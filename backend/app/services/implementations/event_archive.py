@@ -84,13 +84,18 @@ class EventArchiveServiceImpl:
         self.release_cursor: UUID | None = None
         self.index_cursor: UUID | None = None
 
-    def _files(self) -> ArchiveFileStorage:
+    def _files(self, unavailable="archive_root_unavailable") -> ArchiveFileStorage:
         if self.files is None:
-            raise DomainError("archive_root_unavailable", "Archive storage is unavailable", 503)
+            raise DomainError(unavailable, "Archive storage is unavailable", 503)
         return self.files
 
     def generation(self, source_identity: UUID) -> int:
         return self.repository.generation(source_identity)
+
+    def aggregate_generation(self, source_identity: UUID) -> int:
+        # Even a catalog cache hit needs a configured archive for this source.
+        self._files("archive_unavailable")
+        return self.generation(source_identity)
 
     def coordinates_ready(self, source_identity: UUID) -> bool:
         return not self.repository.incomplete_coordinates(source_identity)
@@ -368,24 +373,47 @@ class EventArchiveServiceImpl:
     def aggregate_records(self, source_identity: UUID, start: datetime | None,
                           end: datetime | None, *, snapshot_boundary: datetime,
                           include_invalid: bool = False, budget=None) -> list[dict]:
-        """Verify archive frames in bounded reads and retain only aggregate columns."""
+        # Legacy consumers (including overlap warmup) retain their selection cap.
+        result = []
+        projected_bytes = 0
+        for page in self.aggregate_pages(source_identity, start, end,
+                snapshot_boundary=snapshot_boundary, include_invalid=include_invalid, budget=budget):
+            for projected in page:
+                projected_bytes += len(json.dumps(projected, separators=(",", ":"),
+                                                  ensure_ascii=False).encode("utf-8"))
+                if projected_bytes > MAX_MEMORY_BYTES // 2:
+                    raise DomainError("archive_query_budget_exceeded",
+                                      "Aggregate archive selection is too broad", 503)
+                result.append(projected)
+        return result
+
+    def aggregate_pages(self, source_identity, start, end, *, snapshot_boundary,
+                        include_invalid=False, budget=None, after_event=None):
+        """One verified frame at a time. Active event locators have a unique event_id."""
         try:
             with self.repository.read_lock(source_identity):
-                return self._aggregate_records_locked(source_identity, start, end,
+                yield from self._aggregate_records_locked(source_identity, start, end,
                     snapshot_boundary=snapshot_boundary, include_invalid=include_invalid,
-                    budget=budget)
+                    budget=budget, after_event=after_event)
         except RuntimeError as error:
             if str(error) == "archive_busy":
                 raise DomainError("archive_busy", "Archive is busy", 503) from error
             raise
 
     def _aggregate_records_locked(self, source_identity, start, end, *,
-                                  snapshot_boundary, include_invalid, budget):
+                                  snapshot_boundary, include_invalid, budget, after_event):
         files = None
         after = None
-        result = []
-        seen: set[UUID] = set()
-        projected_bytes = 0
+
+        if after_event is not None:
+            # Seek directly to the checkpoint frame. Reverify that one frame,
+            # including any records after the cursor in the same frame.
+            location = self.repository.locator(source_identity, after_event)
+            if location is None:
+                raise DomainError("archive_corrupt", "Archive checkpoint is missing", 503)
+            event, _, _ = location
+            after = event.part_id, event.frame_ordinal - 1
+
         chunk_bytes = 0
         chunk_frames = 0
         chunk_started = time.monotonic()
@@ -400,7 +428,7 @@ class EventArchiveServiceImpl:
             if not page:
                 break
             if files is None:
-                files = self._files()
+                files = self._files("archive_unavailable")
             for part, frame in page:
                 if budget is not None:
                     budget.check()
@@ -428,13 +456,18 @@ class EventArchiveServiceImpl:
                 active_ids = self.repository.active_ids(part.id, frame.ordinal)
                 if not active_ids.issubset({UUID(row["id"]) for row in records}):
                     raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
+                result = []
                 for record in records:
                     identity = UUID(record["id"])
-                    if identity not in active_ids or identity in seen:
+                    if identity not in active_ids:
                         continue
                     if UUID(record["source_identity"]) != source_identity:
                         raise DomainError("archive_corrupt", "Archive data is inconsistent", 503)
-                    seen.add(identity)
+                    active_ids.remove(identity)
+                    if after_event is not None:
+                        if identity == after_event:
+                            after_event = None
+                        continue
                     timestamp = datetime.fromisoformat(record["event_time"]) if record["event_time"] else None
                     if ((timestamp is None and not include_invalid)
                             or (timestamp is not None and start is not None and timestamp < start)
@@ -443,16 +476,14 @@ class EventArchiveServiceImpl:
                         continue
                     projected = {field: record[field] for field in fields}
                     projected["event_time"] = record["event_time"]
-                    projected_bytes += len(json.dumps(projected, separators=(",", ":"),
-                                                      ensure_ascii=False).encode("utf-8"))
-                    if projected_bytes > MAX_MEMORY_BYTES // 2:
-                        raise DomainError("archive_query_budget_exceeded",
-                                          "Aggregate archive selection is too broad", 503)
                     result.append(projected)
+                if after_event is not None:
+                    raise DomainError("archive_corrupt", "Archive checkpoint is inconsistent", 503)
+                if result:
+                    yield result
                 after = part.id, frame.ordinal
             if len(page) < 256:
                 break
-        return result
 
     def get(self, source_identity: UUID, event_id: UUID):
         try:

@@ -61,6 +61,7 @@ def add_card(context, case, phase):
         window_start_utc=case.anchor, time_basis="event_time")
     with service(context, case) as api:
         checked = api.validate(body)
+        api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Deadline priority",
             rule_hash=checked.rule_hash), UUID(int=1), str(uuid4()))
         assert card.online_start_index == 2
@@ -104,6 +105,7 @@ def history_case(context, *, populated=True):
         window_start_utc=anchor, time_basis="event_time")
     with service(context, case) as api:
         checked = api.validate(body)
+        api.preview(body, actor=UUID(int=1))
         case.card = api.create(CreateAggregateRequest(**body.model_dump(), name="Historical burst",
             rule_hash=checked.rule_hash), UUID(int=1), str(uuid4()))
     assert case.card.online_start_index == history_windows

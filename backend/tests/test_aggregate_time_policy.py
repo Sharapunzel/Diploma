@@ -23,9 +23,10 @@ from app.schemas.aggregates import PointCard
 from app.services.implementations.aggregates import AggregateService
 
 
-@pytest.mark.parametrize("duration,seconds", [(1,.8),(3,2.4),(5,4),(6,4.8),(7,5.6),(14,11.2),(19,15.2),(20,16),(37,29.6),(38,30),(100,30),(300,30),(604800,30)])
+@pytest.mark.parametrize("duration,seconds", [(1,.8),(3,2.4),(5,4),(6,4.8),(7,5.6),(14,11.2),(19,15.2),(20,16),(37,29.6),(38,30.4),(100,80),(300,240),
+    (2249,1799.2),(2250,1800),(7200,1800),(7201,1800.25),(345599,86399.75),(345600,86400),(604800,86400)])
 def test_window_policy_preserves_fractional_duration_budget(duration, seconds):
-    assert execution_policy(duration) == {"policy_version": "window_execution_v1",
+    assert execution_policy(duration) == {"policy_version": "window_execution_v2",
         "soft_latency_seconds": 5, "hard_budget_seconds": seconds}
 
 

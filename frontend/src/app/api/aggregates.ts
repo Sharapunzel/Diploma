@@ -1,3 +1,4 @@
+import { activeWindowBudget } from "../../shared/aggregateTime";
 import { ApiClient, ApiError } from "./client";
 import {
   object,
@@ -38,7 +39,7 @@ export type TimeBasis =
 export type SemanticBasis = "event_time" | "availability_v1";
 export type ExecutionMode = "current" | "retired";
 export type ExecutionPolicy = {
-  policy_version: "window_execution_v1";
+  policy_version: "window_execution_v1" | "window_execution_v2";
   soft_latency_seconds: Json;
   hard_budget_seconds: Json;
 };
@@ -53,14 +54,30 @@ export type ExecutionDiagnostics = ExecutionPolicy & {
   started_at: string;
   execution_deadline_at: string;
   measured_at: string;
-  measured_through: "before_commit" | "preview_complete" | "finalization";
+  measured_through:
+    | "before_commit"
+    | "preview_complete"
+    | "preview_partial"
+    | "finalization";
   elapsed_seconds: Json;
   queue_seconds: Json;
+  processed_events?: Json;
+  process_rss_bytes?: Json;
+  process_peak_bytes?: Json;
   online_latency_seconds: Json;
   soft_latency_exceeded: boolean | null;
   timings: JsonObject;
 };
+export type PreviewStatus = {
+  id: string;
+  state: "queued" | "running" | "paused" | "complete" | "failed" | "discard";
+  processed_events: number;
+  total_events: number | null;
+  error: string | null;
+  result: Preview | null;
+};
 export type CreateInput = PreviewInput & {
+  preview_id?: string;
   name: string;
   rule_hash: string;
   auto_cleanup_enabled?: boolean;
@@ -191,6 +208,26 @@ export type Aggregate = {
   auto_cleanup: AutoCleanup;
   execution_policy: ExecutionPolicy;
   last_execution: ExecutionDiagnostics | null;
+  current_attempt?: {
+    phase?:
+      | "preparing"
+      | "calculating"
+      | "waiting"
+      | "paused"
+      | "publishing"
+      | "stalled"
+      | null;
+    processed_events?: Json;
+    total_events?: Json;
+    queue_seconds?: Json;
+    process_rss_bytes?: Json;
+    process_peak_bytes?: Json;
+    state: "running" | "retryable" | "finalizing";
+    origin: "online" | "initial_history";
+    started_at: string;
+    elapsed_seconds: Json;
+    window_index: Json;
+  } | null;
 };
 export type AutoCleanup = {
   policy_version: "model_history_v1" | null;
@@ -437,15 +474,19 @@ function seconds(value: unknown, nullable = false): boolean {
 function executionPolicy(value: unknown, duration?: number) {
   const v = record(value);
   if (
-    v.policy_version !== "window_execution_v1" ||
+    (v.policy_version !== "window_execution_v1" &&
+      v.policy_version !== "window_execution_v2") ||
     !numeric(v.soft_latency_seconds) ||
     Number(exactNumeric(v.soft_latency_seconds)) !== 5 ||
     !seconds(v.hard_budget_seconds) ||
     Number(exactNumeric(v.hard_budget_seconds)) <= 0 ||
-    Number(exactNumeric(v.hard_budget_seconds)) > 30 ||
+    Number(exactNumeric(v.hard_budget_seconds)) >
+      (v.policy_version === "window_execution_v1" ? 30 : 86400) ||
     (duration !== undefined &&
       Number(exactNumeric(v.hard_budget_seconds)) !==
-        Math.min(30, (4 * duration) / 5))
+        (v.policy_version === "window_execution_v1"
+          ? Math.min(30, (4 * duration) / 5)
+          : activeWindowBudget(duration)))
   )
     invalid();
 }
@@ -461,11 +502,17 @@ function execution(value: unknown): ExecutionDiagnostics {
     !["preview", "initial_history", "online"].includes(String(v.origin)) ||
     !integer(v.window_index, v.origin === "preview") ||
     (v.origin !== "preview" && !count(v.window_index)) ||
-    !["before_commit", "preview_complete", "finalization"].includes(
-      String(v.measured_through),
-    ) ||
+    ![
+      "before_commit",
+      "preview_complete",
+      "preview_partial",
+      "finalization",
+    ].includes(String(v.measured_through)) ||
     !seconds(v.elapsed_seconds) ||
     !seconds(v.queue_seconds, true) ||
+    [v.processed_events, v.process_rss_bytes, v.process_peak_bytes].some(
+      (value) => value != null && !count(value),
+    ) ||
     !seconds(v.online_latency_seconds, true) ||
     (v.soft_latency_exceeded !== null &&
       typeof v.soft_latency_exceeded !== "boolean")
@@ -636,6 +683,33 @@ function card(value: unknown): Aggregate {
   const duration = safeInteger(v.duration_seconds);
   if (duration < 1 || duration > 604800) invalid();
   executionPolicy(v.execution_policy, duration);
+  if (v.current_attempt != null) {
+    const current = record(v.current_attempt);
+    if (
+      !["running", "retryable", "finalizing"].includes(String(current.state)) ||
+      !["online", "initial_history"].includes(String(current.origin)) ||
+      (current.phase != null &&
+        ![
+          "preparing",
+          "calculating",
+          "waiting",
+          "paused",
+          "publishing",
+          "stalled",
+        ].includes(String(current.phase))) ||
+      [
+        current.processed_events,
+        current.total_events,
+        current.process_rss_bytes,
+        current.process_peak_bytes,
+      ].some((value) => value != null && !count(value)) ||
+      (current.queue_seconds != null && !seconds(current.queue_seconds)) ||
+      !instant(current.started_at) ||
+      !seconds(current.elapsed_seconds) ||
+      !count(current.window_index)
+    )
+      invalid();
+  }
   if (v.last_execution !== null) {
     const last = execution(v.last_execution);
     if (last.origin === "preview") invalid();
@@ -741,6 +815,40 @@ function autoCleanup(value: unknown) {
       invalid();
   }
 }
+function previewStatus(value: unknown, id?: string): PreviewStatus {
+  const v = record(value);
+  if (
+    !uuid(v.id) ||
+    (id && v.id !== id) ||
+    !["queued", "running", "paused", "complete", "failed", "discard"].includes(
+      String(v.state),
+    ) ||
+    !count(v.processed_events) ||
+    (v.total_events !== null && !count(v.total_events)) ||
+    (v.error !== null && typeof v.error !== "string")
+  )
+    invalid();
+  const result = v.result === null ? null : preview(v.result);
+  const processed = safeInteger(v.processed_events);
+  const total = v.total_events === null ? null : safeInteger(v.total_events);
+  if (
+    (total !== null && processed > total) ||
+    (v.state === "complete" && (!result || processed !== total)) ||
+    (result &&
+      (result.execution.attempt_id !== v.id ||
+        ["failed", "discard"].includes(String(v.state)) ||
+        safeInteger(result.observed_rows) !== processed))
+  )
+    invalid();
+  return {
+    id: v.id,
+    state: v.state,
+    processed_events: processed,
+    total_events: total,
+    error: v.error,
+    result,
+  } as PreviewStatus;
+}
 function preview(value: unknown): Preview {
   const v = record(value);
   calculation(v, false);
@@ -803,6 +911,9 @@ function preview(value: unknown): Preview {
         invalid();
       features(selected.features);
     }
+    v.entity_total = safeInteger(v.entity_total);
+    v.entity_limit = safeInteger(v.entity_limit);
+    v.entity_offset = safeInteger(v.entity_offset);
   } else if (v.kind !== undefined && v.kind !== "general") invalid();
   return v as unknown as Preview;
 }
@@ -1177,7 +1288,31 @@ export class AggregatesApi {
       signal,
     );
   }
-  fieldCatalog(
+  async fieldCatalog(
+    id: string,
+    q = "",
+    offset = 0,
+    signal?: AbortSignal,
+    limit = 50,
+  ): Promise<FieldCatalog> {
+    // Only the server can confirm that another page was indexed. A stalled
+    // read, transport failure or cancellation must never start another scan.
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      try {
+        return await this.catalogPage(id, q, offset, signal, limit);
+      } catch (error) {
+        if (
+          !(error instanceof ApiError) ||
+          error.code !== "field_catalog_building" ||
+          error.status !== 503 ||
+          attempt >= 3
+        )
+          throw error;
+      }
+    }
+  }
+  private catalogPage(
     id: string,
     q = "",
     offset = 0,
@@ -1294,6 +1429,31 @@ export class AggregatesApi {
       "POST",
     );
   }
+  startPreview(body: PreviewInput, signal?: AbortSignal) {
+    return this.request("/previews", previewStatus, signal, body, "POST");
+  }
+  previewStatus(id: string, offset: number, key: string, signal?: AbortSignal) {
+    const query = new URLSearchParams({ offset: String(offset), limit: "50" });
+    if (key) query.set("entity_key", key);
+    return this.request(
+      `/previews/${encodeURIComponent(id)}?${query}`,
+      (value) => previewStatus(value, id),
+      signal,
+    );
+  }
+  previewAction(
+    id: string,
+    action: "pause" | "resume" | "cancel",
+    signal?: AbortSignal,
+  ) {
+    return this.request(
+      `/previews/${encodeURIComponent(id)}/${action}`,
+      (value) => previewStatus(value, id),
+      signal,
+      undefined,
+      "POST",
+    );
+  }
   async preview(
     body: PreviewInput,
     signal?: AbortSignal,
@@ -1303,7 +1463,7 @@ export class AggregatesApi {
     const duration = body.schedule?.duration_seconds;
     const executionSeconds =
       Number.isSafeInteger(duration) && duration >= 1 && duration <= 604800
-        ? Math.min(30, (4 * duration) / 5)
+        ? activeWindowBudget(duration)
         : 30;
     const controller = new AbortController();
     let timedOut = false;

@@ -47,6 +47,19 @@ def test_identical_exact_inputs_have_one_sql_array_and_shared_guards(catalog):
     assert budget["statement_columns"] == 17
 
 
+def test_streaming_window_estimate_does_not_change_overlap_admission(catalog):
+    compiled = compile_rule(exact_rule(), catalog)
+    limits = Limits()
+    for preview in (True, False):
+        args = (compiled, 5_000_000, 5_000_000, 86400, limits, preview)
+        cost = estimate(*args, streaming=True)
+        assert cost["estimated_rows"] == 5_000_000
+        assert cost["estimated_memory_bytes"] > limits.total_memory_mb * 1024**2
+        assert cost["cost"] > limits.cost
+        with pytest.raises(RuleError, match="preview_rows" if preview else "operator_cost"):
+            estimate(*args)
+
+
 def test_exact_interpretation_sorts_and_counts_shared_input_once(catalog, monkeypatch):
     compiled = compile_rule(exact_rule(), catalog)
     values = [Decimal(2), Decimal(1), Decimal(1)]

@@ -44,7 +44,7 @@ def test_entity_migration_empty_cycle_and_nonempty_downgrade_guard(isolated_migr
     assert rejected.returncode != 0
     assert "entity_aggregate_downgrade_requires_empty_history" in rejected.stderr
     with database.session_factory.begin() as session:
-        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "0050_entity_detectors"
+        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "0052_aggregate_runs"
         assert session.scalar(text("SELECT count(*) FROM logs.aggregates WHERE id=:id"),
             {"id": aggregate_id}) == 1
         session.execute(text("DELETE FROM logs.aggregates WHERE id=:id"), {"id": aggregate_id})

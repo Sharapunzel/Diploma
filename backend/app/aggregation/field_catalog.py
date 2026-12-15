@@ -10,7 +10,7 @@ from .rules import OPERATORS, compatible, field_support_reason
 @dataclass(frozen=True)
 class FieldCatalogLimits:
     deadline_seconds: float = 10
-    events: int = 100000
+    events: int | None = None
     json_bytes: int = 64 * 1024**2
     nodes: int = 2000000
     depth: int = 16

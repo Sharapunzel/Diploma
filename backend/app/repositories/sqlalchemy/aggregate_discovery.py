@@ -7,6 +7,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from ...aggregation.event_time import index_at
+from ...core.errors import DomainError
 from ...models import (
     AggregateClosure,
     AggregateHistorySpan,
@@ -14,12 +15,15 @@ from ...models import (
     AggregateMembership,
     AggregateTimeExclusion,
 )
-from .aggregate_event_time import classified_events
+from .aggregate_event_time import archive_quality_rows, classified_events
 
 
 class SqlAlchemyAggregateDiscovery:
     def scan_page(self, source_id, after, reference, budget):
-        events = classified_events(source_id, reference)
+        # A scan needs only its own page of indexed coordinates. Avoid a
+        # source-wide readiness probe and never advance over a missing locator.
+        rows = archive_quality_rows(source_id, reference) if self.archive is not None else None
+        events = classified_events(source_id, reference, rows)
         self.read_budget(budget.milliseconds())
         query = select(events.c.event_id, events.c.event_time, events.c.reason, events.c.loaded_at,
             events.c.connection_identity, events.c.kafka_topic_identity,
@@ -28,6 +32,8 @@ class SqlAlchemyAggregateDiscovery:
             query = query.where(events.c.event_id > after)
         page = [dict(row) for row in self.session.execute(query).mappings()]
         for row in page:
+            if row["loaded_at"] is None:
+                raise DomainError("archive_index_incomplete", "Archive coordinates are unavailable", 503)
             if row["event_time"] is not None:
                 row["event_time"] = row["event_time"].replace(tzinfo=UTC)
         budget.check()

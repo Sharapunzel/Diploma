@@ -41,7 +41,7 @@ def interpret_result(statistics: AggregateStatistics, compiled: CompiledRule, du
             raw = statistics.features[feature.key]
             value = raw.value
             if value is not None and not raw.invalid_count:
-                if feature.op in {"median", "percentile"}:
+                if feature.op in {"median", "percentile"} and isinstance(value, list):
                     identity = id(value)
                     if identity not in ordered:
                         check()
@@ -55,7 +55,7 @@ def interpret_result(statistics: AggregateStatistics, compiled: CompiledRule, du
                         value = values[index]
                         if position != index:
                             value = Decimal(str(value)) + (Decimal(str(values[index + 1])) - Decimal(str(value))) * (position - index)
-                elif feature.op in {"mode_count", "mode_share"}:
+                elif feature.op in {"mode_count", "mode_share"} and isinstance(value, list):
                     ecs_type = compiled.fields[feature.field].type
                     identity = (id(value), ecs_type)
                     if identity not in frequencies:

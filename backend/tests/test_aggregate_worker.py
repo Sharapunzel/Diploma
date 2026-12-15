@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+
 from app.aggregation.worker_admission import (
     ADMISSION_FOREGROUND_BURST,
     FOREGROUND_BURST,
@@ -103,6 +104,20 @@ def make_worker(service, **kwargs):
 def test_admission_quota_is_separate_from_durable_online_scan_history_burst():
     assert ADMISSION_FOREGROUND_BURST == 1
     assert FOREGROUND_BURST == aggregate_execution.FOREGROUND_BURST == 3
+
+
+def test_saturated_single_process_admits_both_windows_and_previews():
+    service, seen, _ = worker_service([UUID(int=i) for i in range(1, 150)])
+    previews = [UUID(int=i) for i in range(200, 350)]
+    service.preview_due = lambda limit, excluded: [i for i in previews if i not in excluded][:limit]
+    service.advance_preview = lambda identity: seen.append(("preview", identity)) or {"state": "progress"}
+    worker = make_worker(service, processes=1)
+    executor = ControlledExecutor()
+    for _ in range(READY_LIMIT * 2):
+        worker.tick(executor)
+        executor.finish()
+    for left in range(READY_LIMIT, len(seen), 2):
+        assert {kind for kind, _ in seen[left:left+2]} == {"foreground", "preview"}
 
 
 def test_global_memory_reservation_is_shared_and_never_exceeds_unchanged_worker_budget():
@@ -451,6 +466,63 @@ def lifecycle_worker_targets(context):
     return create(context, anchor)[0], create(context, anchor)[0]
 
 
+def test_process_slots_are_configurable_and_release_on_child_loss():
+    from concurrent.futures.process import BrokenProcessPool
+
+    for invalid in (0, -1, 9, True):
+        with pytest.raises(ValueError):
+            WorkerAdmission(processes=invalid)
+    identities = [UUID(int=i) for i in range(1, 7)]
+    service, _, _ = worker_service(identities, identities)
+    worker = AggregateWorker(lambda: nullcontext(None), lambda *_: service, None, Event(),
+                             processes=4, dispatch=lambda job: job)
+    executor = ControlledExecutor()
+    worker.tick(executor)
+    assert len(worker.pending) == len(worker.admission.active) == 4
+    assert worker.admission.summary()["maintenance_active"] <= 1
+    for future, *_ in executor.tasks:
+        future.set_exception(BrokenProcessPool())
+    with pytest.raises(BrokenProcessPool):
+        worker.run(executor)
+    assert not worker.pending and not worker.admission.active
+
+
+def test_spawned_worker_uses_isolated_database_and_preserves_window_order(
+        worker_lifecycle_database, monkeypatch):
+    import multiprocessing
+    import os
+    import time
+    from concurrent.futures import ProcessPoolExecutor
+
+    from sqlalchemy import select
+
+    from app.aggregate_worker import _execute_job, _initialize_process
+    from app.aggregation.worker_admission import AggregateJob
+    from app.models import AggregateClosure
+
+    context = worker_lifecycle_database
+    first, second = lifecycle_worker_targets(context)
+    monkeypatch.delenv("DATABASE_URL_FILE", raising=False)
+    monkeypatch.setenv("DATABASE_URL", os.environ["TEST_DATABASE_URL"])
+    targets = [first.id, second.id]
+    with ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context("spawn"),
+                             initializer=_initialize_process) as pool:
+        for _ in range(8):
+            jobs = [AggregateJob(identity, "foreground", time.monotonic()) for identity in targets]
+            outcomes = list(pool.map(_execute_job, jobs, timeout=60))
+            assert all(item["result"] != "failed" for item in outcomes)
+    with context[0].session_factory() as session:
+        for identity in targets:
+            assert list(session.scalars(select(AggregateClosure.window_index).where(
+                AggregateClosure.aggregate_id == identity,
+                AggregateClosure.calculation_status == "computed"
+            ).order_by(AggregateClosure.window_index))) == [0, 1]
+            for metrics in session.scalars(select(AggregateClosure.execution).where(
+                    AggregateClosure.aggregate_id == identity)):
+                assert metrics["processed_events"] >= 0 and metrics["queue_seconds"] >= 0
+                assert 0 < metrics["process_rss_bytes"] <= metrics["process_peak_bytes"]
+
+
 def change_worker_target(context, identity, action):
     from uuid import uuid4
 
@@ -518,9 +590,10 @@ def run_durable_discovery_turns(worker, executor, count=18):
 @pytest.mark.parametrize("operation_memory_mb", [256, 512])
 def test_actual_discovery_advances_active_target_without_assigning_inactive_foreground(
         worker_lifecycle_database, action, operation_memory_mb):
+    from sqlalchemy import select
+
     from app.aggregate_composition import build_aggregate_service
     from app.models import AggregateClosure, AggregateSchedule
-    from sqlalchemy import select
 
     context = worker_lifecycle_database
     database, catalog, _, _ = context
@@ -555,9 +628,10 @@ def test_actual_discovery_advances_active_target_without_assigning_inactive_fore
 @pytest.mark.parametrize("operation_memory_mb", [256, 512])
 def test_actual_discovery_stale_queued_target_is_fenced_then_not_rediscovered(
         worker_lifecycle_database, action, operation_memory_mb):
+    from sqlalchemy import select
+
     from app.aggregate_composition import build_aggregate_service
     from app.models import AggregateClosure, AggregateSchedule
-    from sqlalchemy import select
 
     context = worker_lifecycle_database
     database, catalog, _, _ = context

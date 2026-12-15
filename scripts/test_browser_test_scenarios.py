@@ -108,7 +108,7 @@ def test_aggregate_preparation_keeps_old_seed_and_prepares_saved_window_at_launc
 
     from scripts import aggregate_test_scenarios
 
-    data = {"sources":["one", "two"], "empty_source":"empty",
+    data = {"sources":["one", "two"], "empty_source":"empty", "large_source":"large",
             "saved_window_sources":["saved-one", "saved-two"],
             "verified_from":"2026-11-15T00:00:00+00:00"}
     commit = "2026-11-15T00:00:04.123456+00:00"
@@ -127,6 +127,7 @@ def test_aggregate_preparation_keeps_old_seed_and_prepares_saved_window_at_launc
         now=lambda zone: now, fromisoformat=datetime.fromisoformat))
     aggregate_test_scenarios.prepare_saved_window_fixture([], {}, command, path)
     final = json.loads(path.read_text(encoding="utf-8"))
+    assert final["large_source"] == "large"
     assert final["sources"] == prepared["sources"] and final["anchor"] == prepared["anchor"]
     assert final["saved_window"] == {"sources": ["saved-one", "saved-two"],
         "anchor": "2026-11-14T23:59:54+00:00"}

@@ -151,6 +151,12 @@ export function FieldPicker({
           ]}
         />
       </div>
+      {loading && (
+        <p className={styles.notice} role="status">
+          Обновляем каталог полей… При первом открытии проверяем всю историю
+          источника.
+        </p>
+      )}
       {error !== null && (
         <AggregateError error={error} onRetry={() => setRetry((n) => n + 1)} />
       )}

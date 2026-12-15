@@ -14,7 +14,7 @@ class AggregateWindowAttempt(Base):
     __table_args__ = (
         CheckConstraint("origin IN ('online','initial_history')", name="origin_valid"),
         CheckConstraint("state IN ('running','retryable','finalizing')", name="state_valid"),
-        CheckConstraint("window_index >= 0 AND hard_budget_seconds > 0 AND hard_budget_seconds <= 30", name="budget_valid"),
+        CheckConstraint("window_index >= 0 AND hard_budget_seconds > 0 AND hard_budget_seconds <= 86400", name="budget_valid"),
         CheckConstraint("deadline_at > started_at AND deadline_at-started_at=hard_budget_seconds*interval '1 second'", name="deadline_valid"),
         {"schema": "logs"},
     )

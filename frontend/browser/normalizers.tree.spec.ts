@@ -280,7 +280,13 @@ test("tree follows references and modal edits preserve the rule draft", async ({
     .getByRole("textbox", { name: "log — одна сырая строка" })
     .fill("create demo");
   await page.getByRole("button", { name: "Проверить черновик" }).click();
-  await expect(page.getByText("Частично обработано (partial)")).toBeVisible();
+  await expect(
+    page
+      .getByRole("region", { name: "Отладка", exact: true })
+      .getByRole("alert")
+      .getByText("Нормализация сработала частично", { exact: true }),
+  ).toBeVisible();
+  expect(previews).toHaveLength(1);
   expect(
     (previews[0] as { rule: typeof rule }).rule.variants[0].blocks[0].key,
   ).toBe("changed");

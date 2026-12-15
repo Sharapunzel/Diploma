@@ -52,7 +52,7 @@ it.each([
   [1, 10800],
   [5, 14000],
   [37, 39600],
-  [300, 40000],
+  [300, 250000],
 ])(
   "bounds preview waiting for D=%s without declaring a terminal server failure",
   async (duration, waitMs) => {
@@ -88,7 +88,7 @@ it("preserves caller cancellation and does not wait for or repeat a preview", as
   await result;
   expect(request.signal()?.aborted).toBe(true);
   expect(vi.getTimerCount()).toBe(0);
-  await vi.advanceTimersByTimeAsync(40000);
+  await vi.advanceTimersByTimeAsync(250000);
   expect(request.fetch).toHaveBeenCalledTimes(1);
 });
 
@@ -103,7 +103,7 @@ it("releases preview wait resources after a real decoded response", async () => 
   const result = await new AggregatesApi(new ApiClient()).preview(input(300));
   expect(exact(result.event_count)).toBe("1");
   expect(vi.getTimerCount()).toBe(0);
-  await vi.advanceTimersByTimeAsync(40000);
+  await vi.advanceTimersByTimeAsync(250000);
   expect(request).toHaveBeenCalledTimes(1);
 });
 
@@ -112,6 +112,55 @@ function respond(value: unknown) {
     headers: { "X-Request-ID": "execution-response" },
   });
 }
+it.each([0, 1])(
+  "decodes entity preview counters as usable numbers for %i groups",
+  async (total) => {
+    const result = previewFixture({
+      kind: "entity",
+      entity_field: "user.name",
+      entity_total: total,
+      entity_limit: 50,
+      entity_offset: 0,
+      selected_entity: null,
+      entities: total
+        ? [
+            {
+              entity_key: "a".repeat(64),
+              value_type: "string",
+              value_json: "Andrew",
+              event_count: 1,
+            },
+          ]
+        : [],
+      excluded_values: { missing: 1 - total },
+      features: [],
+      execution: executionFixture({ measured_through: "preview_partial" }),
+    });
+    const id = result.execution.attempt_id;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        respond({
+          id,
+          state: "paused",
+          processed_events: 1,
+          total_events: 2,
+          result,
+          error: null,
+        }),
+      ),
+    );
+    const trial = await new AggregatesApi(new ApiClient()).previewStatus(
+      id,
+      0,
+      "",
+    );
+    expect(trial.result?.entity_total).toBe(total);
+    expect(trial.result?.entity_limit).toBe(50);
+    expect(trial.result?.entity_offset).toBe(0);
+  },
+);
+
 it("reads one terminal diagnostic window through list and both lookups", async () => {
   const terminal = uncomputedPointFixture();
   const request = vi
@@ -208,6 +257,9 @@ it.each([
   { calculation_reason: null },
   { attempt_id: "secret" },
   { queue_seconds: -1 },
+  { processed_events: -1 },
+  { process_rss_bytes: 0.5 },
+  { process_peak_bytes: "0" },
   { elapsed_seconds: null },
   { measured_through: "after_ack" },
   { timings: { raw: "secret" } },
@@ -287,4 +339,70 @@ it("rejects a stale or malformed card policy while retaining strict DTO checks",
   await expect(
     new AggregatesApi(new ApiClient()).card(aggregateId),
   ).rejects.toMatchObject({ code: "invalid_response" });
+});
+
+it("reads the active reservation independently of the last closed point", async () => {
+  const current = {
+    state: "retryable" as const,
+    origin: "online" as const,
+    started_at: "2026-01-01T00:00:00Z",
+    elapsed_seconds: 3,
+    window_index: 2,
+  };
+  const card = aggregateFixture({ current_attempt: current });
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValueOnce(respond(card))
+      .mockResolvedValueOnce(
+        respond({ ...card, current_attempt: { ...current, state: "unknown" } }),
+      ),
+  );
+  const api = new AggregatesApi(new ApiClient());
+  expect((await api.card(aggregateId)).current_attempt?.state).toBe(
+    "retryable",
+  );
+  await expect(api.card(aggregateId)).rejects.toMatchObject({
+    code: "invalid_response",
+  });
+});
+
+it("continues only an advancing catalog read, bounds attempts and respects cancellation", async () => {
+  const request = vi.fn();
+  const api = new AggregatesApi({ request } as unknown as ApiClient);
+  const progress = new ApiError(503, "field_catalog_building");
+  const ready = { items: [], total: 0 };
+  request.mockRejectedValueOnce(progress).mockResolvedValueOnce(ready);
+  expect(await api.fieldCatalog(aggregateId, "user.name")).toBe(ready);
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(request.mock.calls[0][0]).toBe(request.mock.calls[1][0]);
+  request
+    .mockReset()
+    .mockRejectedValue(new ApiError(503, "field_catalog_timeout"));
+  await expect(api.fieldCatalog(aggregateId)).rejects.toMatchObject({
+    code: "field_catalog_timeout",
+  });
+  expect(request).toHaveBeenCalledTimes(1);
+  request.mockReset().mockRejectedValue(progress);
+  await expect(api.fieldCatalog(aggregateId)).rejects.toBe(progress);
+  expect(request).toHaveBeenCalledTimes(4);
+  request.mockReset().mockRejectedValue(progress);
+  await expect(api.validate(input(300))).rejects.toBe(progress);
+  await expect(api.startPreview(input(300))).rejects.toBe(progress);
+  expect(
+    request.mock.calls.map(([url, options]) => [url, options.method]),
+  ).toEqual([
+    ["/aggregates/validate", "POST"],
+    ["/aggregates/previews", "POST"],
+  ]);
+  const controller = new AbortController();
+  request.mockReset().mockImplementationOnce(() => {
+    controller.abort();
+    return Promise.reject(progress);
+  });
+  await expect(
+    api.fieldCatalog(aggregateId, "", 0, controller.signal),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(request).toHaveBeenCalledTimes(1);
 });

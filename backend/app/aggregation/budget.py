@@ -6,7 +6,7 @@ from .time_policy import execution_policy
 
 
 def estimate(compiled: CompiledRule, rows: int, source_rows: int, duration: int,
-             limits: Limits, preview: bool, row_width: int = 256) -> dict:
+             limits: Limits, preview: bool, row_width: int = 256, *, streaming=False) -> dict:
     width = len(compiled.rule.features)
     internal = compiled.calculation_features
     distinct = sum(f.op == "distinct_count" for f in internal)
@@ -42,11 +42,13 @@ def estimate(compiled: CompiledRule, rows: int, source_rows: int, duration: int,
                 "rcf_preliminary_bytes": width * 100 * 256 * 8,
                 "window_seconds": duration,
                 "time_guarantee": False, "execution_policy": execution_policy(duration)}
-    checks = [(preview and rows > limits.preview_rows, "preview_rows", "Сузьте окно"),
+    # Overlap warmup still materializes its bounded inputs. Aggregate windows
+    # report the same conservative estimate without using it as admission.
+    checks = [(not streaming and preview and rows > limits.preview_rows, "preview_rows", "Сузьте окно"),
               (statement_columns > 1664, "statement_width",
                f"План требует {statement_columns} колонок при пределе PostgreSQL 1664; разделите базовые признаки между агрегатами"),
-              (cost > limits.cost, "operator_cost", "Сузьте окно, сократите списки массивных условий или упростите правило"),
-              (memory > limits.total_memory_mb * 1024**2, "total_memory",
+              (not streaming and cost > limits.cost, "operator_cost", "Сузьте окно, сократите списки массивных условий или упростите правило"),
+              (not streaming and memory > limits.total_memory_mb * 1024**2, "total_memory",
                "Сузьте окно, сократите строки или число точных distinct_count, квантилей и частот")]
     for exceeded, factor, hint in checks:
         if exceeded:

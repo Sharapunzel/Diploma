@@ -190,7 +190,7 @@ test("shows measured budget diagnostics and a terminal uncomputed lookup without
   const at = (milliseconds: number) =>
     new Date(Date.parse(config!.anchor) + milliseconds).toISOString();
   const policy = {
-    policy_version: "window_execution_v1",
+    policy_version: "window_execution_v2",
     soft_latency_seconds: 5,
     hard_budget_seconds: 0.8,
   };
@@ -226,6 +226,10 @@ test("shows measured budget diagnostics and a terminal uncomputed lookup without
     measured_at: at(4200),
     measured_through: "before_commit",
     elapsed_seconds: 0.2,
+    processed_events: 2,
+    queue_seconds: 0.05,
+    process_rss_bytes: 104857600,
+    process_peak_bytes: 125829120,
   };
   const computed = (index: number, value: number) => ({
     id: `00000000-0000-4000-8000-00000000005${index}`,
@@ -286,6 +290,19 @@ test("shows measured budget diagnostics and a terminal uncomputed lookup without
     online_start_index: 1,
     execution_policy: policy,
     last_execution: successExecution,
+    current_attempt: {
+      state: "retryable",
+      phase: "waiting",
+      processed_events: 8192,
+      total_events: 16384,
+      process_rss_bytes: 123412480,
+      process_peak_bytes: 145358848,
+      queue_seconds: 2.5,
+      window_index: 3,
+      origin: "online",
+      started_at: at(5000),
+      elapsed_seconds: 0.3,
+    },
     next_index: 3,
     next_scheduled_at: at(4000),
     next_close_not_before_at: at(5000),
@@ -306,6 +323,15 @@ test("shows measured budget diagnostics and a terminal uncomputed lookup without
     return route.fulfill({ json: aggregate });
   });
   await page.goto(`/aggregates/${MOCK}`);
+  const current = page.getByText(/Ожидание процесса/);
+  await expect(
+    page.getByText(/Обработано событий 8192 из 16384/),
+  ).toBeVisible();
+  await expect(current).toBeVisible();
+  await diagnosticViewport(page, current, "task64-current-process", {
+    count: 0,
+    limit: 1,
+  });
   const budget = page
     .getByRole("region", { name: "Оценка ресурсов", exact: true })
     .first();
@@ -322,6 +348,8 @@ test("shows measured budget diagnostics and a terminal uncomputed lookup without
   await expect(
     budget.getByText(/Полная online-задержка.*Ещё не измерено/),
   ).toBeVisible();
+  await expect(budget.getByText(/Обработано событий: 2/)).toBeVisible();
+  await expect(budget.getByText(/RSS.*104857600.*125829120/)).toBeVisible();
   const graph = page.getByRole("region", {
     name: "График сохранённых точек",
     exact: true,
@@ -419,6 +447,15 @@ test("shows measured budget diagnostics and a terminal uncomputed lookup without
           .locator(":scope > h5, :scope > p"),
         stem,
         "lastactual",
+        shots,
+      );
+      await diagnosticParts(
+        page,
+        budget
+          .getByRole("group", { name: "Ресурсы процесса" })
+          .locator(":scope > p"),
+        stem,
+        "process",
         shots,
       );
       await diagnosticParts(
@@ -774,6 +811,15 @@ test("entity list, field editor and one selected series stay usable at both widt
   await expect(
     page.getByRole("combobox", { name: "Поле группировки сущностей" }),
   ).toBeEnabled();
+  const search = page.getByLabel("Поиск поля группировки");
+  const response = page.waitForResponse(
+    (r) =>
+      r.url().includes("/field-catalog?") &&
+      new URL(r.url()).searchParams.get("q") === "user.name",
+  );
+  await search.fill("user.name");
+  await response;
+  await expect(page.getByText(/Найдено полей — 1/)).toBeVisible();
   await page
     .getByRole("combobox", { name: "Поле группировки сущностей" })
     .click();
@@ -1720,6 +1766,26 @@ test("resource errors retain JSON, clipboard fallback, invalid JSON stays editab
   ).toHaveValue(text);
   await expect(page).toHaveURL(/\/aggregates\/new$/);
   expect(attempts[2]).toEqual(attempts[0]);
+  let newTrials = 0;
+  page.on("request", (r) => {
+    if (r.method() === "POST" && r.url().endsWith("/aggregates/previews"))
+      newTrials++;
+  });
+  await page.getByRole("link", { name: "← К агрегатам", exact: true }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Покинуть", exact: true })
+    .click();
+  await expect(page).toHaveURL(/\/aggregates$/);
+  await page
+    .getByRole("button", { name: "Создать агрегат", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Повторить создание с тем же ключом" }),
+  ).toBeEnabled();
+  await expect(
+    page.getByRole("group", { name: "Проба", exact: true }),
+  ).toHaveCount(0);
   await page.route(`**/api/v1/aggregates/${MOCK}**`, (route) =>
     route.fulfill({
       json: route.request().url().includes("/points")
@@ -1735,6 +1801,7 @@ test("resource errors retain JSON, clipboard fallback, invalid JSON stays editab
     .click();
   await expect(page).toHaveURL(new RegExp(`/aggregates/${MOCK}$`));
   expect(attempts[3]).toEqual(attempts[0]);
+  expect(newTrials).toBe(0);
   await expect(
     page.getByText("Агрегат создан. Правило и расписание сохранены.", {
       exact: true,
@@ -1950,3 +2017,311 @@ test("card refresh cannot cancel deletion and an earlier read cannot restore act
   await expect(refresh).toBeEnabled();
   expect(deletes).toBe(1);
 });
+
+for (const [failure, label, shot] of [
+  [
+    "aggregate_disk_unavailable",
+    "Недостаточно места для расчёта",
+    "storage-failure",
+  ],
+  ["archive_unavailable", "Архив недоступен", "archive-unavailable"],
+  ["archive_corrupt", "Архив повреждён", "archive-corrupt"],
+])
+  test(`explains how to retry ${failure} without skipping the window`, async ({
+    page,
+  }) => {
+    await login(page);
+    await page.route(`**/api/v1/aggregates/${MOCK}**`, (route) =>
+      route.fulfill({
+        json: route.request().url().includes("/points")
+          ? { items: [], total: 0 }
+          : {
+              ...card(),
+              last_error: failure,
+              last_error_at: config!.anchor,
+            },
+      }),
+    );
+    await page.goto(`/aggregates/${MOCK}`);
+    const message = page.getByText(label);
+    await expect(message).toContainText("Позиция окна сохранена");
+    await expect(message).toBeVisible();
+    await diagnosticViewport(page, message, `task64-${shot}`, {
+      count: 0,
+      limit: 1,
+    });
+  });
+for (const kind of ["general", "entity"]) {
+  test(`pauses a partial ${kind} preview and resumes the same calculation`, async ({
+    page,
+  }) => {
+    await login(page);
+    if (kind === "entity") await page.goto("/aggregates/new?kind=entity");
+    else
+      await page
+        .getByRole("button", { name: "Создать агрегат", exact: true })
+        .click();
+    await page
+      .getByLabel("Имя агрегата", { exact: true })
+      .fill("События за окно");
+    await selectAggregateSource(page, config!.sources[0]);
+    if (kind === "entity") {
+      let reads = 0;
+      let release!: () => void;
+      const ready = new Promise<void>((done) => {
+        release = done;
+      });
+      await page.route("**/field-catalog?*", async (route) => {
+        if (
+          new URL(route.request().url()).searchParams.get("q") !== "user.name"
+        )
+          return route.continue();
+        if (++reads === 1)
+          return route.fulfill({
+            status: 503,
+            json: {
+              code: "field_catalog_building",
+              message: "Building",
+              request_id: "catalog",
+              details: null,
+            },
+          });
+        await ready;
+        return route.continue();
+      });
+      await page.getByLabel("Поиск поля группировки").fill("user.name");
+      try {
+        await expect.poll(() => reads).toBe(2);
+        await diagnosticViewport(
+          page,
+          page.getByText(/При первом открытии проверяем всю историю/),
+          "task64-catalog-wait",
+          { count: 0, limit: 1 },
+        );
+      } finally {
+        release();
+      }
+      await expect(page.getByText(/Найдено полей — 1\./)).toBeVisible();
+      await page
+        .getByRole("combobox", { name: "Поле группировки сущностей" })
+        .click();
+      await page.getByText(/user.name · keyword/).click();
+    }
+    await page.getByLabel("Пояс отображения", { exact: true }).fill("UTC");
+    await page.getByLabel("Длительность, секунды", { exact: true }).fill("60");
+    await page
+      .getByLabel("Начало истории и сетка окон", { exact: true })
+      .fill(calendarInputValue(config!.anchor));
+    await page
+      .getByLabel("Начало окна для расчёта", { exact: true })
+      .fill(calendarInputValue(config!.anchor));
+    await page.getByText("JSON", { exact: true }).click();
+    await page
+      .getByLabel("Полное правило JSON", { exact: true })
+      .fill(JSON.stringify(rule));
+    let starts = 0,
+      finished = false;
+    page.on("request", (r) => {
+      if (r.url().endsWith("/aggregates/previews")) starts++;
+    });
+    let pausing = false;
+    let rejected = false,
+      checks = 0,
+      posts = 0;
+    const rejectedAction = kind === "general" ? "pause" : "cancel";
+    let acknowledge!: () => void;
+    const stopped = new Promise<void>((done) => {
+      acknowledge = done;
+    });
+    // Freeze the first visible result independently of actual worker speed.
+    await page.route("**/api/v1/aggregates/previews/**", async (route) => {
+      const action = route.request().url().split("/").at(-1);
+      if (route.request().method() === "POST") posts++;
+      if (action === rejectedAction && !rejected) {
+        rejected = true;
+        return route.fulfill({
+          status: kind === "general" ? 409 : 503,
+          json: {
+            code:
+              kind === "general"
+                ? "preview_command_not_saved"
+                : "preview_command_unknown",
+            message: "Check status",
+            request_id: "command",
+            details: null,
+          },
+        });
+      }
+      if (rejected && route.request().method() === "GET") checks++;
+      if (action === "resume") finished = true;
+      const response = await route.fetch();
+      if (!response.ok() || finished || action === "cancel")
+        return route.fulfill({ response });
+      const body = await response.json();
+      if (!body.result) return route.fulfill({ response });
+      if (kind === "general" && action === "pause") {
+        pausing = true;
+        return route.fulfill({
+          status: 409,
+          json: {
+            code: "preview_stopping",
+            message: "Waiting",
+            request_id: "pause",
+            details: null,
+          },
+        });
+      }
+      if (pausing) await stopped;
+      body.state = action === "pause" || pausing ? "paused" : "queued";
+      if (kind === "entity") {
+        expect(body.result.entity_total).toBe(1);
+        Object.assign(body.result, {
+          entities: [],
+          entity_total: 0,
+          excluded_values: { missing: 1 },
+        });
+      }
+      body.total_events = body.processed_events + 100;
+      body.result.execution.measured_through = "preview_partial";
+      await route.fulfill({ response, json: body });
+    });
+    const button = page.getByRole("button", {
+      name: "Создать агрегат",
+      exact: true,
+    });
+    await page
+      .getByRole("button", { name: "Проверить правило", exact: true })
+      .click();
+    await expect(button).toBeDisabled();
+    await page
+      .getByRole("button", { name: "Предварительный расчёт", exact: true })
+      .click();
+    const warning = page.getByText(/Окно ещё не рассчитано полностью/);
+    await expect(warning).toHaveCount(2);
+    const trialGroup = page.getByRole("group", { name: "Проба", exact: true });
+    await trialGroup
+      .getByRole("button", {
+        name: kind === "general" ? "Пауза" : "Отменить",
+        exact: true,
+      })
+      .click();
+    await expect.poll(() => checks).toBeGreaterThanOrEqual(2);
+    const refused = trialGroup.getByText(
+      kind === "general"
+        ? /Команда не сохранена/
+        : /Выполнение команды не подтверждено/,
+    );
+    await expect(refused).toBeVisible();
+    await expect(
+      trialGroup.getByRole("button", { name: "Пауза" }),
+    ).toBeEnabled();
+    await diagnosticViewport(
+      page,
+      refused,
+      kind === "general" ? "task64-command-rejected" : "task64-command-unknown",
+      { count: 0, limit: 1 },
+    );
+    expect(posts).toBe(1);
+    await page.getByRole("button", { name: "Пауза", exact: true }).click();
+    await expect(refused).toHaveCount(0);
+    if (kind === "general") {
+      try {
+        const waiting = page.getByText(/Ожидаем подтверждения остановки пробы/);
+        await expect(waiting).toBeVisible();
+        await expect(button).toBeDisabled();
+        await diagnosticViewport(page, waiting, "task64-stop-pending", {
+          count: 0,
+          limit: 1,
+        });
+      } finally {
+        acknowledge();
+      }
+    }
+    await expect(page.getByText(/Проба на паузе/)).toBeVisible();
+    await expect(button).toBeEnabled();
+    await page.setViewportSize({ width: 1280, height: 840 });
+    await button.evaluate((el) => el.scrollIntoView({ block: "center" }));
+    await page.screenshot({
+      path: test
+        .info()
+        .outputPath(
+          kind === "entity"
+            ? "task64-paused-entity.png"
+            : "task64-paused-preview.png",
+        ),
+    });
+    if (kind === "entity") {
+      const partial = page.getByText(/В обработанной части окна пока нет/);
+      await expect(partial).toBeVisible();
+      await expect(page.getByText(/В этом окне нет пригодных/)).toHaveCount(0);
+      await diagnosticViewport(page, partial, "task64-partial-entities", {
+        count: 0,
+        limit: 1,
+      });
+    }
+    await page.getByRole("button", { name: "Продолжить", exact: true }).click();
+    await expect(warning).toHaveCount(0);
+    await expect(button).toBeEnabled();
+    if (kind === "entity") {
+      await expect(page.getByText(/Найдено значений: 1/)).toBeVisible();
+      await expect(
+        page.getByText(/В обработанной части окна пока нет/),
+      ).toHaveCount(0);
+    }
+    expect(starts).toBe(1);
+    if (kind === "general") {
+      const requests: { body: string | null; key: string }[] = [];
+      await page.route("**/api/v1/aggregates", async (route) => {
+        if (route.request().method() !== "POST") return route.continue();
+        requests.push({
+          body: route.request().postData(),
+          key: route.request().headers()["idempotency-key"],
+        });
+        if (requests.length === 1)
+          return route.fulfill({
+            status: 503,
+            json: {
+              code: "unknown",
+              message: "Unknown",
+              request_id: "create",
+              details: null,
+            },
+          });
+        return route.fulfill({ status: 201, json: card() });
+      });
+      await button.click();
+      const retry = page.getByRole("button", {
+        name: "Повторить создание с тем же ключом",
+      });
+      await expect(retry).toBeVisible();
+      await page
+        .getByLabel("Длительность, секунды", { exact: true })
+        .fill("120");
+      await page
+        .getByLabel("Начало окна для расчёта", { exact: true })
+        .fill(calendarInputValue(config!.anchor));
+      await page
+        .getByRole("button", { name: "Проверить правило", exact: true })
+        .click();
+      await page
+        .getByRole("button", { name: "Предварительный расчёт", exact: true })
+        .click();
+      await expect(trialGroup).toBeVisible();
+      await retry.click();
+      const notice = page.getByText(
+        new RegExp("Прежний запрос подтверждён: " + MOCK),
+      );
+      await expect(notice).toBeVisible();
+      await expect(trialGroup.getByText(/Проба завершена/)).toBeVisible();
+      await expect(button).toBeEnabled();
+      await expect(notice).toBeVisible();
+      expect(starts).toBe(2);
+      expect(requests).toHaveLength(2);
+      expect(requests[0]).toEqual(requests[1]);
+      await diagnosticViewport(page, notice, "task64-prior-confirmed", {
+        count: 0,
+        limit: 1,
+      });
+    }
+  });
+}

@@ -1,6 +1,8 @@
 """Remove only a fixture-owned aggregate graph, retaining other tests' data."""
 
-from sqlalchemy import delete, select, update
+from contextlib import contextmanager
+
+from sqlalchemy import delete, event, select, update
 
 from app.models import (
     Aggregate,
@@ -12,9 +14,13 @@ from app.models import (
     AggregateLateEvent,
     AggregateMembership,
     AggregateRetentionState,
+    AggregateRun,
+    AggregateRunEvent,
+    AggregateRunGroup,
     AggregateSchedule,
     AggregateSnapshot,
     AggregateTimeExclusion,
+    AggregateWindowAttempt,
     Detector,
     DetectorCommand,
     DetectorEntityState,
@@ -27,6 +33,35 @@ from app.models import (
     HistoricalAggregatePoint,
     WorkingWindowPoint,
 )
+
+
+@contextmanager
+def source_workspaces(database, source_id):
+    """Keep the ownership link even when publication or revocation drops the attempt."""
+    attempts = {}
+
+    @event.listens_for(database.session_factory, "after_flush")
+    def remember_attempts(session, _context):
+        for row in session.new:
+            if isinstance(row, AggregateWindowAttempt):
+                attempts[row.attempt_id] = row.aggregate_id
+
+    try:
+        yield
+    finally:
+        event.remove(database.session_factory, "after_flush", remember_attempts)
+        with database.session_factory.begin() as session:
+            owned = set(session.scalars(select(Aggregate.id).where(
+                Aggregate.source_identity == source_id)))
+            run_ids = {key for key, aggregate_id in attempts.items() if aggregate_id in owned}
+            # Background previews and synchronous receipts both store their source in request.
+            run_ids.update(session.scalars(select(AggregateRun.id).where(
+                AggregateRun.request["source_id"].astext == str(source_id))))
+            if run_ids:
+                # All generations and result versions belong to the same run.
+                for model in (AggregateRunGroup, AggregateRunEvent):
+                    session.execute(delete(model).where(model.run_id.in_(run_ids)))
+                session.execute(delete(AggregateRun).where(AggregateRun.id.in_(run_ids)))
 
 
 def delete_aggregate(session, identity):

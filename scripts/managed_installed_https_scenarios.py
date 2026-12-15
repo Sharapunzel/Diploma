@@ -18,6 +18,7 @@ import httpx
 from sqlalchemy import func, select
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.cli import ADMIN_ROLE_ID
@@ -36,6 +37,11 @@ from app.repositories.sqlalchemy import SqlAlchemyUserRepository
 from app.repositories.sqlalchemy.managed_agents import SqlAlchemyManagedAgentRepository
 from app.services.implementations.events import LocalEventIdCodec
 from app.services.implementations.managed_agents import ManagedAgentService
+
+from managed_agent import __version__ as AGENT_VERSION
+
+# The TASK-53 measurements and the original HTTPS scenarios use a fixed release.
+BASELINE_VERSION = "0.1.8"
 
 
 def _run(*args: str, input_text: str | None = None, timeout: int = 180) -> str:
@@ -119,9 +125,13 @@ def _cursor(name: str, input_id: UUID) -> str:
                 "SELECT name,inode,offset FROM in_tail_files ORDER BY name,inode;")
 
 
-def _package(run: Path, *, version: str = "0.1.8") -> Path:
+def _deb_name(version: str) -> str:
+    return f"diploma-managed-agent_{version}+ubuntu2404_amd64.deb"
+
+
+def _package(run: Path, *, version: str = BASELINE_VERSION) -> Path:
     source = ROOT / "dist" / "managed-agent"
-    name = f"diploma-managed-agent_{version}+ubuntu2404_amd64.deb"
+    name = _deb_name(version)
     manifest = source / f"SHA256SUMS-{version}.txt"
     checks = {name: digest for digest, name in (
         line.split("  ", 1) for line in manifest.read_text(
@@ -137,6 +147,28 @@ def _package(run: Path, *, version: str = "0.1.8") -> Path:
     shutil.copy2(ROOT / "scripts" / "managed_agent_package_systemctl_stub.sh",
                  staged / "systemctl")
     return staged
+
+
+def _https_package(run: Path, *, merged_path: bool) -> tuple[Path, str]:
+    release = AGENT_VERSION if merged_path else BASELINE_VERSION
+    return _package(run, version=release), release
+
+
+def _install_agent(name: str, release: str) -> None:
+    _run("docker", "exec", name, "sh", "-c",
+         "apt-get update -qq >/tmp/apt.log 2>&1 && "
+         "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+         "--no-install-recommends passwd socat systemd util-linux sqlite3 >/tmp/apt.log 2>&1 && "
+         "install -d /probe/bin && install -d -m 700 /probe/state && "
+         "install -m 755 /probe/packages/systemctl /probe/bin/systemctl && "
+         'PATH=/probe/bin:$PATH dpkg -i "$1" >/tmp/dpkg.log 2>&1 && '
+         "printf 'ok installed HTTPS Tail\\n' > /tmp/managed-agent.log",
+         "sh", f"/probe/packages/{_deb_name(release)}", timeout=300)
+    version = _run("docker", "exec", name,
+                   "/opt/diploma-managed-agent/managed-agent", "version")
+    if version.partition(";")[0] != f"managed-agent {release}":
+        raise RuntimeError("installed agent version mismatch")
+    print(f"Installed {release} DEB and bundled Fluent Bit", flush=True)
 
 
 def _rule() -> dict:
@@ -292,7 +324,7 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
         raise ValueError("Archive E2E requires the isolated managed development Compose")
     if merged_path and not archive:
         raise ValueError("Merged path requires the isolated archive profile")
-    staged = _package(run)
+    staged, release = _https_package(run, merged_path=merged_path)
     name = f"{project}-installed-https"
     # A test-local TCP relay preserves the public hostname in TLS and Host while
     # reaching the Compose Nginx from the installed package container.
@@ -308,22 +340,7 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
              "--mount", f"type=bind,source={(run / 'ca.pem').resolve()},target=/probe/ca.pem,readonly",
              "ubuntu:24.04", "sleep", "infinity", timeout=90)
         container_started = True
-        _run("docker", "exec", name, "sh", "-c",
-             "apt-get update -qq >/tmp/apt.log 2>&1 && "
-             "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
-             "--no-install-recommends passwd socat systemd util-linux sqlite3 >/tmp/apt.log 2>&1 && "
-             "install -d /probe/bin && install -d -m 700 /probe/state && "
-             "install -m 755 /probe/packages/systemctl /probe/bin/systemctl && "
-             "PATH=/probe/bin:$PATH dpkg -i "
-             "/probe/packages/diploma-managed-agent_0.1.8+ubuntu2404_amd64.deb "
-             ">/tmp/dpkg.log 2>&1 && "
-             "printf 'ok installed HTTPS Tail\\n' > /tmp/managed-agent.log",
-             timeout=300)
-        version = _run("docker", "exec", name,
-                       "/opt/diploma-managed-agent/managed-agent", "version")
-        if "0.1.8" not in version:
-            raise RuntimeError("installed agent version mismatch")
-        print("Installed 0.1.8 DEB and bundled Fluent Bit", flush=True)
+        _install_agent(name, release)
         _run("docker", "exec", "-d", name, "sh", "-c",
              "socat TCP-LISTEN:443,bind=127.0.0.1,fork,reuseaddr "
              f"TCP:proxy:{proxy_port} >/tmp/relay.log 2>&1")
@@ -546,7 +563,7 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
                         and sum(log.raw == "ok installed HTTPS Tail resumed" for log in logs) == 1)
 
         _wait("installed Tail resume without duplicate", resumed, seconds=180)
-        print("Installed 0.1.8 DEB: setup, HTTPS, Tail, ECS, API card, active/paused samples and resume passed",
+        print(f"Installed {release} DEB: setup, HTTPS, Tail, ECS, API card, active/paused samples and resume passed",
               flush=True)
     except Exception:
         if container_started:

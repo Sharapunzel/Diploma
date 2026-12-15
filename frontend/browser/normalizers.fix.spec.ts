@@ -1,4 +1,4 @@
-﻿import { expect, test } from "@playwright/test";
+﻿import { expect, test, type Page } from "@playwright/test";
 
 const id = "00000000-0000-4000-8000-000000000090";
 const another = "00000000-0000-4000-8000-000000000091";
@@ -53,6 +53,21 @@ const respond = (body: unknown, status = 200) => ({
   body: status === 204 ? "" : JSON.stringify(body),
 });
 
+function emptyDependencies(path: string, url: URL) {
+  return (
+    path === "/normalizer-templates" ||
+    (path === "/sources" && url.searchParams.get("normalizer_id") === id)
+  );
+}
+
+async function confirmRemoval(page: Page) {
+  await page.getByRole("button", { name: "Удалить", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Удалить нормализатор?" });
+  await expect(dialog).toContainText("Сейчас найдено связей: 0.");
+  await dialog.getByRole("button", { name: "Удалить", exact: true }).click();
+  return dialog;
+}
+
 test("confirmed deletion survives list failure and retry", async ({ page }) => {
   let deleted = false;
   let failRead = true;
@@ -61,6 +76,7 @@ test("confirmed deletion survives list failure and retry", async ({ page }) => {
     const url = new URL(route.request().url());
     const path = url.pathname.replace("/api/v1", "");
     if (path === "/auth/session") return route.fulfill(respond(session));
+    if (emptyDependencies(path, url)) return route.fulfill(respond(data([])));
     if (path === "/normalizers" && deleted && failRead)
       return route.fulfill(
         respond({ code: "server_error", message: "read failed" }, 503),
@@ -81,11 +97,7 @@ test("confirmed deletion survives list failure and retry", async ({ page }) => {
   });
   await page.goto("/normalizers");
   await expect(page.getByText("Delete me")).toBeVisible();
-  await page.getByRole("button", { name: "Удалить" }).first().click();
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "Удалить" })
-    .click();
+  await confirmRemoval(page);
   await expect(page.getByText(/Нормализатор удалён\./)).toBeVisible();
   await expect(page.getByText(/Список ещё не сверен с сервером/)).toBeVisible();
   await page
@@ -108,8 +120,10 @@ test("unknown deletion result handles failed verification before a successful ch
   let checks = 0;
   let deletes = 0;
   await page.route("**/api/v1/**", async (route) => {
-    const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
+    const url = new URL(route.request().url());
+    const path = url.pathname.replace("/api/v1", "");
     if (path === "/auth/session") return route.fulfill(respond(session));
+    if (emptyDependencies(path, url)) return route.fulfill(respond(data([])));
     if (path === "/normalizers")
       return route.fulfill(
         respond(data(checks >= 2 ? [] : [record(id, "Uncertain")])),
@@ -132,16 +146,16 @@ test("unknown deletion result handles failed verification before a successful ch
     return route.fulfill(respond(null));
   });
   await page.goto("/normalizers");
-  await page.getByRole("button", { name: "Удалить" }).first().click();
-  const dialog = page.getByRole("dialog");
-  await dialog.getByRole("button", { name: "Удалить" }).click();
+  const dialog = await confirmRemoval(page);
   await expect(dialog.getByText(/Результат запроса неизвестен/)).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Удалить" })).toBeDisabled();
   await dialog.getByRole("button", { name: "Обновить состояние" }).click();
+  await expect.poll(() => checks).toBe(1);
   await expect(dialog.getByText(/Результат запроса неизвестен/)).toBeVisible();
   await dialog.getByRole("button", { name: "Обновить состояние" }).click();
   await expect(dialog).toHaveCount(0);
   await expect(page.getByText(/Нормализатор удалён/)).toBeVisible();
+  expect(checks).toBe(2);
   expect(deletes).toBe(1);
 });
 
@@ -154,6 +168,7 @@ test("deleting the sole row on a later page returns to the previous page", async
     const url = new URL(route.request().url());
     const path = url.pathname.replace("/api/v1", "");
     if (path === "/auth/session") return route.fulfill(respond(session));
+    if (emptyDependencies(path, url)) return route.fulfill(respond(data([])));
     if (path === "/normalizers") {
       const offset = Number(url.searchParams.get("offset") || 0);
       offsets.push(offset);
@@ -183,11 +198,7 @@ test("deleting the sole row on a later page returns to the previous page", async
   await page.goto("/normalizers");
   await page.getByRole("listitem", { name: "2" }).last().click();
   await expect(page.getByText("Last row")).toBeVisible();
-  await page.getByRole("button", { name: "Удалить" }).first().click();
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "Удалить" })
-    .click();
+  await confirmRemoval(page);
   await expect(page.getByText("First page")).toBeVisible();
   expect(offsets.at(-1)).toBe(0);
 });
@@ -201,6 +212,8 @@ test("latest sources page wins when responses arrive out of order", async ({
     const url = new URL(route.request().url());
     const path = url.pathname.replace("/api/v1", "");
     if (path === "/auth/session") return route.fulfill(respond(session));
+    if (path === "/normalizer-templates")
+      return route.fulfill(respond(data([])));
     if (path === "/normalizers")
       return route.fulfill(respond(data([record(id, "With sources")])));
     if (path === "/sources") {

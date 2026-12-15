@@ -1465,17 +1465,25 @@ test("new ingestion routes show real evidence, permissions and responsive layout
   await expect(
     wizard.getByText(/Доступно 50 из первых 50 записей/),
   ).toBeVisible();
-  await wizard
-    .getByRole("combobox", { name: "Запись для проверки правила" })
-    .locator("xpath=../..")
-    .click();
-  await browser
-    .locator(".ant-select-dropdown:visible .rc-virtual-list-holder")
-    .last()
-    .evaluate((element) => {
-      element.scrollTop = element.scrollHeight;
-    });
-  await browser.getByText("Запись 50: old sample 50").last().click();
+  const sampleChooser = wizard.getByRole("combobox", {
+    name: "Запись для проверки правила",
+  });
+  await sampleChooser.locator("xpath=../..").click();
+  const firstSample = browser.getByRole("option", {
+    name: "Запись 1: old sample 1",
+    exact: true,
+  });
+  await expect(firstSample).toHaveAttribute("aria-selected", "true");
+  // rc-select restores the selected row after opening. Let it settle before
+  // navigating from the first row to the last via the virtual list itself.
+  await sampleChooser.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+  await sampleChooser.press("ArrowUp");
+  await browser.getByText("Запись 50: old sample 50", { exact: true }).click();
   await expect(
     wizard.getByText("old sample 50", { exact: true }),
   ).toBeVisible();

@@ -569,7 +569,7 @@ def test_controlled_load_rules_use_the_real_catalog_grammar_and_unchanged_limits
     assert len({rule.sha256 for rule in compiled}) == 3
     assert limits.preview_rows == 100000 and limits.total_memory_mb == 256
     assert limits.work_mem_mb == 32 and limits.array_elements == 4096
-    assert execution_policy(300)["hard_budget_seconds"] == 30
+    assert execution_policy(300)["hard_budget_seconds"] == 240
 
 
 def test_latency_summary_uses_all_real_nonnegative_samples_and_retains_maximum():
@@ -840,7 +840,10 @@ def test_frozen_bootstrap_keeps_520_history_windows_after_more_than_300_seconds_
         calls.append("validate")
         return SimpleNamespace(rule_hash="a" * 64)
 
-    def preview(body):
+    expected_actor = actor.id
+
+    def preview(body, *, actor):
+        assert actor == expected_actor
         assert isinstance(body, AggregatePreviewRequest) and body.time_basis == "event_time"
         calls.append("preview")
 
@@ -908,6 +911,78 @@ def test_test_only_overlay_mounts_only_owned_files_readonly_and_preserves_resour
         for mount in service["volumes"]:
             assert mount["read_only"] and Path(mount["source"]).is_relative_to(tmp_path)
     assert json.loads(clock.read_text(encoding="utf-8")) == {"aggregates": {}}
+
+
+def _read_spawned_clock(identity):
+    import os
+    import time
+
+    from app.aggregation.event_time import OperationBudget
+    from app.repositories.sqlalchemy.aggregates import SqlAlchemyAggregateRepository
+    from app.services.implementations.aggregate_retention import (
+        AggregateRetentionService,
+    )
+
+    # Only the SQL session is simulated. The actual entry script must have
+    # installed the clock before this job executes in the spawned process.
+    session = Mock()
+    session.scalar.return_value = datetime(2026, 1, 1, tzinfo=UTC)
+    repository = SqlAlchemyAggregateRepository(session)
+    repository.get(identity)
+    window = repository.now()
+    started = time.monotonic()
+    assert started <= OperationBudget(1).started <= time.monotonic()
+    repository.maintenance_budget = Mock()
+    maintenance = []
+
+    def missing_aggregate(_model, _identity):
+        maintenance.append(repository.now())
+
+    session.get.side_effect = missing_aggregate
+    service = AggregateRetentionService(repository, SimpleNamespace(read_snapshot=nullcontext))
+    assert service.maintain(identity)["status"] == "inactive"
+    return os.getpid(), window, repository.now(), repository.execution_now(), maintenance
+
+
+def test_spawned_aggregate_reads_profile_clock_and_keeps_physical_maintenance(tmp_path, monkeypatch):
+    import multiprocessing
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+
+    overlay, path = controlled_clock_overlay(tmp_path)
+    worker = yaml.safe_load(overlay.read_text(encoding="utf-8"))["services"]["aggregate-worker"]
+    _, script, kind = worker["command"]
+    entry = tmp_path / Path(script).name
+    entry.write_bytes((path.parent / "worker.py").read_bytes())
+    # Give spawn exactly the file-based main used by the container, including
+    # the hyphenated filename, instead of re-importing the pytest entrypoint.
+    monkeypatch.setattr(sys.modules["__main__"], "__file__", str(entry), raising=False)
+    monkeypatch.setattr(sys.modules["__main__"], "__spec__", None)
+    monkeypatch.setattr(sys, "argv", [str(entry), kind])
+    monkeypatch.setenv("AGGREGATE_TEST_CLOCK", str(path))
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://localhost/diploma_test")
+    monkeypatch.delenv("DATABASE_URL_FILE", raising=False)
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    identity, other = UUID(int=1), UUID(int=2)
+    physical = datetime(2026, 1, 1, tzinfo=UTC)
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
+        for day in (16, 17):
+            moment = datetime(2026, 11, day, tzinfo=UTC)
+            write_clock(path, {str(identity): moment.isoformat()})
+            pid, *observed = pool.submit(_read_spawned_clock, identity).result(timeout=30)
+            assert pid != os.getpid()
+            assert observed == [moment, moment, physical, [physical]]
+            assert pool.submit(_read_spawned_clock, other).result(timeout=30) == (
+                pid, physical, physical, physical, [physical])
+
+
+def test_profile_clock_refuses_other_database_before_installation(tmp_path, monkeypatch):
+    url_file = tmp_path / "url"
+    url_file.write_text("postgresql+psycopg://localhost/not_a_test_target", encoding="utf-8")
+    monkeypatch.setenv("DATABASE_URL_FILE", str(url_file))
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://localhost/diploma_test")
+    with pytest.raises(ValueError, match="disposable profile database"):
+        clock_module()._install_profile_clock()
 
 
 def test_clock_targets_are_explicit_and_new_moments_replace_only_the_owned_atomic_file(tmp_path):
@@ -1022,6 +1097,7 @@ def test_window_and_maintenance_clock_domains_are_thread_local(tmp_path):
 
 def test_online_metrics_are_bounded_use_real_measurements_and_preserve_unknown_memory(tmp_path, monkeypatch):
     from app.aggregation.event_time import EventTimeBudgetError, OperationBudget
+    from app.aggregation.worker_admission import AggregateJob
     from app.repositories.sqlalchemy.aggregates import SqlAlchemyAggregateRepository
     from app.services.implementations.aggregate_execution import (
         AggregateExecutionService,
@@ -1096,7 +1172,7 @@ def test_online_metrics_are_bounded_use_real_measurements_and_preserve_unknown_m
         return original_clock()
 
     monkeypatch.setattr(module.time, "monotonic", clock)
-    outcome = worker._execute(SimpleNamespace(kind="maintenance", aggregate_id=UUID(int=1)))
+    outcome = worker._execute(AggregateJob(UUID(int=1), "maintenance", original_clock()))
     assert len(clock_calls) == 2  # Only the original worker's start/completion reads.
     assert outcome["result"] is original_result
     assert set(outcome) == {"result", "started", "completed", "started_at", "completed_at"}
@@ -1437,11 +1513,11 @@ def computed_load_point():
         "close_not_before_at": "2026-11-17T00:00:00Z", "features": [
             {"key": "events", "value": 2, "reason": None, "invalid_count": 0},
             {"key": "pids", "value": 2, "reason": None, "invalid_count": 0}],
-        "execution": {"policy_version": "window_execution_v1", "soft_latency_seconds": 5,
-            "hard_budget_seconds": 30, "calculation_status": "computed", "attempt_id": str(UUID(int=2)),
+        "execution": {"policy_version": "window_execution_v2", "soft_latency_seconds": 5,
+            "hard_budget_seconds": 240, "calculation_status": "computed", "attempt_id": str(UUID(int=2)),
             "origin": "online", "window_index": 520, "elapsed_seconds": .2,
             "calculation_reason": None, "measured_through": "before_commit",
-            "started_at": "2026-11-17T00:00:00Z", "execution_deadline_at": "2026-11-17T00:00:30Z"}}
+            "started_at": "2026-11-17T00:00:00Z", "execution_deadline_at": "2026-11-17T00:04:00Z"}}
 
 
 @pytest.mark.parametrize("change", [None, "uncomputed", "wrong_value", "null", "boolean", "invalid", "order",
@@ -1461,9 +1537,9 @@ def test_positive_load_cannot_pass_using_terminal_failure_or_inexact_features(ch
     elif change == "order":
         point["features"].reverse()
     elif change == "expired_execution":
-        point["execution"]["elapsed_seconds"] = 30.001
+        point["execution"]["elapsed_seconds"] = 240.001
     elif change == "renewed_deadline":
-        point["execution"]["execution_deadline_at"] = "2026-11-17T00:00:31Z"
+        point["execution"]["execution_deadline_at"] = "2026-11-17T00:04:01Z"
     elif change == "wrong_measurement":
         point["execution"]["measured_through"] = "commit_ack"
     def check():
@@ -1502,11 +1578,11 @@ def test_job_measurements_separate_discovery_fifo_dispatch_and_soft_excess():
 
 def test_confirmed_late_ack_is_not_relabelled_as_an_execution_timeout():
     step = traced_load_step()
-    step.update(point_commit_start_monotonic=42.1, point_commit_ack_monotonic=43,
-        commit_observed_monotonic=43.3, total_seconds=31)
-    step["job_trace"]["execute_completed_monotonic"] = 43.2
+    step.update(point_commit_start_monotonic=252.1, point_commit_ack_monotonic=253,
+        commit_observed_monotonic=253.3, total_seconds=241)
+    step["job_trace"]["execute_completed_monotonic"] = 253.2
     assert measured_job_trace(step, 6, 300)["late_commit_ack"]
-    step["point_commit_start_monotonic"] = 42.3
+    step["point_commit_start_monotonic"] = 252.3
     with pytest.raises(AssertionError, match="computed_publication_started_after_hard_budget"):
         measured_job_trace(step, 6, 300)
 

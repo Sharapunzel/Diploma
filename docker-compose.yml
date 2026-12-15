@@ -236,6 +236,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 70s
     environment:
+      AGGREGATE_PROCESSES: ${AGGREGATE_PROCESSES:-4}
       ARCHIVE_ROOT: /var/lib/diploma/archive
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-diploma_user}:${POSTGRES_PASSWORD:-diploma_password}@postgres:5432/${POSTGRES_DB:-diploma_db}
     volumes:

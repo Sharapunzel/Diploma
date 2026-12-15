@@ -308,6 +308,7 @@ def setup(database, catalog, request):
         aggregate = build_aggregate_service(session, catalog)
         aggregate.repository.now = lambda: now - timedelta(seconds=120)
         checked = aggregate.validate(body)
+        aggregate.preview(body, actor=UUID(int=1))
         card = aggregate.create(CreateAggregateRequest(**body.model_dump(), name="Synthetic count",
             rule_hash=checked.rule_hash), UUID(int=1), str(uuid4()))
     return SimpleNamespace(card=card, anchor=anchor, cutoff=now - timedelta(seconds=120),

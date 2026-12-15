@@ -292,6 +292,66 @@ export const AggregateCardPage = observer(() => {
                   " · Прежний расчёт остановлен"}
                 {a.active_cleanup_id && " · Очистка истории"}
               </dd>
+              {a.current_attempt && (
+                <>
+                  <dt>Текущая попытка</dt>
+                  <dd>
+                    {a.current_attempt.phase
+                      ? {
+                          preparing: "Подготовка снимка",
+                          calculating: "Расчёт признаков",
+                          waiting:
+                            a.last_error === "aggregate_disk_unavailable"
+                              ? "Ожидание освобождения места"
+                              : a.last_error === "archive_root_unavailable" ||
+                                  a.last_error === "archive_unavailable" ||
+                                  a.last_error === "archive_corrupt"
+                                ? "Ожидание восстановления архива"
+                                : "Ожидание процесса",
+                          paused: "Расчёт на паузе",
+                          publishing: "Сохранение результата",
+                          stalled: "Нет прогресса, ожидается восстановление",
+                        }[a.current_attempt.phase]
+                      : {
+                          running: "Расчёт начат",
+                          retryable: "Ожидает повторного запуска",
+                          finalizing: "Проверяется сохранение результата",
+                        }[a.current_attempt.state]}{" "}
+                    ·{" "}
+                    {a.current_attempt.origin === "online"
+                      ? "текущее окно"
+                      : "историческое окно"}{" "}
+                    № {exact(a.current_attempt.window_index)}. Активное время{" "}
+                    {exact(a.current_attempt.elapsed_seconds)} с.
+                    {a.current_attempt.phase && (
+                      <>
+                        <p>
+                          Обработано событий{" "}
+                          {exact(a.current_attempt.processed_events ?? null)}
+                          {a.current_attempt.total_events != null &&
+                            ` из ${exact(a.current_attempt.total_events)}`}
+                          . Ожидание{" "}
+                          {a.current_attempt.queue_seconds == null
+                            ? "не измерено"
+                            : `${exact(a.current_attempt.queue_seconds)} с`}
+                          .
+                        </p>
+                        <p>
+                          Память процесса при последнем замере (RSS){" "}
+                          {a.current_attempt.process_rss_bytes == null
+                            ? "не измерена"
+                            : `${exact(a.current_attempt.process_rss_bytes)} байт`}
+                          . Пик{" "}
+                          {a.current_attempt.process_peak_bytes == null
+                            ? "не измерен"
+                            : `${exact(a.current_attempt.process_peak_bytes)} байт`}
+                          . Память PostgreSQL учитывается отдельно.
+                        </p>
+                      </>
+                    )}
+                  </dd>
+                </>
+              )}
               <dt>Конец следующего окна по расписанию</dt>
               <dd>
                 <Time value={a.next_scheduled_at} zone={zone} />
@@ -340,7 +400,15 @@ export const AggregateCardPage = observer(() => {
             {a.last_error && (
               <AggregateNotice
                 type="warning"
-                message="Расчёт временно недоступен. Обновите состояние; при повторении обратитесь к администратору."
+                message={
+                  a.last_error === "aggregate_disk_unavailable"
+                    ? "Недостаточно места для расчёта. Позиция окна сохранена. Проверьте свободное место и квоту, затем поставьте агрегат на паузу и возобновите расчёт."
+                    : a.last_error === "archive_root_unavailable" ||
+                        a.last_error === "archive_unavailable" ||
+                        a.last_error === "archive_corrupt"
+                      ? `${a.last_error === "archive_corrupt" ? "Архив повреждён." : "Архив недоступен."} Позиция окна сохранена. Восстановите доступ к целому архиву, затем поставьте агрегат на паузу и возобновите расчёт.`
+                      : "Расчёт временно недоступен. Обновите состояние; при повторении обратитесь к администратору."
+                }
                 description={<Time value={a.last_error_at} zone={zone} />}
               />
             )}

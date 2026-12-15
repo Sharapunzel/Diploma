@@ -66,6 +66,7 @@ test("admin edits a draft, previews only log and confirms deletion", async ({
   page,
 }) => {
   let saved = record();
+  let deleted = false;
   const mutations: { path: string; body: unknown }[] = [];
   await page.route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url());
@@ -81,10 +82,15 @@ test("admin edits a draft, previews only log and confirms deletion", async ({
         "sources.read",
       ]);
     else if (path === "/normalizers" && method === "GET")
-      body = pageData([saved]);
+      body = pageData(deleted ? [] : [saved]);
+    else if (path === "/normalizer-templates") body = pageData([]);
     else if (path === "/normalizers/block-types") body = blockTypes;
     else if (path === `/normalizers/${id}` && method === "GET") body = saved;
-    else if (path === "/sources") body = pageData([]);
+    else if (
+      path === "/sources" &&
+      url.searchParams.get("normalizer_id") === id
+    )
+      body = pageData([]);
     else if (path === "/ecs/fields")
       body = pageData([
         {
@@ -97,11 +103,14 @@ test("admin edits a draft, previews only log and confirms deletion", async ({
       ]);
     else if (path === "/normalizers/preview") {
       const payload = route.request().postDataJSON();
+      const variant = payload.rule.variants[0].key;
       mutations.push({ path, body: payload });
       body = {
         status: "partial",
-        variant_key: "event",
+        variant_key: variant,
         ecs_data: {
+          "@timestamp": payload.sample.timestamp,
+          ecs: { version: "9.4.0" },
           event: { original: payload.sample.log },
           message: payload.sample.log,
         },
@@ -109,14 +118,14 @@ test("admin edits a draft, previews only log and confirms deletion", async ({
         diagnostics: [
           {
             code: "event_time_fallback",
-            variant: "event",
+            variant,
             block: null,
             field: null,
           },
         ],
         trace: [
           {
-            variant: "event",
+            variant,
             block: "message",
             candidate: null,
             result: "mapped",
@@ -130,6 +139,7 @@ test("admin edits a draft, previews only log and confirms deletion", async ({
       body = saved;
     } else if (path === `/normalizers/${id}` && method === "DELETE") {
       mutations.push({ path, body: null });
+      deleted = true;
       status = 204;
     }
     await route.fulfill({
@@ -197,7 +207,13 @@ test("admin edits a draft, previews only log and confirms deletion", async ({
     .fill("demo synthetic");
   const previewStart = Date.now();
   await page.getByRole("button", { name: "Проверить черновик" }).dblclick();
-  await expect(page.getByText("Частично обработано (partial)")).toBeVisible();
+  const debug = page.getByLabel("Отладка");
+  const feedback = debug.getByRole("alert").filter({
+    hasText: "Нормализация сработала частично",
+  });
+  await expect(feedback).toBeVisible();
+  await expect(feedback).toContainText("Не получено @timestamp из правила");
+  await expect(debug.getByText("Вариант: corrected")).toBeVisible();
   expect(
     mutations.filter((item) => item.path === "/normalizers/preview"),
   ).toHaveLength(1);
@@ -211,11 +227,13 @@ test("admin edits a draft, previews only log and confirms deletion", async ({
   await expect(
     page.getByText(`Служебное время ручной проверки: ${sentTime}`),
   ).toBeVisible();
+  await debug.getByText("Технические подробности проверки").click();
+  await expect(debug.getByText(/\(event_time_fallback\)/)).toBeVisible();
   await expect(
-    page.getByText("Поле сопоставлено (mapped)", { exact: false }),
+    debug.getByText("corrected / message: Поле сопоставлено (mapped)"),
   ).toBeVisible();
-  const ecsWindow = page
-    .getByText("ECS", { exact: true })
+  const ecsWindow = debug
+    .getByRole("heading", { name: "ECS", exact: true })
     .locator("xpath=following-sibling::pre[1]");
   await expect(ecsWindow).toHaveAttribute("class", /preview/);
   expect(
@@ -223,7 +241,7 @@ test("admin edits a draft, previews only log and confirms deletion", async ({
       (element) => getComputedStyle(element).borderTopWidth,
     ),
   ).not.toBe("0px");
-  await page.getByRole("button", { name: "Сохранить" }).click();
+  await page.getByRole("button", { name: "Сохранить", exact: true }).click();
   await expect(
     page.getByText("Нормализатор сохранён, версия 2."),
   ).toBeVisible();
@@ -246,25 +264,32 @@ test("admin edits a draft, previews only log and confirms deletion", async ({
   ).toBe("fixed");
   expect((mutations[1].body as { version: number }).version).toBe(1);
   await page.getByRole("link", { name: "← К списку" }).click();
-  await page.getByRole("button", { name: "Удалить" }).first().click();
-  await expect(
-    page.getByRole("dialog").getByText(/источники выключатся/),
-  ).toBeVisible();
+  const remove = page
+    .getByRole("row", { name: /Demo rule/ })
+    .getByRole("button", { name: "Удалить", exact: true });
+  await remove.click();
+  const dialog = page.getByRole("dialog", { name: "Удалить нормализатор?" });
+  await expect(dialog).toContainText("Сейчас найдено связей: 0.");
+  await expect(dialog).toContainText("Сохранённые события останутся.");
+  await expect(dialog).toContainText(
+    "Для удаления сначала остановите, дренируйте и отвяжите все связанные источники.",
+  );
+  await dialog.getByRole("button", { name: "Отмена" }).click();
+  await expect(dialog).toBeHidden();
   expect(
     mutations.filter(
       (item) => item.path === `/normalizers/${id}` && item.body === null,
     ),
   ).toHaveLength(0);
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "Отмена" })
-    .click();
-  await page.getByRole("button", { name: "Удалить" }).first().click();
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "Удалить" })
-    .click();
+  await remove.click();
+  await dialog.getByRole("button", { name: "Удалить", exact: true }).click();
   await expect(page.getByText(/Нормализатор удалён\./)).toBeVisible();
+  await expect(remove).toHaveCount(0);
+  expect(
+    mutations.filter(
+      (item) => item.path === `/normalizers/${id}` && item.body === null,
+    ),
+  ).toHaveLength(1);
 });
 
 test("read-only user cannot call mutation or preview APIs on mobile", async ({
@@ -344,11 +369,23 @@ test("invalid import and version conflict preserve the local draft", async ({
 }) => {
   let updates = 0;
   await page.route("**/api/v1/**", async (route) => {
-    const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
+    const url = new URL(route.request().url());
+    const path = url.pathname.replace("/api/v1", "");
     let body: unknown = null;
     let status = 200;
     if (path === "/auth/session")
-      body = session(["normalizers.read", "normalizers.write", "events.read"]);
+      body = session([
+        "normalizers.read",
+        "normalizers.write",
+        "events.read",
+        "sources.read",
+      ]);
+    else if (path === "/normalizer-templates") body = pageData([]);
+    else if (
+      path === "/sources" &&
+      url.searchParams.get("normalizer_id") === id
+    )
+      body = pageData([]);
     else if (path === "/normalizers/block-types") body = blockTypes;
     else if (
       path === `/normalizers/${id}` &&
@@ -391,12 +428,17 @@ test("invalid import and version conflict preserve the local draft", async ({
   await page
     .getByRole("textbox", { name: "Имя", exact: true })
     .fill("My unsaved draft");
-  await page.getByRole("button", { name: "Сохранить" }).click();
+  const save = page.getByRole("button").filter({ hasText: /^Сохранить$/ });
+  await expect(save).toHaveAccessibleName("Сохранить");
+  await expect(save).toBeEnabled();
+  await save.click();
   await expect(page.getByText(/Черновик сохранён локально/)).toBeVisible();
   await expect(
     page.getByRole("textbox", { name: "Имя", exact: true }),
   ).toHaveValue("My unsaved draft");
-  await expect(page.getByRole("button", { name: "Сохранить" })).toBeDisabled();
+  await expect(save).toBeVisible();
+  await expect(save).toBeDisabled();
+  await expect(editor).toHaveValue(original);
   expect(updates).toBe(1);
   await page.getByRole("link", { name: "← К списку" }).click();
   await expect(

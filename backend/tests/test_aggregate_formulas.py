@@ -265,14 +265,15 @@ def test_real_legacy_receipt_replays_with_head_document(api_database, api_source
 def test_extended_api_validate_preview_create_card_copy_and_points(api_database, api_source, catalog):
     import os
 
+    from fastapi import Depends
+    from fastapi.testclient import TestClient
+
     from app.config import Settings
     from app.core.security import hash_password
     from app.db import get_session
     from app.dependencies import get_aggregate_service
     from app.main import create_app
     from app.models import User
-    from fastapi import Depends
-    from fastapi.testclient import TestClient
 
     app = create_app(Settings(environment="test", database_url=os.environ["TEST_DATABASE_URL"]), database=api_database,
         ecs_catalog=catalog, start_consumers=False)
@@ -311,12 +312,13 @@ def test_extended_api_validate_preview_create_card_copy_and_points(api_database,
 def test_http_db_replay_rejects_explicit_null_without_changing_receipt(api_database, api_source, catalog, op, nested):
     import os
 
+    from fastapi.testclient import TestClient
+    from sqlalchemy import func, select
+
     from app.config import Settings
     from app.core.security import hash_password
     from app.main import create_app
     from app.models import Aggregate, User
-    from fastapi.testclient import TestClient
-    from sqlalchemy import func, select
 
     app = create_app(Settings(environment="test", database_url=os.environ["TEST_DATABASE_URL"]),
         database=api_database, ecs_catalog=catalog, start_consumers=False)
@@ -337,6 +339,8 @@ def test_http_db_replay_rejects_explicit_null_without_changing_receipt(api_datab
         validation = client.post("/api/v1/aggregates/validate", headers=headers,
             json={name: body[name] for name in ("source_id", "schedule", "aggregate_rule")})
         assert validation.status_code == 200, validation.text
+        confirmed = client.post("/api/v1/aggregates/preview", headers=headers, json=body)
+        assert confirmed.status_code == 200, confirmed.text
         body.update(name="Replay contract", rule_hash=validation.json()["rule_hash"])
         created = client.post("/api/v1/aggregates", headers=headers, json=body)
         assert created.status_code == 201, created.text

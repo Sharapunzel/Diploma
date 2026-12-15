@@ -91,7 +91,7 @@ def create(database, payload):
             schedule={"boundary": anchor, "timezone": "UTC", "duration_seconds": 300})
         checked = service.validate(body)
         preview = AggregatePreviewRequest(**body.model_dump(), window_start_utc=anchor, time_basis="event_time")
-        service.preview(preview)
+        service.preview(preview, actor=actor.id)
         card = service.create(CreateAggregateRequest(**preview.model_dump(), name=payload["name"],
             rule_hash=checked.rule_hash), actor.id, str(uuid4()))
         assert card.online_start_index == 520

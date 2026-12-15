@@ -15,6 +15,12 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import psycopg
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from psycopg import sql
+from sqlalchemy import func, select
+from sqlalchemy.engine import make_url
+
 from app.adapters.detector_lock import DetectorSessionLock
 from app.adapters.model_runtime import ModelRuntime
 from app.adapters.pgoutput import PgOutputDecoder
@@ -40,11 +46,6 @@ from app.repositories.sqlalchemy.processing import SqlAlchemyProcessingRepositor
 from app.schemas.aggregates import AggregatePreviewRequest, CreateAggregateRequest
 from app.services.implementations.availability_materializer import AvailabilityMaterializer
 from app.services.implementations.input_attestations import canonical_payload, ingest_attestation
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from psycopg import sql
-from sqlalchemy import func, select
-from sqlalchemy.engine import make_url
 
 
 def wait_until(moment):
@@ -220,6 +221,7 @@ def create_formula(fixture):
     with fixture.database.session_factory() as session:
         api = fixture.aggregates(session)
         checked = api.validate(body)
+        api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Formula RCF",
             rule_hash=checked.rule_hash), UUID(int=1), str(uuid4()))
     start = card.anchor_utc + timedelta(seconds=card.next_index * 2)

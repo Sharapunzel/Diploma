@@ -24,6 +24,8 @@ import { FieldLabel } from "./AggregateHelp";
 import { BudgetView } from "./BudgetView";
 import { AggregateNotice } from "./AggregateNotice";
 import styles from "./Aggregates.module.css";
+const partialMessage =
+  "Окно ещё не рассчитано полностью. Значения признаков могут измениться";
 export const AggregateCreatePage = observer(() => {
   const [params] = useSearchParams(),
     from = params.get("copy") || "",
@@ -338,10 +340,12 @@ export const AggregateCreatePage = observer(() => {
             <p>
               Исходная граница и длительность из параметров процесса задают
               сетку последовательных окон. Выберите начало одного уже
-              завершённого окна той же длительности: сначала проверьте правило,
-              затем выполните пробный расчёт. Он не создаёт агрегат и не
-              сохраняет точку истории. Корректное правило само по себе не
-              гарантирует полноту данных и пригодность значений для модели.
+              завершённого окна той же длительности. Проверьте правило и
+              запустите пробу. После первой порции можно создать агрегат. Проба
+              не сохраняет точку истории. После подтверждения паузы результат
+              хранится 24 часа. За это время пробу можно продолжить или создать
+              агрегат. Рабочее окно будет рассчитано отдельно по полному составу
+              событий.
             </p>
             <div className={styles.grid}>
               <CalendarTime
@@ -378,12 +382,84 @@ export const AggregateCreatePage = observer(() => {
             {!store.unknownCreate && store.error !== null && (
               <AggregateError error={store.error} />
             )}
+            {store.creationNotice && (
+              <AggregateNotice
+                type="success"
+                role="status"
+                message={store.creationNotice}
+              />
+            )}
             {store.success && (
               <AggregateNotice
                 type="success"
                 role="status"
                 message={store.success}
               />
+            )}
+            {store.trial && (
+              <div className={styles.stack} role="group" aria-label="Проба">
+                <p role="status">
+                  {store.trial.state === "running" && <Spin size="small" />}{" "}
+                  {store.checkingCommand
+                    ? "Уточняем состояние пробы после команды"
+                    : store.stopping
+                      ? "Ожидаем подтверждения остановки пробы"
+                      : {
+                          queued: "Ожидает свободного процесса",
+                          running: "Идёт расчёт",
+                          paused: "Проба на паузе",
+                          complete: "Проба завершена",
+                          failed: "Ошибка расчёта",
+                          discard: "Проба отменена",
+                        }[store.trial.state]}
+                  . Обработано событий {store.trial.processed_events}
+                  {store.trial.total_events !== null &&
+                    ` из ${store.trial.total_events}`}
+                  .
+                  {!store.preview &&
+                    store.activeTrial &&
+                    !store.stopping &&
+                    !store.checkingCommand &&
+                    " Значения появятся после первой порции."}
+                </p>
+                {store.commandError && !store.checkingCommand && (
+                  <AggregateError error={store.commandError} />
+                )}
+                {store.activeTrial &&
+                  !store.stopping &&
+                  !store.checkingCommand && (
+                    <div className={styles.toolbar}>
+                      <Button
+                        loading={store.lifecycle.isPending("trial-command")}
+                        disabled={store.busy}
+                        onClick={() =>
+                          void store.controlTrial(
+                            store.trial?.state === "paused"
+                              ? "resume"
+                              : "pause",
+                          )
+                        }
+                      >
+                        {store.trial.state === "paused"
+                          ? "Продолжить"
+                          : "Пауза"}
+                      </Button>
+                      <Button
+                        disabled={store.busy}
+                        onClick={() => void store.controlTrial("cancel")}
+                      >
+                        Отменить
+                      </Button>
+                    </div>
+                  )}
+              </div>
+            )}
+            {store.partial && (
+              <p className={styles.notice} role="status">
+                <strong>{partialMessage}</strong>.
+                {store.kind === "entity" &&
+                  " Список сущностей может пополниться."}
+              </p>
             )}
             <div className={styles.toolbar}>
               <Button
@@ -409,6 +485,7 @@ export const AggregateCreatePage = observer(() => {
                   !store.validation ||
                   !validInstant(store.window) ||
                   !!windowError ||
+                  store.activeTrial ||
                   !windowInfo?.completed ||
                   store.busy
                 }
@@ -445,6 +522,11 @@ export const AggregateCreatePage = observer(() => {
             )}
             {store.preview && (
               <>
+                {store.partial && (
+                  <p className={styles.notice}>
+                    <strong>{partialMessage}</strong>.
+                  </p>
+                )}
                 {store.preview.kind === "entity" && (
                   <div className={styles.stack}>
                     <p>
@@ -467,7 +549,7 @@ export const AggregateCreatePage = observer(() => {
                         label: `${item.value_json} · ${item.value_type} · ${String(item.event_count)} событий`,
                       }))}
                     />
-                    {store.preview.entity_total === 0 && (
+                    {store.preview.entity_total === 0 && !store.partial && (
                       <p>
                         В этом окне нет пригодных значений группировки. Точки
                         сущностей не создаются.
@@ -488,6 +570,7 @@ export const AggregateCreatePage = observer(() => {
                 )}
                 <ResultView
                   result={store.preview}
+                  partial={store.partial}
                   zone={zone}
                   showBudget={false}
                 />

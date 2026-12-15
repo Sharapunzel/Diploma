@@ -279,6 +279,18 @@ class SqlAlchemyEventArchiveRepository:
             statement = statement.where(EventArchiveFrame.max_event_time >= start)
         if end is not None:
             statement = statement.where(EventArchiveFrame.min_event_time < end)
+        if start is not None or end is not None:
+            # Frame extrema can straddle a gap. Qualify each candidate against
+            # active locators in this same snapshot before opening its file.
+            records = select(EventArchiveEvent.event_id).where(
+                EventArchiveEvent.source_identity == source_identity,
+                EventArchiveEvent.part_id == EventArchiveFrame.part_id,
+                EventArchiveEvent.frame_ordinal == EventArchiveFrame.ordinal)
+            if start is not None:
+                records = records.where(EventArchiveEvent.event_time >= start)
+            if end is not None:
+                records = records.where(EventArchiveEvent.event_time < end)
+            statement = statement.where(exists(records))
         if after is not None:
             statement = statement.where(or_(
                 EventArchivePart.id > after[0],

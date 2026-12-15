@@ -106,9 +106,7 @@ test("create and preview errors point to the exact draft field without losing da
   await page
     .getByRole("textbox", { name: "Полный JSON RuleV1" })
     .fill(JSON.stringify(rule));
-  await page
-    .getByRole("button", { name: "Блоки", exact: true, exact: true })
-    .click();
+  await page.getByRole("button", { name: "Блоки", exact: true }).click();
   await page
     .getByRole("textbox", { name: "Имя", exact: true })
     .fill("Draft name");
@@ -279,7 +277,10 @@ test("condition spaces, contextual help and preview causes stay explicit", async
     .fill("other");
   await expect(page.getByText("Результат устарел")).toBeVisible();
   await page.getByRole("button", { name: "Проверить черновик" }).click();
-  await expect(page.getByText(/Ни одно условие не подошло/)).toBeVisible();
+  await expect(
+    page.getByText(/Ни одно условие варианта не подошло к этой записи/),
+  ).toBeVisible();
+  await expect(page.getByText("Результат устарел")).toHaveCount(0);
   expect(checks).toBe(2);
 });
 
@@ -288,8 +289,19 @@ test("PATCH reports every field error and keeps the edited JSON", async ({
 }) => {
   const id = "00000000-0000-4000-8000-000000000091";
   await page.route("**/api/v1/**", async (route) => {
-    const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
-    if (path === "/auth/session") return route.fulfill(response(session));
+    const url = new URL(route.request().url());
+    const path = url.pathname.replace("/api/v1", "");
+    if (path === "/auth/session")
+      return route.fulfill(
+        response({
+          ...session,
+          permissions: [...session.permissions, "sources.read"],
+        }),
+      );
+    if (path === "/sources" && url.searchParams.get("normalizer_id") === id)
+      return route.fulfill(
+        response({ items: [], total: 0, limit: 50, offset: 0 }),
+      );
     if (path === "/normalizers/block-types") return route.fulfill(response([]));
     if (path === `/normalizers/${id}` && route.request().method() === "GET")
       return route.fulfill(
@@ -341,7 +353,9 @@ test("PATCH reports every field error and keeps the edited JSON", async ({
     return route.fulfill(response(null));
   });
   await page.goto(`/normalizers/${id}/edit`);
-  await page.getByRole("textbox", { name: "Имя", exact: true }).fill("Edited");
+  const name = page.getByRole("textbox", { name: "Имя", exact: true });
+  await expect(name).toHaveValue("Original");
+  await name.fill("Edited");
   await page.getByRole("button", { name: "JSON", exact: true }).click();
   const editor = page.getByRole("textbox", { name: "Полный JSON RuleV1" });
   const draft = await editor.inputValue();
@@ -350,7 +364,7 @@ test("PATCH reports every field error and keeps the edited JSON", async ({
       response.url().includes(`/normalizers/${id}`) &&
       response.request().method() === "PATCH",
   );
-  await page.getByRole("button", { name: "Сохранить" }).click();
+  await page.getByRole("button", { name: "Сохранить", exact: true }).click();
   expect((await patch).status()).toBe(422);
   await expect(page.getByText("Ошибки правила: 2")).toBeVisible();
   await expect(
@@ -365,11 +379,12 @@ test("PATCH reports every field error and keeps the edited JSON", async ({
   ).toHaveValue("Edited");
 });
 
-test("editing a normalizer used by an active source warns before saving without another confirmation", async ({
+test("editing a normalizer warns while attached and saves once without another confirmation after detachment", async ({
   page,
 }) => {
   const id = "00000000-0000-4000-8000-000000000099";
   let patches = 0;
+  let binding: "active" | "paused" | "detached" = "active";
   const validRule = {
     format_version: 1,
     variants: [
@@ -402,7 +417,8 @@ test("editing a normalizer used by an active source warns before saving without 
     updated_at: "2026-01-01T00:00:00Z",
   };
   await page.route("**/api/v1/**", async (route) => {
-    const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
+    const url = new URL(route.request().url());
+    const path = url.pathname.replace("/api/v1", "");
     if (path === "/auth/session")
       return route.fulfill(
         response({
@@ -413,22 +429,22 @@ test("editing a normalizer used by an active source warns before saving without 
     if (path === "/normalizers/block-types") return route.fulfill(response([]));
     if (path === `/normalizers/${id}` && route.request().method() === "GET")
       return route.fulfill(response(item));
-    if (path === "/sources")
+    if (path === "/sources" && url.searchParams.get("normalizer_id") === id) {
+      const items =
+        binding === "detached"
+          ? []
+          : [
+              {
+                id: "source",
+                name: "Live source",
+                is_enabled: binding === "active",
+                normalizer_id: id,
+              },
+            ];
       return route.fulfill(
-        response({
-          items: [
-            {
-              id: "source",
-              name: "Live source",
-              is_enabled: true,
-              normalizer_id: id,
-            },
-          ],
-          total: 1,
-          limit: 50,
-          offset: 0,
-        }),
+        response({ items, total: items.length, limit: 50, offset: 0 }),
       );
+    }
     if (path === `/normalizers/${id}` && route.request().method() === "PATCH") {
       patches++;
       return route.fulfill(
@@ -438,14 +454,36 @@ test("editing a normalizer used by an active source warns before saving without 
     return route.fulfill(response(null));
   });
   await page.goto(`/normalizers/${id}/edit`);
+  const save = page.getByRole("button", { name: "Сохранить", exact: true });
   await expect(
-    page.getByText(/назначен работающему Kafka-источнику/),
+    page.getByText(
+      /Правило назначено работающему источнику\. Остановите его, дождитесь дренирования и отвяжите правило/,
+    ),
   ).toBeVisible();
-  await expect(page.getByText(/только будущие сообщения/)).toBeVisible();
+  await expect(
+    page.getByText(/Изменение правила не пересчитывает сохранённые события/),
+  ).toBeVisible();
+  await expect(save).toBeDisabled();
+  expect(patches).toBe(0);
+
+  binding = "paused";
+  await page.reload();
+  await expect(
+    page.getByText(/Правило назначено приостановленному источнику\. Отвяжите/),
+  ).toBeVisible();
+  await expect(save).toBeDisabled();
+  expect(patches).toBe(0);
+
+  binding = "detached";
+  await page.reload();
+  await expect(save).toBeEnabled();
   await page
     .getByRole("textbox", { name: "Имя", exact: true })
     .fill("Updated rule");
-  await page.getByRole("button", { name: "Сохранить" }).click();
+  await save.click();
+  await expect(
+    page.getByText("Нормализатор сохранён, версия 2.", { exact: true }),
+  ).toBeVisible();
   await expect.poll(() => patches).toBe(1);
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });

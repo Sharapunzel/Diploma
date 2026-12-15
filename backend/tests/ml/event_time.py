@@ -238,3 +238,64 @@ def test_official_warmup_finding_restore_and_physical_cleanup(context, accelerat
             assert service.resume(identity)["state"] == "running"
     finally:
         lock.close()
+
+
+def test_entity_source_to_saved_finding(context, request):
+    """Build every training and evaluation vector from actual ingested rows."""
+    from app.models import EntityAggregateMembership, EntityAggregatePoint
+    from app.schemas.aggregates import AggregatePreviewRequest, CreateAggregateRequest
+
+    database, catalog, source, _ = context
+    anchor = (datetime.now(UTC) - timedelta(days=1)).replace(microsecond=0)
+    for index in range(19):
+        for number, name in enumerate(("alice", "bob")):
+            value = (10 + index % 3 if index < 18 else 100_000) if not number else 1000 + index % 7
+            write_event(context, (anchor + timedelta(seconds=index * 10 + number)).isoformat(),
+                        offset=2 * index + number, value=value, ecs={"user": {"name": name}})
+    body = AggregatePreviewRequest(source_id=source, kind="entity", entity_field="user.name",
+        aggregate_rule={"features": [{"key": "size", "name": "Bytes", "op": "sum", "field": "network.bytes"}]},
+        schedule={"boundary": anchor, "timezone": "UTC", "duration_seconds": 10},
+        window_start_utc=anchor, time_basis="event_time")
+    with database.session_factory() as session:
+        service = build_aggregate_service(session, catalog)
+        definition = CreateAggregateRequest(**body.model_dump(), name="Entity history",
+                                            rule_hash=service.validate(body).rule_hash)
+        service.preview(body, actor=UUID(int=1))
+        card = service.create(definition, UUID(int=1), uuid4().hex)
+    turns(context, card.id, 80)
+    runtime = ModelRuntime()
+    request.addfinalizer(runtime.close)
+    lock = DetectorSessionLock(os.environ["TEST_DATABASE_URL"])
+    request.addfinalizer(lock.close)
+    pid = lock.acquire()
+    assert pid is not None
+    with database.session_factory() as session:
+        owner = build_detector_service(session, catalog).acquire_owner(uuid4(), pid)
+        service = build_detector_service(session, catalog, owner, models=BoundedModelFactory(transport=runtime))
+        receipt = service.command("create", uuid4(), uuid4().hex, payload={
+            "name": "Entity detector", "kind": "entity", "aggregate_id": card.id,
+            "history_mode": "manual", "history_start_utc": anchor,
+            "history_end_utc": anchor + timedelta(seconds=180), "history_k": 2,
+            "config": {"sample_size": 16, "output_after": 16, "trees": 32, "seed": 42,
+                       "adaptation_mode": "fixed"}})
+        identity = receipt["detector_id"]
+        service.start(identity)
+        service.begin_start(identity)
+        prepared = service.prepare_warmup(identity)
+        assert prepared["state"] == "prepared", prepared
+        assert service.warmup(identity) == {"state": "ready"}
+        for _ in range(2):
+            assert service.advance_one(identity)["state"] == "evaluated"
+    with database.session_factory() as session:
+        evidence = session.scalar(select(Finding).where(Finding.detector_id == identity))
+        assert evidence and evidence.data["kind"] == "entity"
+        assert evidence.data["source_id"] == str(source) and evidence.data["ml_input"]
+        closure_id = UUID(evidence.data["membership_provenance"]["closure_id"])
+        closure = session.get(AggregateClosure, closure_id)
+        assert closure.aggregate_id == card.id and closure.window_index == 18
+        members = session.scalars(select(EntityAggregateMembership.event_id).where(
+            EntityAggregateMembership.closure_id == closure_id)).all()
+        assert len(set(members)) == 2
+        points = session.scalars(select(EntityAggregatePoint).where(
+            EntityAggregatePoint.closure_id == closure_id)).all()
+        assert sorted(point.features[0]["value"] for point in points) == [1004, 100000]

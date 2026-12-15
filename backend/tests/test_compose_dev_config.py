@@ -12,7 +12,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_dev_compose_passes_external_key_and_oidc_settings():
+@pytest.mark.parametrize(("processes", "expected_processes"), [("", "4"), ("2", "2")],
+                         ids=["default", "override"])
+def test_dev_compose_passes_external_key_and_oidc_settings(processes, expected_processes):
     if shutil.which("docker") is None:
         pytest.skip("Docker Compose CLI is unavailable")
 
@@ -39,6 +41,7 @@ def test_dev_compose_passes_external_key_and_oidc_settings():
         "COMPOSE_SUBNET": "172.31.83.0/24",
         "COMPOSE_IP_RANGE": "172.31.83.128/25",
         "PROXY_IP": "172.31.83.10",
+        "AGGREGATE_PROCESSES": processes,
     })
     compose = [
         "docker", "compose", "-p", project,
@@ -103,7 +106,11 @@ def test_dev_compose_passes_external_key_and_oidc_settings():
     assert not worker.get("ports") and not worker.get("secrets")
     for name in ("detector-worker", "aggregate-worker"):
         reader = config["services"][name]
-        assert set(reader["environment"]) == {"DATABASE_URL", "ARCHIVE_ROOT"}
+        expected_keys = {"DATABASE_URL", "ARCHIVE_ROOT"}
+        if name == "aggregate-worker":
+            expected_keys.add("AGGREGATE_PROCESSES")
+            assert reader["environment"]["AGGREGATE_PROCESSES"] == expected_processes
+        assert set(reader["environment"]) == expected_keys
         assert reader["environment"]["DATABASE_URL"] == archive_worker["environment"]["DATABASE_URL"]
         assert reader["environment"]["DATABASE_URL"].endswith("/diploma_compose_config_check")
         assert reader["environment"]["ARCHIVE_ROOT"] == archive_path

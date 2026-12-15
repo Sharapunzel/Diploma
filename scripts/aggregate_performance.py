@@ -254,8 +254,8 @@ def assert_computed_load_point(point, expected, *, aggregate_id, window_index, c
             and feature["invalid_count"] == 0, feature
         assert Decimal(str(value)) == expected[feature["key"]], feature
     execution = point["execution"]
-    assert execution["policy_version"] == "window_execution_v1" and execution["soft_latency_seconds"] == 5
-    assert execution["hard_budget_seconds"] == 30 and execution["calculation_status"] == "computed"
+    assert execution["policy_version"] == "window_execution_v2" and execution["soft_latency_seconds"] == 5
+    assert execution["hard_budget_seconds"] == 240 and execution["calculation_status"] == "computed"
     assert execution["calculation_reason"] is None and execution["measured_through"] == "before_commit"
     assert UUID(execution["attempt_id"]) and execution["origin"] == "online" \
         and execution["window_index"] == window_index
@@ -282,7 +282,7 @@ def measured_job_trace(step, released, duration):
     assert values == sorted(values), trace
     assert math.isclose(step["queue_seconds"], values[7] - values[0], abs_tol=1e-8), trace
     assert math.isclose(step["total_seconds"], values[10] - values[7], abs_tol=1e-8), trace
-    hard = min(30.0, .8 * duration)
+    hard = min((4 * duration) / 5, max(1800, duration / 4), 86400)
     assert values[8] - values[7] <= hard, {"reason": "computed_publication_started_after_hard_budget", **trace}
     ack_delay = values[9] - released
     assert 0 <= ack_delay < duration, {"reason": "next_close_deadline_missed", "ack_delay": ack_delay, **trace}

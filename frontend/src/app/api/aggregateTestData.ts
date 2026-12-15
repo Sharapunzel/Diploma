@@ -1,3 +1,4 @@
+import { activeWindowBudget } from "../../shared/aggregateTime";
 import type {
   Aggregate,
   Preview,
@@ -14,9 +15,9 @@ import type {
 export const aggregateId = "00000000-0000-4000-8000-000000000041";
 export const cleanupId = "00000000-0000-4000-8000-000000000042";
 export const aggregateTime = "2026-01-01T00:00:00Z";
-export function executionPolicyFixture(hard = 30): ExecutionPolicy {
+export function executionPolicyFixture(hard = 240): ExecutionPolicy {
   return {
-    policy_version: "window_execution_v1",
+    policy_version: "window_execution_v2",
     soft_latency_seconds: 5,
     hard_budget_seconds: hard,
   };
@@ -34,7 +35,7 @@ export function executionFixture(
     start_utc: aggregateTime,
     end_utc: "2026-01-01T00:05:00Z",
     started_at: "2026-01-01T00:10:00Z",
-    execution_deadline_at: "2026-01-01T00:10:30Z",
+    execution_deadline_at: "2026-01-01T00:14:00Z",
     measured_at: "2026-01-01T00:10:01Z",
     measured_through: "preview_complete",
     elapsed_seconds: 1,
@@ -136,7 +137,7 @@ export function aggregateFixture(
     },
     auto_cleanup: autoCleanupFixture(),
     execution_policy: executionPolicyFixture(
-      Math.min(30, (4 * (overrides.duration_seconds ?? 300)) / 5),
+      activeWindowBudget(overrides.duration_seconds ?? 300),
     ),
     last_execution: null,
     ...overrides,

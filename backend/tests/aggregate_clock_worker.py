@@ -1356,7 +1356,7 @@ def install_metrics(release=None, phase_capture=None):
     AggregateWorker._execute = execute
 
 
-def main():
+def _install_profile_clock():
     from sqlalchemy.engine import make_url
 
     from app.adapters.wal_bootstrap import read_setting
@@ -1366,6 +1366,11 @@ def main():
         raise ValueError("controlled clock requires the disposable profile database")
     clock = ScopedClock(os.environ["AGGREGATE_TEST_CLOCK"])
     install_clock(clock)
+    return url, clock
+
+
+def main():
+    url, clock = _install_profile_clock()
     release = None
     if sys.argv[1:] == ["aggregate"]:
         if os.environ.get("AGGREGATE_TEST_RUN_ID"):
@@ -1393,3 +1398,8 @@ def main():
 
 if __name__ == "__main__":
     main()
+elif __name__ == "__mp_main__" and sys.argv[1:] == ["aggregate"]:
+    # spawn re-executes this entry script before the pool initializer. Only
+    # install the scoped repository clocks here. The parent owns telemetry,
+    # and the normal initializer still creates the child's SQL connections.
+    _install_profile_clock()

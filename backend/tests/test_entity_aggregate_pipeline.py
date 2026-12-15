@@ -3,7 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from event_time_fixtures import delete_aggregate
+from event_time_fixtures import delete_aggregate, source_workspaces
 from sqlalchemy import delete, func, select
 from test_event_time_pipeline import context, migrated, turns, write_event
 
@@ -31,6 +31,7 @@ def create_entity(context, anchor, *, name="Grouped regression"):
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)
         digest = api.validate(body).rule_hash
+        api.preview(body, actor=UUID(int=1))
         return api.create(CreateAggregateRequest(**body.model_dump(), name=name,
             rule_hash=digest), UUID(int=1), str(uuid4()))
 
@@ -144,9 +145,10 @@ def test_more_than_one_value_page_is_source_scoped(context):
             offset=0, generation="other-source-generation",
             ecs={"user": {"name": "value-00"}})
         first_card = create_entity(context, anchor, name="First source")
-        other_card = create_entity(second, anchor, name="Other source")
-        turns(context, first_card.id, 12)
-        turns(second, other_card.id, 12)
+        with source_workspaces(database, other_source):
+            other_card = create_entity(second, anchor, name="Other source")
+            turns(context, first_card.id, 12)
+            turns(second, other_card.id, 12)
         with database.session_factory() as session:
             api = build_aggregate_service(session, catalog)
             pages = [api.entities(first_card.id, "", 20, offset) for offset in (0, 20, 40)]

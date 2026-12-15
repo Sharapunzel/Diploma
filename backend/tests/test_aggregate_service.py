@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-from event_time_fixtures import delete_aggregate
+from event_time_fixtures import delete_aggregate, source_workspaces
 from fastapi import Depends
 from fastapi.testclient import TestClient
 from psycopg.errors import SerializationFailure
@@ -76,7 +76,8 @@ def source(database):
         session.add(Source(id=source_id, name="Authentication " + str(source_id),
             connection_id=connection_id, topic_name=str(source_id), is_enabled=True))
     try:
-        yield source_id
+        with source_workspaces(database, source_id):
+            yield source_id
     finally:
         with database.session_factory.begin() as session:
             aggregates = list(session.scalars(select(Aggregate).where(Aggregate.source_identity == source_id)))
@@ -120,6 +121,7 @@ def create(database, catalog, source_id, key=None, duration=1, clock_shift=0):
             api.repository.now = lambda: clock() - timedelta(seconds=clock_shift)
         validated = api.validate(body)
         body = CreateAggregateRequest(**body.model_dump(), name="Authentication count", rule_hash=validated.rule_hash)
+        api.preview(body, actor=UUID(int=1))
         return api.create(body, UUID(int=1), key or str(uuid4())), body
 
 
@@ -156,6 +158,7 @@ def test_concurrent_create_returns_one_uuid(database, catalog, source):
     base = request(source)
     with database.session_factory() as session:
         digest = service(session, catalog).validate(base).rule_hash
+        service(session, catalog).preview(base, actor=UUID(int=1))
     body = CreateAggregateRequest(**base.model_dump(), name="Concurrent", rule_hash=digest)
     def run():
         with database.session_factory() as session:
@@ -234,6 +237,18 @@ def test_api_permissions_csrf_and_typed_contract(database, catalog, source):
             assert client.post("/api/v1/aggregates/validate", json=validation_body, headers=csrf).status_code == expected
             assert client.post("/api/v1/aggregates/preview", json=body, headers=csrf).status_code == expected
             assert client.post("/api/v1/aggregates/preview", json=body).status_code == 403
+            path = "/api/v1/aggregates/previews"
+            assert client.post(path, json=body).status_code == 403
+            trial = client.post(path, json=body, headers=csrf)
+            assert trial.status_code == (403 if name == names[0] else 202)
+            if name == names[1]:
+                path += "/" + trial.json()["id"]
+                assert client.get(path).json()["state"] == "queued"
+                assert client.post(path + "/pause").status_code == 403
+                assert client.post(path + "/pause", headers=csrf).json()["state"] == "paused"
+                assert client.post(path + "/resume", headers=csrf).json()["state"] == "queued"
+                assert client.post(path + "/cancel", headers=csrf).json()["state"] == "discard"
+                assert client.get(path).status_code == 404
             if name == names[0]:
                 aggregate_id = uuid4()
                 for route in ["", f"/{aggregate_id}", f"/{aggregate_id}/points", f"/{aggregate_id}/copy"]:
@@ -515,20 +530,19 @@ def test_definition_and_schedule_are_immutable_but_copy_creates_new_uuid(databas
         copied = api.copy(card.id)
         copy_body = CreateAggregateRequest(**copied.model_dump(exclude_none=True),
             window_start_utc=body.window_start_utc, time_basis=body.time_basis, name="Copy", rule_hash=body.rule_hash)
+        api.preview(copy_body, actor=UUID(int=1))
         new = api.create(copy_body, UUID(int=1), "copy")
         assert new.id != card.id and new.rule_hash == card.rule_hash
 
 
-def test_preview_budget_refuses_before_calculation(database, catalog, source):
+def test_preview_estimate_above_legacy_row_budget_still_calculates(database, catalog, source):
     with database.session_factory() as session:
         api = service(session, catalog)
         api.repository.snapshot_events = lambda *_, **__: ([], [], 100001, 256)
         api.repository.event_source_rows = lambda *_: 100001
-        api.repository.event_statistics = lambda *_: pytest.fail("over-budget preview was calculated")
-        with pytest.raises(DomainError) as error:
-            api.preview(request(source))
-        assert error.value.code == "resource_budget_exceeded"
-        assert error.value.details["path"] == "preview_rows"
+        preview = api.preview(request(source))
+        assert preview.budget.estimated_rows == 100001
+        assert preview.event_count == 0 and preview.features[0].value == 0
 
 
 def test_runtime_timeout_rolls_back_point_and_cursor(database, catalog, source):
@@ -568,7 +582,7 @@ def test_serialization_conflict_requires_new_turn_without_restarting_whole_budge
         assert api.points(card.id, 50, 0)["total"] == 1
 
 @pytest.mark.parametrize('op', ['median', 'percentile', 'mode_count', 'mode_share'])
-def test_exact_materialization_budget_refuses_before_query(database, catalog, source, op):
+def test_spilling_exact_statistics_do_not_refuse_high_materialization_estimates(database, catalog, source, op):
     from app.aggregation.rules import AggregateRule
     body = request(source)
     body.aggregate_rule = AggregateRule.model_validate({'features': [{
@@ -578,11 +592,9 @@ def test_exact_materialization_budget_refuses_before_query(database, catalog, so
         api = service(session, catalog)
         api.repository.snapshot_events = lambda *_, **__: ([], [], 10000, 10000)
         api.repository.event_source_rows = lambda *_: 10000
-        api.repository.event_statistics = lambda *_: pytest.fail('over-budget exact materialization reached SQL')
-        with pytest.raises(DomainError) as error:
-            api.preview(body)
-        assert error.value.code == 'resource_budget_exceeded'
-        assert error.value.details['path'] == 'total_memory'
+        preview = api.preview(body)
+        assert preview.budget.estimated_memory_bytes > 256 * 1024**2
+        assert preview.features[0].value is None and preview.features[0].reason == "no_values"
 
 
 def test_legacy_create_digest_survives_optional_operator_parameters(database, catalog, source):
@@ -590,7 +602,7 @@ def test_legacy_create_digest_survives_optional_operator_parameters(database, ca
     import json
     key = 'legacy-digest'
     card, body = create(database, catalog, source, key=key)
-    legacy = body.model_dump(mode='json', exclude={'auto_cleanup_enabled',
+    legacy = body.model_dump(mode='json', exclude={'auto_cleanup_enabled', 'preview_id',
         'kind', 'entity_field', 'entity_key'})
     legacy['aggregate_rule']['features'] = [
         {name: getattr(f, name) for name in ('key', 'name', 'op', 'field', 'where', 'expr')}
@@ -624,7 +636,7 @@ def test_validate_accepts_normalizer_second_offset_date(database, catalog, sourc
 
 
 @pytest.mark.parametrize('op', ['has_all', 'has_none', 'has_any'])
-def test_array_literal_budget_refuses_preview_and_atomic_point(database, catalog, source, op):
+def test_array_literal_estimate_allows_preview_and_atomic_point(database, catalog, source, op):
     from app.aggregation.rules import AggregateRule
     body = request(source)
     body.aggregate_rule = AggregateRule.model_validate({'where': {
@@ -635,6 +647,7 @@ def test_array_literal_budget_refuses_preview_and_atomic_point(database, catalog
         clock = api.repository.now
         api.repository.now = lambda: clock() - timedelta(seconds=3)
         checked = api.validate(body)
+        api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name='Array budget',
             rule_hash=checked.rule_hash), UUID(int=1), uuid4().hex)
     with database.session_factory() as session:
@@ -642,14 +655,12 @@ def test_array_literal_budget_refuses_preview_and_atomic_point(database, catalog
         api.budget_limits = replace(api.budget_limits, cost=1000)
         api.repository.snapshot_events = lambda *_, **__: ([], [], 1, 22000)
         api.repository.event_source_rows = lambda *_: 1
-        api.repository.event_statistics = lambda *_: pytest.fail('array budget did not stop calculation')
-        for action in [lambda: api.preview(body), lambda: close_one(api, card.id)]:
-            with pytest.raises(DomainError) as error:
-                action()
-            assert error.value.code == 'resource_budget_exceeded'
-            assert error.value.details['path'] == 'operator_cost'
-            assert api.points(card.id, 50, 0)['total'] == 0
-            assert api.repository.schedule(card.schedule_id).next_index == card.next_index
+        preview = api.preview(body)
+        assert preview.budget.cost > api.budget_limits.cost
+        point = close_one(api, card.id)
+        assert point.calculation_status == "computed"
+        assert point.features == [value.model_dump() for value in preview.features]
+        assert api.repository.schedule(card.schedule_id).next_index == card.next_index + 1
 
 
 @pytest.mark.parametrize('value', ['0001-01-01T00:00:00+01:00', '9999-12-31T23:59:59-01:00'])
@@ -688,6 +699,7 @@ def test_bad_date_commits_quality_point_and_cursor_without_retry(database, catal
         clock = api.repository.now
         api.repository.now = lambda: clock() - timedelta(seconds=3)
         checked = api.validate(body)
+        api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name='Date boundary',
             rule_hash=checked.rule_hash), UUID(int=1), uuid4().hex)
     with database.session_factory.begin() as session:

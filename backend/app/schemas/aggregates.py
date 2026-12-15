@@ -16,6 +16,7 @@ from pydantic import (
 )
 
 from ..aggregation.rules import AggregateRule, FeatureResult, Node
+from ..aggregation.time_policy import execution_policy
 
 
 class ScheduleInput(Node):
@@ -66,6 +67,7 @@ class AggregatePreviewRequest(ValidateRequest):
 
 
 class CreateAggregateRequest(AggregatePreviewRequest):
+    preview_id: UUID | None = None
     name: str = Field(min_length=1, max_length=200)
     rule_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     auto_cleanup_enabled: StrictBool = False
@@ -105,9 +107,9 @@ class BudgetEstimate(Node):
 
 
 class ExecutionPolicy(Node):
-    policy_version: Literal["window_execution_v1"]
+    policy_version: Literal["window_execution_v1", "window_execution_v2"]
     soft_latency_seconds: Literal[5]
-    hard_budget_seconds: float = Field(gt=0, le=30, allow_inf_nan=False, strict=True)
+    hard_budget_seconds: float = Field(gt=0, le=86400, allow_inf_nan=False, strict=True)
 
 
 class ExecutionTimings(Node):
@@ -136,8 +138,11 @@ class ExecutionDiagnostics(ExecutionPolicy, UTCResponse):
     started_at: AwareDatetime
     execution_deadline_at: AwareDatetime
     measured_at: AwareDatetime
-    measured_through: Literal["before_commit", "preview_complete", "finalization"]
+    measured_through: Literal["before_commit", "preview_complete", "preview_partial", "finalization"]
     elapsed_seconds: float = Field(ge=0, allow_inf_nan=False)
+    processed_events: StrictInt | None = Field(default=None, ge=0)
+    process_rss_bytes: StrictInt | None = Field(default=None, ge=0)
+    process_peak_bytes: StrictInt | None = Field(default=None, ge=0)
     queue_seconds: float | None = Field(ge=0, allow_inf_nan=False)
     online_latency_seconds: float | None = Field(ge=0, allow_inf_nan=False)
     soft_latency_exceeded: bool | None
@@ -217,6 +222,15 @@ class EntityPreviewResult(PreviewResult):
     selected_entity: EntityPointPreview | None
 
 
+class PreviewStatus(Node):
+    id: UUID
+    state: Literal["queued", "running", "paused", "complete", "discard", "failed"]
+    processed_events: int
+    total_events: int | None
+    error: str | None = None
+    result: EntityPreviewResult | PreviewResult | None
+
+
 class AutoCleanupProtector(Node):
     detector_id: UUID
     name: str
@@ -245,7 +259,22 @@ class AutoCleanupSummary(UTCResponse):
     protected_by: list[AutoCleanupProtector] = Field(max_length=10)
 
 
+class CurrentWindowAttempt(UTCResponse):
+    phase: Literal["preparing", "calculating", "waiting", "paused", "publishing", "stalled"] | None = None
+    processed_events: int | None = None
+    total_events: int | None = None
+    queue_seconds: float | None = None
+    process_rss_bytes: int | None = None
+    process_peak_bytes: int | None = None
+    state: Literal["running", "retryable", "finalizing"]
+    origin: Literal["online", "initial_history"]
+    window_index: StrictInt = Field(ge=0)
+    started_at: AwareDatetime
+    elapsed_seconds: float = Field(ge=0, allow_inf_nan=False)
+
+
 class AggregateCard(UTCResponse):
+    current_attempt: CurrentWindowAttempt | None = None
     execution_policy: ExecutionPolicy
     last_execution: ExecutionDiagnostics | None
     id: UUID
@@ -313,9 +342,11 @@ class PointIdentity(UTCResponse):
         execution = getattr(self, "execution", None)
         if execution is not None:
             duration = (self.end_utc - self.start_utc).total_seconds()
+            expected = (min(30.0, (4 * duration) / 5) if execution.policy_version == "window_execution_v1"
+                        else execution_policy(int(duration))["hard_budget_seconds"])
             if (execution.origin != self.origin or execution.window_index != self.window_index
                     or execution.start_utc != self.start_utc or execution.end_utc != self.end_utc
-                    or execution.hard_budget_seconds != min(30.0, (4 * duration) / 5)):
+                    or not duration.is_integer() or execution.hard_budget_seconds != expected):
                 raise ValueError("execution_window_mismatch")
         return self
 

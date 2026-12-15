@@ -61,8 +61,8 @@ export function BudgetView({
               ? "Укажите корректную длительность окна"
               : `${exact(hard)} с`}
           </strong>
-          . T(D) = min(30 с, 0,8 × D); время до запуска задания учитывается
-          отдельно.
+          . Для окна длиной D секунд предел равен min(0,8 × D, max(1800, D / 4),
+          86400) секунд. Время в очереди учитывается отдельно.
         </p>
       </section>
       <section className={styles.section} aria-label="Оценка ресурсоёмкости">
@@ -99,9 +99,11 @@ export function BudgetView({
           <>
             <p>
               <strong>
-                {execution.calculation_status === "computed"
-                  ? "Рассчитано"
-                  : "Не рассчитано"}
+                {execution.measured_through === "preview_partial"
+                  ? "Промежуточный результат"
+                  : execution.calculation_status === "computed"
+                    ? "Рассчитано"
+                    : "Не рассчитано"}
               </strong>
               {execution.calculation_reason &&
                 `: ${reasonText(execution.calculation_reason)}`}
@@ -113,6 +115,7 @@ export function BudgetView({
                 {
                   before_commit:
                     "до сохранения результата; запись и её подтверждение не включены",
+                  preview_partial: "проба продолжается или поставлена на паузу",
                   preview_complete: "предварительный расчёт завершён",
                   finalization:
                     "включая измеренную часть служебного завершения",
@@ -127,6 +130,30 @@ export function BudgetView({
                 : `${exact(execution.queue_seconds)} с`}
               .
             </p>
+            <div role="group" aria-label="Ресурсы процесса">
+              <p>
+                Обработано событий:{" "}
+                {execution.processed_events == null
+                  ? "Нет данных"
+                  : exact(execution.processed_events)}
+                .
+              </p>
+              <p>
+                Память процесса на момент замера (RSS):{" "}
+                {execution.process_rss_bytes == null
+                  ? "Нет данных"
+                  : `${exact(execution.process_rss_bytes)} байт`}
+                . Пик за время жизни процесса:{" "}
+                {execution.process_peak_bytes == null
+                  ? "Нет данных"
+                  : `${exact(execution.process_peak_bytes)} байт`}
+                .
+              </p>
+              <p className={styles.notice}>
+                Процесс может обслуживать несколько окон последовательно. Память
+                PostgreSQL в эти значения не входит.
+              </p>
+            </div>
             {execution.origin === "online" ? (
               <>
                 <p>

@@ -11,6 +11,7 @@ from .aggregate_history import (
     EntityAggregateMembership,
 )
 from .aggregate_retention import AggregateRetentionState
+from .aggregate_runs import AggregateRun, AggregateRunEvent, AggregateRunGroup
 from .aggregates import Aggregate, AggregateEntity, EntityAggregatePoint, HistoricalAggregatePoint
 from .app import (
     AggregateSchedule,
@@ -90,6 +91,9 @@ __all__ = [
     "AggregateLateEvent",
     "AggregateMembership",
     "AggregateRetentionState",
+    "AggregateRun",
+    "AggregateRunEvent",
+    "AggregateRunGroup",
     "AggregateSchedule",
     "AggregateSnapshot",
     "AggregateTimeExclusion",

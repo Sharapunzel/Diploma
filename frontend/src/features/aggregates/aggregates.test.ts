@@ -5,7 +5,7 @@ import {
   type Aggregate,
   type Operator,
   type Point,
-  type Preview,
+  type PreviewStatus,
   type Validation,
 } from "../../app/api/aggregates";
 import {
@@ -20,7 +20,11 @@ import { chartSeries } from "./chart";
 import { displayTime } from "./time";
 import { CollectionStore } from "./CollectionStore";
 import { CardStore } from "./CardStore";
-import { aggregateFixture } from "../../app/api/aggregateTestData";
+import {
+  aggregateFixture,
+  executionFixture,
+  previewFixture,
+} from "../../app/api/aggregateTestData";
 import { reasonText } from "./labels";
 
 it("explains ingestion completeness without internal names or codes", () => {
@@ -53,18 +57,19 @@ const validation = {
   feature_keys: ["events"],
   budget: {},
 } as Validation;
-const preview = {
-  ...validation,
-  start_utc: validation.anchor_utc,
-  end_utc: "2026-01-01T00:05:00Z",
-  scheduled_at: "2026-01-01T00:05:00Z",
-  features: [],
-  event_count: 0,
-  observed_rows: 0,
-  completeness: "unverified",
-  completeness_reason: "no evidence",
-  time_basis: "availability_at",
-} as unknown as Preview;
+function completedTrial(id: string): PreviewStatus {
+  return {
+    id,
+    state: "complete",
+    processed_events: 1,
+    total_events: 1,
+    error: null,
+    result: previewFixture({
+      rule_hash: validation.rule_hash,
+      execution: executionFixture({ attempt_id: id }),
+    }),
+  };
+}
 function draft(api: AggregatesApi) {
   const d = new DraftStore(api);
   d.operators = operators;
@@ -227,9 +232,11 @@ describe("aggregate transport and draft", () => {
   });
   it("rejects stale validation/preview and aborts on dispose", async () => {
     const old = deferred<Validation>();
+    const p = deferred<PreviewStatus>();
     const api = {
       validate: vi.fn().mockReturnValue(old.promise),
-      preview: vi.fn().mockResolvedValue(preview),
+      startPreview: vi.fn().mockReturnValue(p.promise),
+      previewAction: vi.fn().mockResolvedValue({ state: "discard" }),
     } as unknown as AggregatesApi;
     const d = draft(api);
     const pending = d.validate();
@@ -241,12 +248,19 @@ describe("aggregate transport and draft", () => {
     expect(d.validation).toBeNull();
     vi.mocked(api.validate).mockResolvedValue(validation);
     await d.validate();
-    const p = deferred<Preview>();
-    vi.mocked(api.preview).mockReturnValue(p.promise);
     const checking = d.runPreview();
+    expect(api.startPreview).toHaveBeenCalledTimes(1);
+    const previewSignal = vi.mocked(api.startPreview).mock.calls[0][1]!;
+    expect(previewSignal.aborted).toBe(false);
     d.setField("window", "other");
-    p.resolve(preview);
+    expect(previewSignal.aborted).toBe(true);
+    p.resolve(completedTrial("stale"));
     await checking;
+    expect(api.previewAction).toHaveBeenCalledExactlyOnceWith(
+      "stale",
+      "cancel",
+    );
+    expect(d.trial).toBeNull();
     expect(d.preview).toBeNull();
     const next = deferred<Validation>();
     vi.mocked(api.validate).mockReturnValue(next.promise);
@@ -262,7 +276,11 @@ describe("aggregate transport and draft", () => {
     const first = deferred<Aggregate>();
     const api = {
       validate: vi.fn().mockResolvedValue(validation),
-      preview: vi.fn().mockResolvedValue(preview),
+      startPreview: vi
+        .fn()
+        .mockResolvedValueOnce(completedTrial("original"))
+        .mockResolvedValueOnce(completedTrial("edited")),
+      previewAction: vi.fn().mockResolvedValue({ state: "discard" }),
       create: vi.fn().mockReturnValue(first.promise),
     } as unknown as AggregatesApi;
     const d = draft(api);
@@ -271,6 +289,7 @@ describe("aggregate transport and draft", () => {
     const creating = d.create();
     await d.create();
     expect(api.create).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(api.create).mock.calls[0][0].preview_id).toBe("original");
     first.resolve(
       Promise.reject(new ApiError(201, "invalid_response")) as never,
     );
@@ -295,6 +314,7 @@ describe("aggregate transport and draft", () => {
     expect(d.name).toBe("Другое имя");
     expect(d.unknownCreate).toBe(false);
     await d.create();
+    expect(vi.mocked(api.create).mock.calls[4][0].preview_id).toBe("edited");
     expect(vi.mocked(api.create).mock.calls[4][1]).not.toBe(calls[0][1]);
     d.dispose();
   });

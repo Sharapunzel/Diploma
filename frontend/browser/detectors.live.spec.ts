@@ -67,6 +67,26 @@ async function login(page: Page, guest = false) {
       page.getByRole("button", { name: "Создать детектор", exact: true }),
     ).toBeVisible();
 }
+async function confirmStop(page: Page, identity: string) {
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText(identity);
+  const [response] = await Promise.all([
+    page.waitForResponse(
+      (r) =>
+        r.request().method() === "POST" &&
+        new URL(r.url()).pathname === `/api/v1/detectors/${identity}/stop`,
+    ),
+    dialog.getByRole("button", { name: "Остановить", exact: true }).click(),
+  ]);
+  expect(response.status()).toBe(200);
+  expect(await response.json()).toMatchObject({
+    action: "stop",
+    detector_id: identity,
+  });
+  await expect
+    .poll(async () => (await card(page, identity)).execution_state)
+    .toBe("stopped");
+}
 async function create(
   page: Page,
   name: string,
@@ -594,14 +614,7 @@ test("real aggregate pause catches up and cleanup protects every detector then p
   async function stopDetector(identity: string) {
     await page.goto("/detectors/" + identity);
     await page.getByRole("button", { name: "Остановить", exact: true }).click();
-    const dialog = page.getByRole("dialog");
-    await expect(dialog).toContainText(identity);
-    await dialog
-      .getByRole("button", { name: "Остановить", exact: true })
-      .click();
-    await expect
-      .poll(async () => (await card(page, identity)).execution_state)
-      .toBe("stopped");
+    await confirmStop(page, identity);
   }
   type CleanupPoint = {
     id: string;
@@ -1074,13 +1087,7 @@ test("automatic history collection preserves reserve, both real warmups and a st
   async function stop(identity: string) {
     await page.goto(`/detectors/${identity}`);
     await page.getByRole("button", { name: "Остановить", exact: true }).click();
-    await page
-      .getByRole("dialog")
-      .getByRole("button", { name: "Остановить", exact: true })
-      .click();
-    await expect
-      .poll(async () => (await card(page, identity)).execution_state)
-      .toBe("stopped");
+    await confirmStop(page, identity);
   }
   let previousOldPointStatus: number | null = null;
   async function oldPointStatus() {
@@ -1117,6 +1124,7 @@ test("automatic history collection preserves reserve, both real warmups and a st
   const autoCleanupSwitch = panel.getByRole("switch", {
     name: "Автоматическая очистка",
   });
+  expect((await aggregateCard()).next_index).toBe(auto.seed_windows);
   expect((await aggregateCard()).auto_cleanup.enabled).toBe(false);
   await expect(autoCleanupSwitch).not.toBeChecked();
   await autoCleanupSwitch.click();
@@ -1140,10 +1148,22 @@ test("automatic history collection preserves reserve, both real warmups and a st
   await page.goto(`/aggregates/${auto.aggregate}`);
   // The new auto scenario includes the normal physical 60s maintenance cadence
   // and up to 20s for its bounded work; the poll still returns as soon as GC does.
-  await expect.poll(oldPointStatus, { timeout: 80_000 }).toBe(410);
-  await expect
-    .poll(async () => (await aggregateCard()).auto_cleanup.auto_cleared_total)
-    .toBeGreaterThanOrEqual(auto.seed_windows - 512);
+  // One 410 only proves the first clear. All eligible windows must be
+  // collected within that same maintenance budget while the clock is frozen.
+  const firstCollection = autoBudget.child(80_000);
+  await firstCollection.run(async () => {
+    await expect
+      .poll(oldPointStatus, { timeout: firstCollection.remaining() })
+      .toBe(410);
+    await expect
+      .poll(
+        async () =>
+          (await aggregateCard(firstCollection)).auto_cleanup
+            .auto_cleared_total,
+        { timeout: firstCollection.remaining() },
+      )
+      .toBe(auto.seed_windows - 512);
+  });
   const collected = await aggregateCard();
   expect(collected.paused).toBe(false);
   expect(collected.state).toBe("active");

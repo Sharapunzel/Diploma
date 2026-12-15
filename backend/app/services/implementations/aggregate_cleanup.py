@@ -5,6 +5,7 @@ from uuid import uuid4
 from sqlalchemy.exc import DBAPIError
 
 from ...aggregation.event_time import EventTimeBudgetError, OperationBudget
+from ...aggregation.time_policy import STORAGE_ERRORS
 from ...core.errors import DomainError
 from ...detection.contracts import digest
 from ...schemas.aggregates import AggregateCommandReceipt, CleanupOperation, CleanupProtection
@@ -101,7 +102,31 @@ class AggregateCleanupService:
             else:
                 raise DomainError("invalid_aggregate_command", "Неизвестная команда", 422)
             schedule.execution_generation += 1
-            self.repository.revoke_window_attempt(schedule.id, budget)
+            attempt = self.repository.window_attempt(schedule.id, budget)
+            workspace = (self.repository.run(attempt.attempt_id, lock=True)
+                         if attempt and action in {"pause", "unpause"} else None)
+            if workspace:
+                # The reservation is immutable. Rebind the same identity and
+                # budget under the new schedule fence in this command commit.
+                from ...models import AggregateWindowAttempt
+                from .aggregate_attempts import attempt_context
+                from .aggregate_runs import release
+                context = attempt_context(attempt)
+                context.execution_generation = schedule.execution_generation
+                release(workspace, self.repository.execution_now(), revoked=True)
+                retry_storage = action == "unpause" and was_paused and workspace.error in STORAGE_ERRORS
+                if retry_storage:
+                    workspace.error = None
+                # Only an explicit operator retry may retire a rejected
+                # storage attempt with no time left. Its cursor stays put.
+                retire = retry_storage and workspace.elapsed >= context.hard_budget_seconds
+                self.repository.revoke_window_attempt(schedule.id, budget, preserve_workspace=not retire)
+                if not retire:
+                    self.repository.add_window_attempt(AggregateWindowAttempt(**vars(context)), budget)
+            else:
+                self.repository.revoke_window_attempt(schedule.id, budget)
+            if action == "unpause" and was_paused and aggregate.last_error in STORAGE_ERRORS:
+                aggregate.last_error, aggregate.last_error_at = None, None
             receipt = AggregateCommandReceipt(operation_id=uuid4(), aggregate_id=aggregate_id, action=action,
                 recorded_at=self.repository.now(), execution_generation=schedule.execution_generation,
                 cleanup_operation_id=cleanup_id)

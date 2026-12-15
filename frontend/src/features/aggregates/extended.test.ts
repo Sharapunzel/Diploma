@@ -4,10 +4,11 @@ import {
   type Aggregate,
   type FieldCatalog,
   type Operator,
-  type Preview,
+  type PreviewStatus,
   type Validation,
 } from "../../app/api/aggregates";
 import { printAggregate } from "../../app/api/aggregateJson";
+import { previewFixture } from "../../app/api/aggregateTestData";
 import { ApiClient, ApiError } from "../../app/api/client";
 import {
   definitions,
@@ -229,9 +230,18 @@ it("imports invalid JSON independently of an unfinished visual literal", () => {
 it.each([0, 500, 503, 200])(
   "replays immutable create intent after %s, without discarding edited draft",
   async (status) => {
+    const result = previewFixture({ rule_hash: "hash" });
     const api = {
       validate: vi.fn().mockResolvedValue({ rule_hash: "hash" } as Validation),
-      preview: vi.fn().mockResolvedValue({ rule_hash: "hash" } as Preview),
+      startPreview: vi.fn().mockResolvedValue({
+        id: result.execution.attempt_id,
+        state: "complete",
+        processed_events: 1,
+        total_events: 1,
+        error: null,
+        result,
+      } satisfies PreviewStatus),
+      previewAction: vi.fn().mockResolvedValue({ state: "discard" }),
       create: vi
         .fn()
         .mockRejectedValueOnce(
@@ -261,6 +271,8 @@ it.each([0, 500, 503, 200])(
     expect(await d.create()).toBeUndefined();
     expect(api.create).toHaveBeenCalledTimes(2);
     const calls = vi.mocked(api.create).mock.calls;
+    expect(calls[0][0].preview_id).toBe(result.execution.attempt_id);
+    expect(api.previewAction).not.toHaveBeenCalled();
     expect(printAggregate(calls[1][0])).toBe(printAggregate(calls[0][0]));
     expect(calls[1][1]).toBe(calls[0][1]);
     expect(d.dirty).toBe(true);

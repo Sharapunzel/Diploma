@@ -437,3 +437,23 @@ def test_membership_write_failure_rolls_back_all_payload_and_preserves_input(con
         assert session.scalar(select(func.count()).select_from(AggregateMembership).where(
             AggregateMembership.closure_id == point.id)) == 0
         assert session.scalar(select(func.count()).select_from(ParsedLog).where(ParsedLog.source_id == source)) == len(expected)
+
+
+def test_membership_buffer_rollover_and_failure_cleanup(monkeypatch):
+    from app.adapters import aggregate_membership as buffers
+
+    row = {"event_id": uuid4(), "event_time": ANCHOR - timedelta(microseconds=1),
+           "fingerprint": "ab" * 32}
+    entity = {"event_id": row["event_id"], "entity_key": "fe" * 32}
+    monkeypatch.setattr(buffers, "_DISK_BYTES", 50000 * (56 + 48))
+    with pytest.raises(EventTimeBudgetError, match="membership_disk"), buffers.membership_buffers() as pair:
+        events, entities = pair
+        for _ in range(100):
+            events.extend([row] * 500)
+            entities.extend([entity] * 500)
+        assert events[49999:50000] == [row] and entities[0:1] == [entity]
+        assert len(events) == len(entities) == 50000
+        assert events.stream.seek(0, 2) == 50000 * 56
+        assert entities.stream.seek(0, 2) == 50000 * 48
+        entities.extend([entity])
+    assert events.stream.closed and entities.stream.closed

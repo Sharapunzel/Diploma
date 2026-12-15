@@ -1,5 +1,6 @@
 """Archive scenarios shared by HTTP and background workers."""
 
+from collections.abc import Iterator
 from datetime import datetime
 from typing import Protocol
 from uuid import UUID
@@ -8,6 +9,7 @@ from uuid import UUID
 class EventArchiveService(Protocol):
     def archive_next_page(self, target_source_identity: UUID | None = None) -> int: ...
     def generation(self, source_identity: UUID) -> int: ...
+    def aggregate_generation(self, source_identity: UUID) -> int: ...
     def coordinates_ready(self, source_identity: UUID) -> bool: ...
     def search(self, source_identity: UUID, filters: list, start: datetime | None,
                end: datetime | None, *, snapshot_boundary: datetime,
@@ -18,6 +20,10 @@ class EventArchiveService(Protocol):
                 end: datetime | None, *, snapshot_boundary: datetime,
                 byte_budget: int = 16 * 1024 * 1024,
                 include_invalid: bool = False) -> list[dict]: ...
+    def aggregate_pages(self, source_identity: UUID, start: datetime | None,
+                        end: datetime | None, *, snapshot_boundary: datetime,
+                        include_invalid: bool = False, budget=None,
+                        after_event: UUID | None = None) -> Iterator[list[dict]]: ...
     def aggregate_records(self, source_identity: UUID, start: datetime | None,
                           end: datetime | None, *, snapshot_boundary: datetime,
                           include_invalid: bool = False, budget=None) -> list[dict]: ...

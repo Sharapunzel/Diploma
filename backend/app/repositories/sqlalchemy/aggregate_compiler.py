@@ -3,7 +3,7 @@
 import ipaddress
 import json
 from datetime import UTC
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 from sqlalchemy import (
     Boolean,
@@ -22,7 +22,7 @@ from sqlalchemy import (
     select,
     true,
 )
-from sqlalchemy.dialects.postgresql import INET, INTERVAL, JSONB
+from sqlalchemy.dialects.postgresql import INET, INTERVAL, JSONB, array
 
 from ...aggregation.plan import shared_input_columns, statistic_indices
 from ...aggregation.results import AggregateStatistics, FeatureStatistics
@@ -165,7 +165,47 @@ def compile_condition(node: AggregateCondition | None, data, fields, prepared=No
     return func.coalesce(and_(present, valid, matches), false()), invalid
 
 
-def aggregate_statement(base, compiled: CompiledRule, *, group_column: str | None = None):
+def _ranked_inputs(base, compiled, group, prepared, condition):
+    """Sort in PostgreSQL (work_mem + spill), never build a per-event array."""
+    indices = statistic_indices(compiled)
+    extra = []
+    matches, invalid = condition(compiled.rule.where)
+    for i, feature in enumerate(compiled.calculation_features):
+        if feature.op not in {"median", "percentile", "mode_count", "mode_share"} or indices[feature.key] != i:
+            continue
+        local, bad = condition(feature.where)
+        _, present, valid, scalar = (prepared[feature.field] if prepared is not None
+            else _field(base.c.ecs_data, feature.field, compiled.fields[feature.field]))
+        value = case((and_(matches, not_(invalid), local, not_(bad), present, valid), scalar))
+        partition = [group] if group is not None else []
+        consumers = [f for f in compiled.calculation_features if indices.get(f.key) == i]
+        if any(f.op in {"median", "percentile"} for f in consumers):
+            extra.extend([
+                func.row_number().over(partition_by=partition, order_by=value.asc().nulls_last()).label(f"rank{i}"),
+                func.count(value).over(partition_by=partition).label(f"size{i}")])
+        if any(f.op in {"mode_count", "mode_share"} for f in consumers):
+            extra.append(func.count(value).over(partition_by=[*partition, value]).label(f"freq{i}"))
+    return select(*base.c, *extra).subquery() if extra else base
+
+
+def _exact_summary(base, scalar, eligible, compiled, indices, i):
+    # At most two bracketing scalars per requested quantile and one frequency.
+    # Text keeps PostgreSQL numeric lossless until Decimal interpolation.
+    summary = []
+    if f"freq{i}" in base.c:
+        summary.append(func.max(base.c[f"freq{i}"]).filter(eligible).cast(Text))
+    for f in compiled.calculation_features:
+        if indices.get(f.key) != i or f.op not in {"median", "percentile"}:
+            continue
+        p = Decimal(str(f.percentile if f.op == "percentile" else .5))
+        position = 1 + (base.c[f"size{i}"] - 1) * literal(p, type_=Numeric())
+        for rank in (func.floor(position), func.ceil(position)):
+            summary.append(func.max(scalar).filter(and_(eligible, base.c[f"rank{i}"] == rank)).cast(Text))
+    return array(summary)
+
+
+def aggregate_statement(base, compiled: CompiledRule, *, group_column: str | None = None,
+                        spilling=False):
     data = base.c.ecs_data
     occurred = base.c.get("event_time")
     group = base.c[group_column] if group_column is not None else None
@@ -180,7 +220,10 @@ def aggregate_statement(base, compiled: CompiledRule, *, group_column: str | Non
     prepared = None
     # Do not impose a narrower width on existing large legal plans. Such plans
     # retain the previous direct expressions when the helper CTE would be wider.
-    if shared_input_columns(compiled) <= 1664:
+    ranking_columns = sum(2 if f.op in {"median", "percentile"} else 1
+                          for f in compiled.calculation_features
+                          if f.op in {"median", "percentile", "mode_count", "mode_share"}) if spilling else 0
+    if shared_input_columns(compiled) + int(group is not None) + ranking_columns <= 1664:
         typed = [data, occurred.label("event_time")]
         if group is not None:
             typed.append(group.label(group_column))
@@ -211,6 +254,23 @@ def aggregate_statement(base, compiled: CompiledRule, *, group_column: str | Non
             sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         index = list(conditions).index(signature)
         return base.c[f"p{index}_0"], base.c[f"p{index}_1"]
+
+    if spilling:
+        if prepared is None and occurred is not None and "event_time" not in base.c:
+            base = select(*base.c, occurred.label("event_time")).subquery()
+            data, occurred = base.c.ecs_data, base.c.event_time
+            if group is not None:
+                group = base.c[group_column]
+        ranked = _ranked_inputs(base, compiled, group, prepared, condition)
+        if ranked is not base:
+            base = ranked
+            data = base.c.ecs_data
+            occurred = base.c.event_time
+            if group is not None:
+                group = base.c[group_column]
+            if prepared is not None:
+                prepared = {name: tuple(base.c[f"f{index}_{part}"] for part in range(4))
+                            for index, name in enumerate(compiled.fields)}
 
     matches, invalid = condition(compiled.rule.where)
     columns = [func.count().label("observed_rows"),
@@ -258,9 +318,8 @@ def aggregate_statement(base, compiled: CompiledRule, *, group_column: str | Non
                 if feature.op == "distinct_count":
                     value = func.count(distinct(scalar)).filter(eligible)
                 elif feature.op in {"median", "percentile", "mode_count", "mode_share"}:
-                    # Full bounded input, never a sample. Pure interpretation
-                    # performs numeric Decimal interpolation and exact frequencies.
-                    value = func.array_agg(scalar).filter(eligible)
+                    value = (_exact_summary(base, scalar, eligible, compiled, indices, i)
+                             if spilling else func.array_agg(scalar).filter(eligible))
                 elif feature.op == "range":
                     value = func.max(scalar).filter(eligible) - func.min(scalar).filter(eligible)
                 else:
@@ -276,7 +335,7 @@ def aggregate_statement(base, compiled: CompiledRule, *, group_column: str | Non
     return select(*columns).select_from(base)
 
 
-def read_statistics(row, compiled: CompiledRule) -> AggregateStatistics:
+def read_statistics(row, compiled: CompiledRule, *, spilling=False) -> AggregateStatistics:
     width, array_size = row.get("observed_metrics") or (row.get("observed_width"), 0)
     if (array_size or 0) > compiled.array_elements:
         raise RuleError("resource_budget_exceeded", "array_elements",
@@ -284,11 +343,28 @@ def read_statistics(row, compiled: CompiledRule) -> AggregateStatistics:
     features = {}
     indices = statistic_indices(compiled)
     arrays = {}
+    offsets = {i: 1 for f in compiled.calculation_features if f.op in {"mode_count", "mode_share"}
+               for i in [indices[f.key]]}
     for i, feature in enumerate(compiled.calculation_features):
         if feature.op != "derive":
             i = indices[feature.key]
             value = row[f"v{i}"]
-            if feature.op in {"mode_count", "mode_share"} and compiled.fields[feature.field].type == "date" and value is not None:
+            if spilling and feature.op in {"median", "percentile", "mode_count", "mode_share"}:
+                count = row[f"n{i}"]
+                if not count:
+                    value = None
+                elif feature.op in {"mode_count", "mode_share"}:
+                    frequency = int(value[0])
+                    value = frequency if feature.op == "mode_count" else Decimal(frequency) / count
+                else:
+                    offset = offsets.get(i, 0)
+                    offsets[i] = offset + 2
+                    low, high = map(Decimal, value[offset:offset + 2])
+                    p = Decimal(str(feature.percentile if feature.op == "percentile" else .5))
+                    with localcontext() as context:
+                        context.prec = 100
+                        value = low + (high - low) * ((p * (count - 1)) % 1)
+            elif feature.op in {"mode_count", "mode_share"} and compiled.fields[feature.field].type == "date" and value is not None:
                 if i not in arrays:
                     arrays[i] = [item.replace(tzinfo=UTC) for item in value]
                 value = arrays[i]
