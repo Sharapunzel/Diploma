@@ -73,7 +73,7 @@ def archive_backed_rows(source_id, records, *, archive_only=False):
     return archived.subquery() if archive_only else union_all(hot, archived).subquery()
 
 
-def archive_quality_rows(source_id, reference_at):
+def archive_quality_rows(source_id, reference_at, *, period=None):
     """Delivery evidence from the compact catalog, without archive file reads."""
     fields = ("id", "source_id", "connection_id", "processed_record_id", "kafka_topic",
               "kafka_partition", "kafka_offset", "event_time_utc", "event_time_reason",
@@ -94,6 +94,10 @@ def archive_quality_rows(source_id, reference_at):
     ).where(EventArchiveEvent.source_identity == source_id,
             EventArchiveEvent.created_at <= reference_at,
             ~select(ParsedLog.id).where(ParsedLog.id == EventArchiveEvent.event_id).exists())
+    if period is not None:
+        # Keep the indexed timestamptz predicate below the UTC conversion.
+        start, end = period
+        archive = archive.where(EventArchiveEvent.event_time >= start, EventArchiveEvent.event_time < end)
     return union_all(hot, archive).subquery()
 
 

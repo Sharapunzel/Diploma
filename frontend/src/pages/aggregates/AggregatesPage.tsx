@@ -12,10 +12,11 @@ import type { Aggregate } from "../../app/api/aggregates";
 import { states, reasonText } from "../../features/aggregates/labels";
 import { AggregateError } from "./AggregateError";
 import { FieldLabel } from "./AggregateHelp";
+import { KindFilter, KindTag, CreateMenu } from "../../shared/ui/AnomalyKind";
 import styles from "./Aggregates.module.css";
 export const AggregatesPage = observer(() => {
   const { pathname } = useLocation();
-  const kind = pathname === "/aggregates/entities" ? "entity" : "general";
+  const kind = pathname === "/aggregates/entities" ? "entity" : "";
   const { store, session } = useAggregateScope(
     (api) => new ListStore(api, kind),
     kind,
@@ -23,7 +24,7 @@ export const AggregatesPage = observer(() => {
   const [filters, setFilters] = useState<AggregateFilters | null>(null);
   useEffect(() => {
     setFilters(null);
-    void store.load(0);
+    void store.load();
   }, [store]);
   const columns: ColumnsType<Aggregate> = [
     {
@@ -41,6 +42,10 @@ export const AggregatesPage = observer(() => {
           )}
         </>
       ),
+    },
+    {
+      title: "Тип",
+      render: (_, a) => <KindTag kind={a.kind} />,
     },
     {
       title: "Собственный источник",
@@ -69,8 +74,14 @@ export const AggregatesPage = observer(() => {
       width: 160,
       render: (_, a) => (
         <>
-          {a.state === "active" ? "Активен" : states[a.state] || a.state}
-          {a.paused && <p>Пауза</p>}
+          {a.state === "active"
+            ? a.started === false
+              ? "Не запущен"
+              : a.paused
+                ? "Пауза"
+                : "Активен"
+            : states[a.state] || a.state}
+
           {a.execution_mode === "retired" && <p>Прежний расчёт остановлен</p>}
         </>
       ),
@@ -91,39 +102,14 @@ export const AggregatesPage = observer(() => {
   ];
   return (
     <div className={styles.page}>
-      <nav aria-label="Виды агрегатов" className={styles.aggregateBreadcrumbs}>
-        <ol>
-          <li>
-            {kind === "general" ? (
-              <span aria-current="page">Агрегаты</span>
-            ) : (
-              <Link to="/aggregates">Агрегаты</Link>
-            )}
-          </li>
-          <li>
-            {kind === "entity" ? (
-              <span aria-current="page">Агрегаты сущностей</span>
-            ) : (
-              <Link to="/aggregates/entities">Агрегаты сущностей</Link>
-            )}
-          </li>
-        </ol>
-      </nav>
       <section className={styles.panel} aria-label="Список агрегатов">
         <div className={styles.sectionBar}>
-          <div className={styles.toolbar}>
+          <div
+            className={styles.toolbar}
+            style={{ marginInlineStart: "auto", justifyContent: "flex-end" }}
+          >
             {session.has("aggregates.write") && (
-              <Link
-                to={
-                  kind === "entity"
-                    ? "/aggregates/new?kind=entity"
-                    : "/aggregates/new"
-                }
-              >
-                <Button type="primary">
-                  Создать {kind === "entity" ? "агрегат сущностей" : "агрегат"}
-                </Button>
-              </Link>
+              <CreateMenu path="/aggregates/new" label="Создать агрегат" />
             )}
             <Button onClick={() => setFilters({ ...store.filters })}>
               Фильтры
@@ -182,6 +168,9 @@ export const AggregatesPage = observer(() => {
         footer={
           <>
             <Button onClick={() => setFilters(null)}>Отмена</Button>
+            <Button onClick={() => setFilters({ q: "", state: "", kind: "" })}>
+              Сбросить
+            </Button>
             <Button
               type="primary"
               loading={store.loading}
@@ -199,6 +188,10 @@ export const AggregatesPage = observer(() => {
       >
         {filters && (
           <div className={styles.field}>
+            <KindFilter
+              value={filters.kind}
+              onChange={(kind) => setFilters({ ...filters, kind })}
+            />
             <div className={styles.field}>
               <FieldLabel help="Поиск по имени во всём серверном списке агрегатов. Изменения применяются кнопкой «Применить фильтры».">
                 Имя
@@ -211,7 +204,7 @@ export const AggregatesPage = observer(() => {
               />
             </div>
             <div className={styles.field}>
-              <FieldLabel help="Фильтр жизненного цикла. Пауза и прекращённый прежний расчёт показаны отдельными метками; они не являются фильтрами серверного списка.">
+              <FieldLabel help="Активные включают ожидающие первого запуска и приостановленные агрегаты.">
                 Состояние
               </FieldLabel>
               <Select
@@ -220,6 +213,9 @@ export const AggregatesPage = observer(() => {
                 options={[
                   { value: "", label: "Все неудалённые" },
                   { value: "active", label: "Активные" },
+                  { value: "not_started", label: "Не запущен" },
+                  { value: "paused", label: "Пауза" },
+                  { value: "running", label: "Запущен" },
                   { value: "archived", label: "Архивные" },
                 ]}
                 onChange={(state) => setFilters({ ...filters, state })}

@@ -72,7 +72,17 @@ function setup(rows: EntitySeriesWindow[], firstFailure = false) {
     const url = new URL(path, "https://test.invalid");
     const offset = Number(url.searchParams.get("offset"));
     const limit = Number(url.searchParams.get("limit"));
-    return { items: rows.slice(offset, offset + limit), total: rows.length };
+    const visible = url.searchParams.has("hide_absent")
+      ? rows.filter(
+          (row) =>
+            row.state !== "absent" ||
+            !["complete", "interrupted"].includes(row.completeness ?? ""),
+        )
+      : rows;
+    return {
+      items: visible.slice(offset, offset + limit),
+      total: visible.length,
+    };
   });
   if (firstFailure)
     request.mockRejectedValueOnce(new Error("synthetic read failure"));
@@ -128,7 +138,7 @@ it("does not present a failed first read as an empty history and confirms emptin
   fireEvent.click(screen.getByRole("button", { name: /Повторить/ }));
   await screen.findByText("Закрытых окон на этой странице нет.");
   expect(request).toHaveBeenLastCalledWith(
-    `/aggregates/${aggregateId}/points?limit=3&offset=0&entity_key=${entityKey}`,
+    `/aggregates/${aggregateId}/points?limit=3&offset=0&entity_key=${entityKey}&hide_absent=true`,
     expect.anything(),
   );
 });
@@ -153,6 +163,19 @@ it("labels old rows during failed page and refresh reads, then retries the reque
   ];
   const { request, rerender } = setup(rows);
   await screen.findByRole("button", { name: "Выбрать окно 0" });
+  const checkbox = screen.getByRole<HTMLInputElement>("checkbox", {
+    name: "Скрыть пустые окна",
+  });
+  expect(checkbox.checked).toBe(true);
+  expect(
+    screen.queryByText("Сущность отсутствовала в закрытом окне"),
+  ).toBeNull();
+  const table = screen.getByLabelText("Таблица точек");
+  fireEvent.click(checkbox);
+  expect(screen.getByLabelText("Таблица точек")).toBe(table);
+  await screen.findByText("Сущность отсутствовала в закрытом окне");
+  expect(screen.getByRole("checkbox")).toBe(checkbox);
+  expect(screen.getByLabelText("Таблица точек")).toBe(table);
   expect(screen.getByText("Точка рассчитана")).toBeTruthy();
   expect(screen.getByText("Точка этой сущности очищена")).toBeTruthy();
   expect(

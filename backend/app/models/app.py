@@ -486,6 +486,7 @@ class AggregateSchedule(Base):
     execution_generation: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
     bootstrap_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     online_start_index: Mapped[int | None] = mapped_column(BigInteger)
+    started: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
     paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     active_cleanup_id: Mapped[UUID | None] = mapped_column()
     scan_after: Mapped[UUID | None] = mapped_column()

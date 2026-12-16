@@ -44,7 +44,7 @@ def execution_allowed(aggregate, schedule):
         raise DomainError("aggregate_time_semantics_retired", "Прежний расчёт остановлен; создайте копию", 409)
     if schedule.active_cleanup_id:
         raise DomainError("cleanup_in_progress", "Очистка ещё не завершена", 409)
-    return aggregate.state == "active" and not schedule.paused
+    return aggregate.state == "active" and schedule.started and not schedule.paused
 
 
 class AggregateExecutionService:
@@ -141,6 +141,9 @@ class AggregateExecutionService:
             raise DomainError("aggregate_not_found", "Агрегат не найден", 404)
         self.repository.read_budget(budget.milliseconds())
         plan = self.repository.schedule(metadata.schedule_id)
+        if not plan.started and not plan.active_cleanup_id and metadata.state == "active":
+            self.uow.rollback()
+            return {"state": "not_started"}
         if metadata.state == "active" and metadata.execution_mode == "current" and not plan.active_cleanup_id:
             budget = self._budget(OperationBudget(execution_policy(plan.duration_seconds)["hard_budget_seconds"], started=started))
         attempts = AggregateAttemptService(self.repository, self.uow, self._locked)
@@ -169,6 +172,10 @@ class AggregateExecutionService:
                 return cleanup.advance(aggregate_id, operation_id)
             finally:
                 self.current_operation_budget = cleanup.current_operation_budget
+        # A concurrent cleanup may have released its fence since the first read.
+        if not schedule.started and aggregate.state == "active":
+            self.uow.rollback()
+            return {"state": "not_started"}
         if aggregate.execution_mode == "retired":
             self.uow.rollback()
             return {"state": "retired"}

@@ -125,6 +125,7 @@ def run_stage2_merged_path(
                 **body, "name": "Stage 2 merged path", "rule_hash": checked["rule_hash"],
             }, status=201, key=str(uuid4()))
             aggregate_id = UUID(aggregate["id"])
+            request("POST", f"aggregates/{aggregate_id}/start", {}, key=str(uuid4()))
 
             _run("docker", "exec", container, "sh", "-c",
                  "touch /tmp/stage2-produce && "

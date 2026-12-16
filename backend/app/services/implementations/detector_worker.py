@@ -104,6 +104,8 @@ class DetectorWorker:
                 observation.update(execution_state=detector["execution_state"],
                     consumed_index=detector.get("consumed_index"), evaluated_index=detector.get("evaluated_index"),
                     backlog=context.get("diagnostics", {}).get("backlog"))
+                if context["schedule"].get("started") is False:
+                    return {"state": "waiting", "reason": "aggregate_not_started"}
                 if context["schedule"].get("paused") or context["schedule"].get("active_cleanup_id"):
                     return {"state": "waiting", "reason": "aggregate_paused"}
                 if detector["execution_state"] == "requested":

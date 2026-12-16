@@ -1,3 +1,4 @@
+import { fixture as generalFixture } from "../src/features/detectors/testData";
 import { expect, test, type Page } from "@playwright/test";
 
 const detectorId = "00000000-0000-4000-8000-000000000123";
@@ -169,6 +170,7 @@ const summary = {
   aggregate_semantic_basis: "event_time",
   aggregate_execution_mode: "current",
   aggregate_paused: false,
+  aggregate_started: true,
   source_id: sourceId,
   source_name: "Учебный источник",
   created_at: at,
@@ -311,7 +313,13 @@ async function mockApi(page: Page) {
     if (path === `/api/v1/detectors/${detectorId}`)
       return route.fulfill({ json: card });
     if (path === `/api/v1/detectors/${detectorId}/entities`)
-      return route.fulfill({ json: currentEntityHistory.page });
+      return route.fulfill({
+        json: {
+          ...currentEntityHistory.page,
+          limit: Number(url.searchParams.get("limit")),
+          offset: Number(url.searchParams.get("offset")),
+        },
+      });
     return route.fulfill({
       status: 404,
       json: {
@@ -328,7 +336,7 @@ async function capture(page: Page, name: string) {
   for (const theme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: theme });
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
-    for (const width of [360, 1280]) {
+    for (const width of [320, 360, 1280, 2560]) {
       await page.setViewportSize({ width, height: 720 });
       await page
         .locator('[data-testid="workspace-content"]')
@@ -465,7 +473,7 @@ test("entity detector list, creation history and card remain legible across them
     cardPage.getByRole("heading", { name: "Диагностика «alice»" }),
   ).toBeVisible();
   await expect(
-    cardPage.getByText("Окон в очереди по расписанию"),
+    cardPage.getByRole("region", { name: "Очередь оценки" }),
   ).toBeVisible();
   await expect(
     cardPage.getByRole("region", { name: "Вход и оценка модели для сущности" }),
@@ -483,3 +491,368 @@ test("entity detector list, creation history and card remain legible across them
   await captureDetail(cardPage, "entity-card", "Диагностика «alice»");
   await captureDetail(cardPage, "entity-card-model", "Вход и оценка общей RCF");
 });
+
+test("sparse entity connects observations without drawing per-window controls", async ({
+  page,
+}) => {
+  await mockApi(page);
+  await page.setViewportSize({ width: 1440, height: 1050 });
+  const last = {
+    ...span(99, 100),
+    index: 99,
+    kind: "evaluated",
+    reason: null,
+    scheduled_at: span(99, 100).end_utc,
+    origin: "online",
+    time_basis: "event_time",
+    late: false,
+    close_not_before_at: null,
+    aggregation_started_at: null,
+    aggregation_completed_at: null,
+    evaluation_started_at: null,
+    evaluation_completed_at: null,
+  };
+  await page.route("**/api/v1/detectors/" + detectorId, (route) =>
+    route.fulfill({
+      json: { ...card, last_consumed: last, last_evaluated: last },
+    }),
+  );
+  await page.route(
+    "**/api/v1/detectors/" + detectorId + "/activity?*",
+    (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      expect(params.get("entity_key")).toBe(entity.entity_key);
+      expect(Date.parse(params.get("timestamp_from")!)).toBe(Date.parse(at));
+      expect(Date.parse(params.get("timestamp_to")!)).toBe(
+        Date.parse(last.end_utc),
+      );
+      return route.fulfill({
+        json: {
+          next_before: null,
+          feature: card.feature_keys[0],
+          features: [
+            { key: card.feature_keys[0], name: card.feature_names[0] },
+          ],
+          items: Array.from({ length: 100 }, (_, index) => {
+            const present = [0, 50, 99].includes(index);
+            return {
+              ...span(index, index + 1),
+              index,
+              kind: present ? "evaluated" : "skipped",
+              empty_window: !present,
+              original: present ? (index === 50 ? "0" : "14") : null,
+              actual: present ? (index === 50 ? "-5" : "2") : null,
+              expected: present ? "2" : null,
+              expected_origin: present
+                ? index === 50
+                  ? "aws_rcf"
+                  : "actual"
+                : null,
+              anomalous: index === 50,
+              confidence: present ? 0.8 : null,
+              zeroed: index === 50,
+              reason: present
+                ? null
+                : "Обработка прервана. Точки выбранной сущности нет.",
+            };
+          }),
+        },
+      });
+    },
+  );
+  await page.goto("/detectors/" + detectorId);
+  const panel = page.getByRole("region", { name: "Работа детектора" });
+  await panel
+    .getByRole("combobox", { name: "Сущность на графике" })
+    .fill("alice");
+  await page
+    .locator(".ant-select-dropdown:visible")
+    .getByText("alice", { exact: true })
+    .click();
+  const slider = panel.getByRole("slider");
+  const path = panel.locator("[data-series=actual] path");
+  await expect(slider).toHaveAttribute("aria-valuemax", "3");
+  await expect(panel.locator("[data-window-mark]")).toHaveCount(1);
+  await expect(path).toHaveAttribute("d", /^M5,.* L505,.* L995,/);
+  await panel.evaluate((node) => node.scrollIntoView({ block: "center" }));
+  await slider.hover();
+  await expect(panel.getByRole("tooltip")).toContainText("Аномальное окно");
+  await expect(slider).toHaveAttribute(
+    "aria-valuetext",
+    /Исходный признак · подставлен 0 · Координата модели · -5/,
+  );
+  const values = panel.getByRole("tooltip").locator("dd");
+  await expect(values.nth(0)).toHaveText("подставлен 0");
+  await expect(values.nth(1)).toHaveText("-5");
+  await slider.focus();
+  await expect(panel.getByRole("tooltip")).toBeVisible();
+  await panel.screenshot({
+    path: test.info().outputPath("original-zero.png"),
+    animations: "disabled",
+  });
+  await slider.press("Escape");
+  await expect(panel.getByRole("tooltip")).toHaveCount(0);
+  await panel.screenshot({
+    path: test.info().outputPath("sparse-connected.png"),
+    animations: "disabled",
+  });
+  await panel.getByRole("checkbox", { name: "Скрыть пустые окна" }).uncheck();
+  await expect(slider).toHaveAttribute("aria-valuemax", "100");
+  await expect(panel.locator("[data-window-mark]")).toHaveCount(1);
+  await expect(path).not.toHaveAttribute("d", / L/);
+  await slider.press("Home");
+  await slider.press("ArrowRight");
+  await expect(panel.getByRole("tooltip")).toContainText("Обработка прервана");
+  await slider.press("Escape");
+  await panel.screenshot({
+    path: test.info().outputPath("sparse-gaps.png"),
+    animations: "disabled",
+  });
+});
+
+const windowAt = (index: number) => {
+  const minutes = 515 + (index - 2011) * 5;
+  const period = span(minutes, minutes + 5);
+  return {
+    ...period,
+    index,
+    kind: "evaluated",
+    reason: null,
+    scheduled_at: period.end_utc,
+    origin: "initial_history",
+    time_basis: "event_time",
+    late: false,
+    close_not_before_at: null,
+    aggregation_started_at: null,
+    aggregation_completed_at: null,
+    evaluation_started_at: null,
+    evaluation_completed_at: null,
+  };
+};
+
+for (const kind of ["general", "entity"] as const)
+  test(
+    "tail card keeps the evaluation, skip and current status · " + kind,
+    async ({ page }) => {
+      await mockApi(page);
+      await page.setViewportSize({ width: 1440, height: 960 });
+      const base = kind === "entity" ? card : generalFixture();
+      const evaluated = windowAt(2011);
+      const reason = "Промежуток пропущен без оценки.";
+      const skipped = {
+        ...windowAt(2012),
+        kind: "skipped",
+        origin: "empty_history_tail",
+        reason: { code: "empty_history_tail", message: reason, factor: null },
+      };
+      const next = windowAt(2013);
+      let state: "skip" | "first" | "next" = "skip";
+      await page.route("**/api/v1/detectors/" + detectorId, (route) =>
+        route.fulfill({
+          json: {
+            ...base,
+            id: detectorId,
+            duration_seconds: 300,
+            model_state: "ready",
+            execution_state: "running",
+            backlog: 0,
+            lag_seconds: 0,
+            include_empty_windows: false,
+            reason: {
+              code: "waiting_close_deadline",
+              message: "Ожидание",
+              factor: null,
+            },
+            last_evaluated:
+              state === "first" ? null : state === "next" ? next : evaluated,
+            last_consumed: state === "next" ? next : skipped,
+          },
+        }),
+      );
+      const periods: string[] = [];
+      await page.route(
+        "**/api/v1/detectors/" + detectorId + "/activity?*",
+        (route) => {
+          periods.push(
+            new URL(route.request().url()).searchParams.get("timestamp_to")!,
+          );
+          return route.fulfill({
+            json: {
+              next_before: null,
+              feature: base.feature_keys[0],
+              features: [
+                { key: base.feature_keys[0], name: base.feature_names[0] },
+              ],
+              items: [evaluated, skipped].map((row, i) => ({
+                index: row.index,
+                start_utc: row.start_utc,
+                end_utc: row.end_utc,
+                kind: row.kind,
+                empty_window: !!i,
+                actual: i ? null : "12",
+                expected: i ? null : "12",
+                expected_origin: i ? null : "actual",
+                confidence: i ? null : 0.8,
+                zeroed: false,
+                anomalous: false,
+                reason: i ? reason : null,
+              })),
+            },
+          });
+        },
+      );
+      await page.goto("/detectors/" + detectorId);
+      const tile = page.getByRole("region", {
+        name: "Последнее оценённое окно",
+      });
+      await expect(tile).toContainText("08:35:00");
+      await expect(tile).toContainText(reason);
+      await expect(tile).toContainText("08:40:00");
+      await expect(tile).toContainText("08:45:00");
+      const status = page.getByRole("region", { name: "Статус" });
+      await expect(status).toContainText(
+        "Ожидается фиксированный срок закрытия текущего окна.",
+      );
+      await expect(
+        page.getByRole("region", { name: "Очередь оценки" }),
+      ).toContainText("очередь пуста");
+      async function changeZone(zone: string) {
+        await page
+          .getByRole("combobox", { name: "Часовой пояс", exact: true })
+          .press("ArrowDown");
+        await page
+          .locator(".ant-select-dropdown:visible .ant-select-item-option")
+          .getByText(zone, { exact: true })
+          .click();
+      }
+      for (const [colorScheme, width] of [
+        ["light", 1440],
+        ["dark", 320],
+      ] as const) {
+        if (width === 320) {
+          await changeZone("Asia/Yekaterinburg");
+          for (const boundary of ["13:35:00", "13:40:00", "13:45:00"])
+            await expect(tile).toContainText(boundary);
+        }
+        await page.emulateMedia({ colorScheme });
+        await page.setViewportSize({
+          width,
+          height: width === 320 ? 1320 : 960,
+        });
+        await status.locator("..").screenshot({
+          path: test
+            .info()
+            .outputPath(`tail-${kind}-${colorScheme}-${width}.png`),
+          animations: "disabled",
+        });
+      }
+      await page.setViewportSize({ width: 1440, height: 960 });
+      await changeZone("UTC");
+      await expect(tile).toContainText("08:45:00");
+      const panel = page.getByRole("region", { name: "Работа детектора" });
+      if (kind === "entity") {
+        await panel
+          .getByRole("combobox", { name: "Сущность на графике" })
+          .fill("alice");
+        await page
+          .locator(".ant-select-dropdown:visible")
+          .getByText("alice", { exact: true })
+          .click();
+      }
+      await expect.poll(() => periods.at(-1)).toBe(skipped.end_utc);
+      await panel
+        .getByRole("checkbox", { name: "Скрыть пустые окна" })
+        .uncheck();
+      await panel.getByRole("slider").press("End");
+      await expect(panel.getByRole("tooltip")).toContainText(reason);
+      await panel
+        .getByLabel("Начало периода оценок", { exact: true })
+        .fill("2026-12-11T08:30");
+      await panel.getByRole("button", { name: "Показать период" }).click();
+      const refresh = page.getByRole("button", { name: "Обновить состояние" });
+      state = "first";
+      await refresh.click();
+      await expect(tile).toContainText("ещё не оценила");
+      await expect(tile).toContainText(reason);
+      state = "next";
+      await refresh.click();
+      await expect(tile).toContainText("08:50:00");
+      await expect(tile).not.toContainText(reason);
+      expect(Date.parse(periods.at(-1)!)).toBe(Date.parse(skipped.end_utc));
+    },
+  );
+
+for (const [code, explanation] of [
+  ["no_entities", "В этом окне нет точек наблюдаемых сущностей."],
+  [
+    "personal_warmup",
+    "Для этой сущности ещё накапливается личная история перед первой оценкой.",
+  ],
+] as const)
+  test("ordinary entity outcome · " + code, async ({ page }) => {
+    await mockApi(page);
+    let evaluation = windowAt(2011);
+    const last = {
+      ...windowAt(2012),
+      kind: "skipped",
+      reason: { code, message: "Внутреннее сообщение сервера", factor: null },
+    };
+    await page.route("**/api/v1/detectors/" + detectorId, (route) =>
+      route.fulfill({
+        json: {
+          ...card,
+          id: detectorId,
+          duration_seconds: 300,
+          model_state: "ready",
+          execution_state: "running",
+          backlog: 0,
+          lag_seconds: 0,
+          reason: {
+            code: "waiting_close_deadline",
+            message: "Служебное сообщение",
+            factor: null,
+          },
+          last_evaluated: evaluation,
+          last_consumed: last,
+        },
+      }),
+    );
+    await page.goto("/detectors/" + detectorId);
+    const tile = page.getByRole("region", { name: "Последнее оценённое окно" });
+    await expect(tile).toContainText("Окно 2011");
+    for (const time of ["08:35:00", "08:40:00", "08:45:00"])
+      await expect(tile).toContainText(time);
+    await expect(tile).toContainText(explanation);
+    await expect(tile).not.toContainText(
+      /администратор|сообщение сервера|Промежуток пропущен/,
+    );
+    if (code === "personal_warmup")
+      await expect(tile).not.toContainText(/нет точек|окно пустое/);
+    await expect(page.getByRole("region", { name: "Статус" })).toContainText(
+      "Ожидается фиксированный срок закрытия текущего окна.",
+    );
+    for (const [colorScheme, width] of [
+      ["light", 1440],
+      ["dark", 320],
+    ] as const) {
+      await page.emulateMedia({ colorScheme });
+      await page.setViewportSize({ width, height: width === 320 ? 1320 : 960 });
+      await tile.locator("..").screenshot({
+        path: test
+          .info()
+          .outputPath(`entity-${code}-${colorScheme}-${width}.png`),
+        animations: "disabled",
+      });
+    }
+    if (code === "personal_warmup") {
+      // Another entity in the very same window already received an evaluation.
+      evaluation = windowAt(2012);
+      await page.getByRole("button", { name: "Обновить состояние" }).click();
+      await expect(tile).toContainText("Окно 2012");
+      await expect(tile).toContainText("Прогрев отдельной сущности");
+      await expect(tile).toContainText(explanation);
+      await expect(tile).not.toContainText(
+        /нет точек|окно пустое|Последний пропуск/,
+      );
+    }
+  });

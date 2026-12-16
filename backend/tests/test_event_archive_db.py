@@ -351,6 +351,89 @@ def test_ingest_measurement_counts_unique_hot_mixed_and_released_events(context)
         session.close()
 
 
+def test_finding_entity_exact_type_across_hot_mixed_archived_and_deleted_history(context):
+    _, source_id, _, _ = context
+    start = datetime(2026, 1, 2, tzinfo=UTC)
+    end = start + timedelta(seconds=2)
+    first = write_event(context, start, extra_ecs={"user": {"id": "42"}})
+    last = write_event(context, end, extra_ecs={"user": {"id": "42"}})
+    write_event(context, start, extra_ecs={"user": {"id": 42}})
+    neighbor = start + timedelta(milliseconds=500)
+    write_event(context, neighbor, extra_ecs={"user": {"id": "420"}})
+    late = write_event(context, start + timedelta(seconds=1), extra_ecs={"user": {"id": "42"}})
+    session, archive, events, deletion = services(context, allow_release=True)
+    try:
+        snapshot = {"kind": "entity", "entity_key": "a" * 64, "entity_field": "user.id",
+            "entity_value_json": '"42"', "source_id": str(source_id), "event_count": 2,
+            "event_time_min": start.isoformat(), "event_time_max": end.isoformat()}
+        from findings_fixture import ADMIN, seed_findings
+
+        from app.models import AggregateClosure, AggregateLateEvent, Finding, User
+        from app.models.aggregate_history import EntityAggregateMembership
+        from app.repositories.sqlalchemy.findings import SqlAlchemyFindingRepository
+        from app.services.implementations.finding_statistics import statistics
+        from app.services.implementations.findings import FindingServiceImpl
+
+        actor = uuid4()
+        session.add(User(id=actor, username=str(actor), display_name="Archive",
+                         role_id=ADMIN, password_hash="unused"))
+        fixture = seed_findings(session, actor)
+        session.flush()
+        original = session.get(Finding, UUID(fixture["findings"]["primary"]))
+        existing = session.get(AggregateClosure, original.working_point_id)
+        identity = uuid4()
+        stop = start + timedelta(minutes=1)
+        closure = AggregateClosure(origin_point_id=uuid4(), aggregate_id=existing.aggregate_id,
+            schedule_id=existing.schedule_id, source_identity=source_id, window_index=100,
+            start_utc=start, end_utc=stop, time_basis="event_time", origin="online",
+            snapshot_reference_at=stop, closed_at=stop, close_not_before_at=stop,
+            payload_state="cleared", point_kind="entity_window", cleared_at=stop, clear_reason="manual")
+        session.add(closure)
+        session.flush()
+        session.add(Finding(id=identity, detector_id=original.detector_id,
+            working_point_id=closure.origin_point_id, created_at=stop,
+            data={**original.data, **snapshot, "entity_value_type": "string",
+                  "start": start.isoformat(), "end": stop.isoformat()}))
+        for event in (first, last):
+            session.add(EntityAggregateMembership(closure_id=closure.origin_point_id,
+                event_id=event, entity_key=snapshot["entity_key"]))
+        session.add(AggregateLateEvent(closure_id=closure.origin_point_id, event_id=late,
+            event_time=start + timedelta(seconds=1), detected_at=end, reason="late"))
+        session.commit()
+        events.findings = SqlAlchemyFindingRepository(session)
+        card = FindingServiceImpl(events.findings).card(identity)
+        service = SimpleNamespace(search=events.search,
+            has_deleted_history=lambda source, query: events.has_deleted_history(
+                source, query.timestamp_from, query.timestamp_to))
+        request = EventSearchRequest(finding_id=identity, timestamp_from=start,
+            timestamp_to=end + timedelta(microseconds=1), limit=2)
+        for phase in ("hot", "mixed", "archive"):
+            if phase == "mixed":
+                assert copy_all(archive, source_id) == 5
+            if phase == "archive":
+                assert archive.release_hot(source_id) == 5
+            page = events.search(source_id, request)
+            assert page.has_more and page.next_cursor
+            rest = events.search(source_id, request.model_copy(update={"cursor": page.next_cursor}))
+            assert not rest.has_more
+            items = page.items + rest.items
+            assert [events.ids.decode(item.id) for item in items] == [last, late, first]
+            assert [item.participation for item in items] == ["participant", "late", "participant"]
+            assert statistics(card, service).status == "complete"
+        for timestamp, status in ((neighbor, "complete"), (end, "partial")):
+            preview = deletion.preview(source_id, timestamp, timestamp + timedelta(microseconds=1))
+            assert deletion.confirm(uuid4(), str(uuid4()), preview).status == "completed"
+            result = statistics(card, service)
+            assert result.deleted and result.status == status
+        preview = deletion.preview(source_id, start, start + timedelta(days=1))
+        assert deletion.confirm(uuid4(), "delete-finding-events", preview).status == "completed"
+        assert events.has_deleted_history(source_id, request.timestamp_from, request.timestamp_to)
+        assert not events.search(source_id, request).items
+        assert statistics(card, service).status == "unavailable"
+    finally:
+        session.close()
+
+
 def test_hot_archive_mixed_roundtrip_release_and_exact_delete(context):
     _, source_id, _, _ = context
     day = datetime(2026, 1, 2, tzinfo=UTC)
@@ -717,6 +800,7 @@ def test_hot_window_skips_unneeded_archive_frame(context, gap, mode):
             api.repository.now = lambda: start + timedelta(seconds=1)
             card = api.create(CreateAggregateRequest(**body.model_dump(), name="Gap",
                 preview_id=identity, rule_hash=result.rule_hash), actor, uuid4().hex)
+            api.aggregate_command(card.id, actor, str(uuid4()), "start")
             assert card.next_index == 1
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)
@@ -826,6 +910,7 @@ def test_missing_archive_root_blocks_only_affected_window(context, monkeypatch):
         api.repository.now = lambda: start + timedelta(seconds=1)
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Archive",
             preview_id=identity, rule_hash=result.rule_hash), actor, uuid4().hex)
+        api.aggregate_command(card.id, actor, str(uuid4()), "start")
         assert card.next_index == 1
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)
@@ -1780,6 +1865,79 @@ def test_invalid_ecs_timestamp_is_unknown_in_hot_and_archive_card(context):
         assert events.get(source_id, opaque).event_timestamp is None
     finally:
         session.close()
+
+
+def test_bulk_deletion_invalidates_only_affected_source_cursors(context, monkeypatch):
+    database, source, connection_id, root = context
+    other, untouched = uuid4(), uuid4()
+    with database.session_factory.begin() as session:
+        for identity in (other, untouched):
+            session.add(Source(id=identity, connection_id=connection_id, name=str(identity),
+                               topic_name=str(identity), is_enabled=True))
+    start = datetime(2026, 2, 12, tzinfo=UTC)
+    step = timedelta(minutes=1)
+    events_by_source = {}
+    cursors = {}
+    for identity in (source, other, untouched):
+        base = start + (10 * step if identity == untouched else timedelta())
+        events_by_source[identity] = [write_event((database, identity, connection_id, root), base + i * step)
+                                      for i in range(3)]
+        session, _, events, _ = services(context)
+        with session:
+            page = events.search(identity, EventSearchRequest(limit=1, sort="asc"))
+            assert events.ids.decode(page.items[0].id) == events_by_source[identity][0]
+            assert page.next_cursor
+            cursors[identity] = EventSearchRequest(limit=1, sort="asc", cursor=page.next_cursor)
+
+    def check_cursors(lost):
+        for identity, request in cursors.items():
+            session, archive, events, _ = services(context)
+            with session:
+                if identity in lost:
+                    with pytest.raises(DomainError) as stale:
+                        events.search(identity, request)
+                    assert (stale.value.status_code, stale.value.code) == (409, "archive_cursor_stale")
+                    assert session.get(EventArchiveTombstone, events_by_source[identity][1]).event_time == start + step
+                else:
+                    page = events.search(identity, request)
+                    assert events.ids.decode(page.items[0].id) == events_by_source[identity][1]
+                assert archive.generation(identity) == int(identity in lost)
+
+    bounds = {"timestamp_from": start + step, "timestamp_to": start + 2 * step}
+    target = ParsedLogBulkDeleteRequest(source_id=source, **bounds)
+    with database.session_factory() as session:
+        bulk = bulk_service(session)
+        assert bulk.delete_many(ParsedLogBulkDeleteRequest(source_id=untouched, **bounds)).deleted_count == 0
+
+        def fail():
+            session.flush()
+            raise RuntimeError("transaction cancelled")
+
+        monkeypatch.setattr(bulk.unit_of_work, "commit", fail)
+        with pytest.raises(DomainError) as failure:
+            bulk.delete_many(target)
+        assert failure.value.code == "internal_error"
+    check_cursors(set())
+    with database.session_factory() as session:
+        assert bulk_service(session).delete_many(target).deleted_count == 1
+        assert bulk_service(session).delete_many(target).deleted_count == 0
+    check_cursors({source})
+    # One separate interval across two sources, including a second loss for the first.
+    multi_start = start + timedelta(hours=12)
+    for identity, offset in ((source, 0), (other, 0), (other, 1)):
+        write_event((database, identity, connection_id, root), multi_start + offset * step)
+    with database.session_factory() as session:
+        assert bulk_service(session).delete_many(ParsedLogBulkDeleteRequest(
+            timestamp_from=multi_start, timestamp_to=multi_start + 2 * step)).deleted_count == 3
+        archive = SqlAlchemyEventArchiveRepository(session)
+        assert [archive.generation(k) for k in (source, other, untouched)] == [2, 1, 0]
+    session, _, events, _ = services(context)
+    with session:
+        with pytest.raises(DomainError) as stale:
+            events.search(other, cursors[other])
+        assert stale.value.code == "archive_cursor_stale"
+        page = events.search(untouched, cursors[untouched])
+        assert events.ids.decode(page.items[0].id) == events_by_source[untouched][1]
 
 
 def test_cursor_keeps_old_snapshot_through_copy_and_release_but_stales_on_delete(context):

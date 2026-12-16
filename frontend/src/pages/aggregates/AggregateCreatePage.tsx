@@ -21,7 +21,6 @@ import { RuleExchange } from "./RuleExchange";
 import { RuleEditor } from "./RuleEditor";
 import { ResultView, Time } from "./ResultView";
 import { FieldLabel } from "./AggregateHelp";
-import { BudgetView } from "./BudgetView";
 import { AggregateNotice } from "./AggregateNotice";
 import styles from "./Aggregates.module.css";
 const partialMessage =
@@ -57,6 +56,7 @@ export const AggregateCreatePage = observer(() => {
   }, [store, service, from, retry]);
   const creating = store.lifecycle.isPending("create");
   const zoneError = timezoneError(zone);
+  const calendarZone = zoneError ? store.timezone : zone;
   const processReady = store.processValid && !zoneError;
   const processHint = [
     ...new Set([
@@ -64,7 +64,6 @@ export const AggregateCreatePage = observer(() => {
       ...(zoneError ? [zoneError] : []),
     ]),
   ].join(" ");
-  const budget = store.preview?.budget ?? store.validation?.budget;
   let windowInfo = null;
   let windowError = "";
   if (store.window && store.boundary) {
@@ -199,6 +198,9 @@ export const AggregateCreatePage = observer(() => {
                   aria-label="Пояс отображения"
                   aria-required
                   aria-invalid={!!zoneError}
+                  aria-describedby={
+                    zoneError ? "aggregate-process-hint" : undefined
+                  }
                   status={zoneError ? "error" : undefined}
                   value={zone}
                   onChange={(e) => setZone(e.target.value)}
@@ -209,8 +211,8 @@ export const AggregateCreatePage = observer(() => {
                 zoned
                 required
                 value={store.boundary}
-                zone={zone}
-                disabled={creating}
+                zone={calendarZone}
+                disabled={creating || !!zoneError}
                 onChange={(v) => {
                   store.setField("boundary", v);
                   store.setField("timezone", zone);
@@ -230,17 +232,22 @@ export const AggregateCreatePage = observer(() => {
             </div>
             <p className={styles.notice}>
               Исходный пояс расписания: {store.timezone}.
+              {zoneError && " Даты в полях временно показаны в этом поясе."}
             </p>
             <p className={styles.notice}>
               События относятся к окну по исходному ECS @timestamp. Дата
               загрузки не переносит их на другую дату. Граница задаёт начало
               автоматической истории. Текущее окно закрывается после конца плюс
-              min(длительность, 300 секунд); завершённая старая история
-              рассчитывается сразу.
+              min(длительность, 300 секунд). Сохраните агрегат и нажмите
+              «Запустить» в карточке, чтобы обработать доступную историю.
             </p>
           </fieldset>
           {!processReady && (
-            <p className={styles.notice} role="status">
+            <p
+              className={styles.notice}
+              role="status"
+              id="aggregate-process-hint"
+            >
               Признаки и диагностика станут доступны после заполнения параметров
               процесса. {processHint}
             </p>
@@ -352,8 +359,10 @@ export const AggregateCreatePage = observer(() => {
                 label="Начало окна для расчёта"
                 value={store.window}
                 scheduleAnchor={store.validation?.anchor_utc ?? store.boundary}
-                zone={zone}
-                disabled={creating || !processReady}
+                zone={calendarZone}
+                disabled={
+                  creating || !processReady || store.activeTrial || store.busy
+                }
                 onChange={(v) => store.setField("window", v)}
               />
             </div>
@@ -493,6 +502,18 @@ export const AggregateCreatePage = observer(() => {
               >
                 Предварительный расчёт
               </Button>
+              <Button
+                disabled={
+                  !processReady ||
+                  !store.validation ||
+                  !windowInfo ||
+                  store.busy ||
+                  store.activeTrial
+                }
+                onClick={() => void store.nextWindow()}
+              >
+                Следующее окно
+              </Button>
               {!store.unknownCreate && (
                 <Button
                   type="primary"
@@ -511,15 +532,7 @@ export const AggregateCreatePage = observer(() => {
                 </Button>
               )}
             </div>
-            {store.validation && (
-              <>
-                <p>
-                  Проверенная исходная граница расписания:{" "}
-                  <Time value={store.validation.anchor_utc} zone={zone} />;
-                  длительность {store.validation.duration_seconds} с.
-                </p>
-              </>
-            )}
+
             {store.preview && (
               <>
                 {store.partial && (
@@ -576,11 +589,6 @@ export const AggregateCreatePage = observer(() => {
                 />
               </>
             )}
-            <BudgetView
-              budget={budget}
-              duration={store.duration}
-              execution={store.lastExecution}
-            />
           </fieldset>
         </>
       )}

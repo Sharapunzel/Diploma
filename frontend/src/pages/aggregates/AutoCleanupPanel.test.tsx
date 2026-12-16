@@ -42,7 +42,7 @@ it("shows missing state as unknown and only reads after an explicit retry, witho
   expect(screen.getByRole("alert").textContent).toContain(
     "Служебное состояние хранения отсутствует",
   );
-  expect(screen.getAllByText("неизвестно").length).toBeGreaterThan(2);
+  expect(screen.getAllByText("неизвестно").length).toBe(2);
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(screen.queryByRole("spinbutton")).toBeNull();
   expect(
@@ -126,7 +126,7 @@ it("explains all-model protection without presenting a future unread suffix as a
   ).toBeGreaterThan(0);
   expect(screen.queryByRole("button", { name: /Очистить/ })).toBeNull();
 });
-it("keeps counters and revision exact and displays a scoped GET error without claiming background success", () => {
+it("keeps counters exact, hides technical revision and displays a scoped GET error without claiming background success", () => {
   const { store } = setup(
     autoCleanupFixture({
       auto_cleared_total: parseAggregate("9007199254740993"),
@@ -135,8 +135,9 @@ it("keeps counters and revision exact and displays a scoped GET error without cl
   );
   expect(screen.getByText("9007199254740993", { selector: "dd" })).toBeTruthy();
   expect(
-    screen.getByText("9223372036854775807", { selector: "dd" }),
-  ).toBeTruthy();
+    screen.queryByText("9223372036854775807", { selector: "dd" }),
+  ).toBeNull();
+  expect(screen.queryByText("Технические сведения хранения")).toBeNull();
   act(() => {
     store.autoCleanupError = new ApiError(503, "aggregate_database_error");
   });

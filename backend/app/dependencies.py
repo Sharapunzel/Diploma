@@ -267,6 +267,7 @@ def get_event_query_service(
         catalog,
         app_settings.oidc_state_secret.get_secret_value(),
         archive,
+        findings=SqlAlchemyFindingRepository(session),
     )
     secret = app_settings.external_secret_key
     providers = {provider.source_type: provider}

@@ -64,6 +64,7 @@ def add_card(context, case, phase):
         api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Deadline priority",
             rule_hash=checked.rule_hash), UUID(int=1), str(uuid4()))
+        api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
         assert card.online_start_index == 2
         # Both old and proposed policies scan when the first online deadline
         # has not arrived. This establishes genuine pending historical work.
@@ -108,6 +109,7 @@ def history_case(context, *, populated=True):
         api.preview(body, actor=UUID(int=1))
         case.card = api.create(CreateAggregateRequest(**body.model_dump(), name="Historical burst",
             rule_hash=checked.rule_hash), UUID(int=1), str(uuid4()))
+        api.aggregate_command(case.card.id, UUID(int=1), str(uuid4()), "start")
     assert case.card.online_start_index == history_windows
     return case
 
@@ -397,7 +399,7 @@ def test_command_fence_rejects_exact_online_candidate_without_losing_quota(conte
     else:
         assert advance(context, case)["state"] == "candidate_cancelled"
     after = stored(context, case)
-    assert not after.ids and after.next_index == 2 and after.generation == 1
+    assert not after.ids and after.next_index == 2 and after.generation == 2  # start + the competing command
     assert after.phase == FOREGROUND_BURST
 
 

@@ -5,6 +5,7 @@ import type {
   DetectorActivityPeriod,
   DetectorCard,
 } from "../../app/api/detectors";
+import { exact } from "../../app/api/aggregateJson";
 import { DetectorWorkChart } from "../../features/detectors/DetectorWorkChart";
 import { utcSortKey } from "../../shared/time/utc";
 import { DetectorDateField } from "./DetectorDateField";
@@ -12,12 +13,16 @@ import styles from "./Detectors.module.css";
 import createStyles from "./DetectorCreate.module.css";
 
 function latestPeriod(card: DetectorCard): DetectorActivityPeriod | null {
-  const last = card.last_evaluated;
+  const last =
+    card.last_consumed?.kind === "skipped"
+      ? card.last_consumed
+      : card.last_evaluated;
   if (!last) return null;
-  const width = Math.max(
-    1,
-    Date.parse(last.end_utc) - Date.parse(last.start_utc),
-  );
+  // A range skip may span many windows. Size the context by a single window.
+  const width =
+    last.kind === "skipped"
+      ? Number(exact(card.duration_seconds)) * 1000
+      : Math.max(1, Date.parse(last.end_utc) - Date.parse(last.start_utc));
   return {
     timestamp_from: new Date(
       Math.max(-62135596800000, Date.parse(last.start_utc) - 99 * width),
@@ -112,6 +117,7 @@ export function DetectorWorkPanel({
       {period ? (
         <DetectorWorkChart
           detectorId={card.id}
+          entity={card.kind === "entity"}
           period={period}
           periodKey={applied?.revision ?? "latest"}
           zone={zone}
@@ -119,11 +125,13 @@ export function DetectorWorkPanel({
           onDisplayedPeriodChange={setDisplayedPeriod}
           onFindingSelect={
             canReadFindings
-              ? (finding, displayedPeriod) => {
+              ? (finding, displayedPeriod, feature, entityKey) => {
                   const query = new URLSearchParams({
                     ...displayedPeriod,
                     detector: card.id,
                     finding,
+                    feature,
+                    ...(entityKey ? { entity: entityKey } : {}),
                   });
                   void navigate(`/findings?${query}`);
                 }

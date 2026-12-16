@@ -239,7 +239,28 @@ it("keeps exact output values and missing values distinct in the styled preview"
   expect(
     screen.getByText("По времени доступности сохранённых событий"),
   ).toBeTruthy();
-  expect(screen.getByText(result.start_utc, { exact: true })).toBeTruthy();
+  for (const [label, visible, iso] of [
+    [
+      "Начало окна, включительно",
+      "31.10.2026, 19:00:00.123456",
+      result.start_utc,
+    ],
+    [
+      "Конец окна, не включается",
+      "31.10.2026, 19:05:00.123456",
+      result.end_utc,
+    ],
+  ]) {
+    const value = screen.getByText(label, {
+      selector: "dt",
+    }).nextElementSibling!;
+    const time = within(value as HTMLElement).getByText(visible, {
+      selector: "time",
+      exact: true,
+    });
+    expect(time.getAttribute("datetime")).toBe(iso);
+    expect(time.title).toBe(iso);
+  }
 });
 
 it("presents Russian resource bricks without rounding precise numbers or hiding zero", () => {

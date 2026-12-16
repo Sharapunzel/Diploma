@@ -41,7 +41,7 @@ class AggregateWorker:
                 if state not in {"closed", "already_closed", "candidate_cancelled", "scan_cancelled", "attempt_running"}:
                     service.record_worker_error(aggregate_id, None)
                 if isinstance(result, dict) and not result.get("work_available") and (
-                    result.get("state") in {"waiting_close_deadline", "history_waiting", "paused", "retired",
+                    result.get("state") in {"waiting_close_deadline", "history_waiting", "not_started", "paused", "retired",
                         "archived", "deleted", "failed", "candidate_cancelled", "scan_cancelled", "attempt_running"}
                     or result.get("state") == "scanned" and result.get("records", MAX_SCAN_PAGE) < MAX_SCAN_PAGE
                 ):

@@ -212,7 +212,25 @@ it("keeps prompt independent of catalog/draft and requires questions before JSON
   expect(prompt).toContain("До уточнения задавай вопросы");
   expect(prompt).toContain("Не требуй реальные записи");
   expect(prompt).toContain("auxiliary");
-  expect(prompt).toContain("validate и preview");
+  expect(prompt).toContain(
+    "запускает предварительный расчёт завершённого окна",
+  );
+  expect(prompt).toContain("Рабочий расчёт запускается отдельно");
+  const examples = prompt
+    .split("\n")
+    .filter((line) => line.startsWith("Пример "))
+    .map((line) => line.slice(line.indexOf("{")));
+  expect(examples).toHaveLength(2);
+  const catalog = [
+    ...operators,
+    {
+      ...operators.find((item) => item.name === "divide")!,
+      name: "per_second",
+      arity: { min: 1, max: 1 },
+    },
+  ];
+  for (const example of examples)
+    expect(printAggregate(ruleDocument(example, catalog))).toBe(example);
   expect(prompt).not.toContain("compatible_fields");
   expect(prompt.length).toBeLessThan(10000);
 });

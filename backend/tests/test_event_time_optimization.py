@@ -267,6 +267,7 @@ def test_pid_exists_exact_invalid_missing_and_canonical_membership_are_not_repla
         api.preview(body, actor=actor)
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="PID exact",
             rule_hash=checked.rule_hash), actor, str(uuid4()))
+        api.aggregate_command(card.id, actor, str(uuid4()), "start")
     turns(context, card.id, 9)
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)

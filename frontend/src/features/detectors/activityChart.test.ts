@@ -24,7 +24,7 @@ it("keeps adjacent large integers and exact decimal expectations distinct on the
   expect(scale.position(null)).toBeNull();
 });
 
-it("preserves the hour and the line break across a hidden half-hour window", () => {
+it("preserves the hour and joins the line across a hidden half-hour window", () => {
   const anchor = Date.parse("2026-11-24T00:00:00Z");
   const halfHour = 30 * 60 * 1000;
   const windows = [0, 1, 2].map((index) => ({
@@ -42,7 +42,7 @@ it("preserves the hour and the line break across a hidden half-hour window", () 
   const minutes = (window: DetectorActivityWindow) =>
     (shown.bounds.get(window.index)!.start - anchor) / 60_000;
   expect(activityLine(shown.items, minutes, () => 5, shown.follows)).toBe(
-    "M0,5 M60,5",
+    "M0,5 L60,5",
   );
   const focused = activityTimeline(windows, true, "focused-finding");
   expect(activityLine(focused.items, minutes, () => 5, focused.follows)).toBe(
@@ -54,6 +54,51 @@ it("preserves the hour and the line break across a hidden half-hour window", () 
   );
   expect(hiddenAtEdge.first).toBeDefined();
   expect(hiddenAtEdge.bounds.get(hiddenAtEdge.first.index)!.start).toBe(anchor);
+});
+
+it("bridges two confirmed empty windows but preserves errors, cleared values and unknown gaps", () => {
+  const at = (index: number) =>
+    new Date(Date.UTC(2026, 0, 1, 0, index)).toISOString();
+  const windows = [0, 1, 2, 3].map(
+    (index): DetectorActivityWindow => ({
+      index,
+      start_utc: at(index),
+      end_utc: at(index + 1),
+      kind: "evaluated",
+      empty_window: index === 1 || index === 2,
+      actual: String(index),
+      expected: null,
+      expected_origin: null,
+      anomalous: false,
+      confidence: null,
+      zeroed: false,
+      reason: null,
+    }),
+  );
+  function line(items: DetectorActivityWindow[], hidden = true) {
+    const plot = activityTimeline(items, hidden);
+    return activityLine(
+      plot.items,
+      (item) => item.index,
+      (item) => (item.actual === null ? null : Number(item.actual)),
+      plot.follows,
+    );
+  }
+  expect(line(windows)).toBe("M0,0 L3,3");
+  expect(
+    line([windows[0], { ...windows[1], anomalous: true }, ...windows.slice(2)]),
+  ).toBe("M0,0 L1,1 L3,3");
+  expect(line(windows, false)).toBe("M0,0 L1,1 L2,2 L3,3");
+  expect(line(windows.filter((row) => row.index !== 1))).toBe("M0,0 M3,3");
+  for (const kind of ["unavailable", "skipped"] as const) {
+    const gap = {
+      ...windows[1],
+      kind,
+      actual: null,
+      empty_window: kind === "unavailable",
+    };
+    expect(line([windows[0], gap, ...windows.slice(2)])).toBe("M0,0 M3,3");
+  }
 });
 
 it("breaks each series at missing measurements or non-adjacent event windows", () => {

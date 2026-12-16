@@ -13,6 +13,15 @@ type SavedFindings = {
   stop: string;
   from: string;
   to: string;
+  series: {
+    detector: string;
+    aggregate: string;
+    start: string;
+    stop: string;
+    key: string;
+    target: string;
+    total: number;
+  };
   activity: {
     detector: string;
     regular_only: string;

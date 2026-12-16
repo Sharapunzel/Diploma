@@ -73,6 +73,7 @@ def publish(api, body, actor, identity, result):
     try:
         card = api.create(CreateAggregateRequest(**body.model_dump(), name=uuid4().hex,
             preview_id=identity, rule_hash=result.rule_hash), actor, uuid4().hex)
+        api.aggregate_command(card.id, actor, str(uuid4()), "start")
     finally:
         api.repository.now = now
     assert card.next_index == 1

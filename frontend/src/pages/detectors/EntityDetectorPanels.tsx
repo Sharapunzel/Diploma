@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Alert, Button, Empty, Input, Pagination, Table } from "antd";
+import { Alert, Button, Empty, Input, Pagination, Table, Tag } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { observer } from "mobx-react-lite";
 import type {
@@ -15,6 +15,8 @@ import type {
   DraftStore,
 } from "../../features/detectors/Workspace";
 import { FieldHelp } from "../../shared/ui/FieldHelp";
+import { entityLabel } from "../../shared/format/entityValue";
+import management from "./DetectorManagement.module.css";
 import styles from "./EntityDetectorPanels.module.css";
 
 const statusLabels: Record<string, string> = {
@@ -51,12 +53,7 @@ function outcomeReasonText(reason: string | null | undefined) {
     : reasonText(reason);
 }
 function valueText(entity: EntityStatus) {
-  try {
-    const value = JSON.parse(entity.value_json) as unknown;
-    return typeof value === "string" ? value : String(value);
-  } catch {
-    return entity.value_json;
-  }
+  return entityLabel(entity.value_json, entity.value_type);
 }
 
 function PhaseTrack({
@@ -619,6 +616,8 @@ export function EntityCardPanel({
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
   const [offset, setOffset] = useState(0);
+  const [sort, setSort] = useState("share");
+  const [direction, setDirection] = useState<"asc" | "desc">("desc");
   const [page, setPage] = useState<EntityPage | null>(
     card.entity_history?.page ?? null,
   );
@@ -638,7 +637,11 @@ export function EntityCardPanel({
     const limit = 20;
     setLoading(true);
     void workspace
-      .entities(card.id, { search: query, limit, offset }, controller.signal)
+      .entities(
+        card.id,
+        { search: query, limit, offset, sort, direction },
+        controller.signal,
+      )
       .then((result) => {
         if (!controller.signal.aborted) {
           setPage(result);
@@ -652,13 +655,56 @@ export function EntityCardPanel({
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [workspace, card.id, query, offset, refreshVersion, retryVersion]);
+  }, [
+    workspace,
+    card.id,
+    query,
+    offset,
+    sort,
+    direction,
+    refreshVersion,
+    retryVersion,
+  ]);
   const history = card.entity_history;
+  function heading(label: string, help: string, key?: string) {
+    return (
+      <span>
+        {key ? (
+          <Button
+            type="link"
+            size="small"
+            aria-label={
+              label +
+              " · сортировать " +
+              (sort === key && direction === "desc"
+                ? "по возрастанию"
+                : "по убыванию")
+            }
+            onClick={() => {
+              setOffset(0);
+              setDirection(
+                sort === key && direction === "desc" ? "asc" : "desc",
+              );
+              setSort(key);
+            }}
+          >
+            {label} {sort === key ? (direction === "desc" ? "↓" : "↑") : "↕"}
+          </Button>
+        ) : (
+          label
+        )}
+        <FieldHelp name={label} text={help} />
+      </span>
+    );
+  }
   const entity =
     page?.items.find((item) => item.entity_key === selectedKey) ?? null;
   const columns: ColumnsType<EntityStatus> = [
     {
-      title: "Сущность",
+      title: heading(
+        "Сущность",
+        "Значение поля группировки. Выберите его для просмотра личных норм.",
+      ),
       key: "entity",
       render: (_, item) => (
         <button
@@ -672,27 +718,57 @@ export function EntityCardPanel({
       ),
     },
     {
-      title: "Личная история",
+      title: heading(
+        "Личная история",
+        "Сколько пригодных точек собрано сейчас из требуемых K.",
+        "n",
+      ),
       key: "history",
-      render: (_, item) => `${item.n} из ${item.k}`,
+      render: (_, item) => item.n + " из " + item.k,
     },
     {
-      title: "Кандидаты / выборка",
-      key: "inputs",
-      render: (_, item) => `${item.candidates} / ${item.selected}`,
+      title: heading(
+        "Кандидаты",
+        "Сколько входов подходило для начального обучения общей модели.",
+        "candidates",
+      ),
+      dataIndex: "candidates",
     },
     {
-      title: "Доля",
+      title: heading(
+        "Выборка",
+        "Сколько входов попало в первоначальную выборку.",
+        "selected",
+      ),
+      dataIndex: "selected",
+    },
+    {
+      title: heading(
+        "Доля",
+        "Часть общей выборки, которую составили отобранные входы этой сущности.",
+        "share",
+      ),
       key: "share",
       render: (_, item) =>
         `${(item.share * 100).toLocaleString("ru-RU", { maximumFractionDigits: 2 })}%`,
     },
     {
-      title: "Состояние",
+      title: heading(
+        "Состояние",
+        "Личная норма может быть готова сейчас даже без участия в начальном обучении.",
+      ),
       key: "status",
       render: (_, item) => (
         <div>
-          {statusLabels[item.status] ?? "Состояние уточняется"}
+          <Tag
+            style={{ whiteSpace: "normal" }}
+            color={item.status === "learning" ? "gold" : "green"}
+          >
+            {statusLabels[item.status] ?? "Состояние уточняется"}
+          </Tag>
+          <Tag color={item.selected ? "blue" : "default"}>
+            {item.selected ? "Участник обучения" : "Без участия"}
+          </Tag>
           {reasonText(item.reason) && (
             <small className={styles.reason}>
               При начальном отборе: {reasonText(item.reason)}
@@ -703,40 +779,46 @@ export function EntityCardPanel({
     },
   ];
   return (
-    <section className={styles.panel} aria-labelledby="detector-entities-title">
-      <h3 id="detector-entities-title">Сущности и личные нормы</h3>
-      <p>
-        Одна общая RCF получает отклонения от личных норм. Для последней оценки
-        отдельно показаны норма до точки и действующая норма после её обработки.
-        Пока оценок нет, показана норма после прогрева для следующей точки.
-        Нормы показаны в исходных единицах признаков; группировочное поле задаёт
-        идентичность сущности.
-      </p>
-      {history && (
-        <>
-          <p>
-            В начальной истории собрано личных норм:{" "}
-            {history.prepared_entities.toLocaleString("ru-RU")} из{" "}
-            {history.observed_entities.toLocaleString("ru-RU")} сущностей. Общих
-            входов RCF: {history.selected_inputs.toLocaleString("ru-RU")} из
-            минимальных {history.required_inputs.toLocaleString("ru-RU")}.
-            Кандидатов: {history.candidate_inputs.toLocaleString("ru-RU")}.
-          </p>
-          {history.actual_end_utc && (
-            <p>
-              Фактический конец истории:{" "}
-              {displayTime(history.actual_end_utc, zone)}.
-            </p>
-          )}
-          {card.include_time_of_day && (
-            <p>
-              В исходной истории представлены {history.local_hours.length}{" "}
-              часовых областей местных суток (часовой пояс агрегата:{" "}
-              {card.timezone ?? "не указан"}).
-            </p>
-          )}
-        </>
-      )}
+    <section
+      className={management.tile}
+      aria-labelledby="detector-entities-title"
+    >
+      <h3 id="detector-entities-title">
+        Сущности и личные нормы{" "}
+        <FieldHelp
+          name="Личные нормы"
+          text="Общая RCF получает отклонения от личных норм. Для последней оценки показана норма до точки и действующая норма после её обработки. До первой оценки видна норма после прогрева. Значения приведены в исходных единицах."
+        />
+      </h3>
+      <div className={management.actions}>
+        <strong>История K · {card.history_k}</strong>
+        <FieldHelp
+          name="История K"
+          text="Сколько пригодных точек нужно для личной нормы каждой сущности."
+        />
+        {history && (
+          <>
+            <Tag color="green">
+              Нормы · {history.prepared_entities} из {history.observed_entities}
+            </Tag>
+            <Tag color="blue">
+              Входы RCF · {history.selected_inputs} из {history.required_inputs}
+            </Tag>
+            <FieldHelp
+              name="Участие в прогреве"
+              text={`Всего кандидатов · ${history.candidate_inputs}. Показаны число отобранных входов и минимум для обучения общей модели. Доля отражает участие сущности в этой выборке. ${history.actual_end_utc ? "Конец истории · " + displayTime(history.actual_end_utc, zone) : ""}`}
+            />
+          </>
+        )}
+        <span>
+          Время суток ·{" "}
+          {card.include_time_of_day ? "учитывается" : "не используется"}
+        </span>
+        <FieldHelp
+          name="Время суток"
+          text={`Для времени суток берётся середина окна в часовом поясе агрегата (${card.timezone ?? "не указан"}). ${card.include_time_of_day && history ? "Часовых областей в истории · " + history.local_hours.length : ""}`}
+        />
+      </div>
       {error && (
         <Alert
           type="error"

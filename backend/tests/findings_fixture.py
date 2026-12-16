@@ -21,7 +21,12 @@ from app.models import (
     Source,
     User,
 )
-from app.models.aggregate_history import AggregateClosure, AggregateSnapshot
+from app.models.aggregate_history import (
+    AggregateClosure,
+    AggregateLateEvent,
+    AggregateMembership,
+    AggregateSnapshot,
+)
 from app.models.aggregates import Aggregate
 from app.models.detectors import Detector, DetectorOutcome, Finding
 from app.repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
@@ -140,10 +145,12 @@ def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0, brow
             (f"week-{index}", -days * 86400 + index * 60, index % 2, 0.5, 0.8)
             for index, days in enumerate((6, 5, 5, 3, 3, 3, 1, 1))
         )
+    closures = {}
     for index, (key, start_delta, detector, grade, confidence) in enumerate(cases):
         start = anchor + timedelta(seconds=start_delta)
         end = start + timedelta(seconds=60)
         point, finding = uuid4(), uuid4()
+        closures[key] = point
         time_basis = "availability_at" if key == "legacy" else "event_time"
         session.add(
             AggregateClosure(
@@ -195,6 +202,11 @@ def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0, brow
             "checkpoint": {"private": True},
             "quality": {"snapshot": {"private": True}},
         }
+        if key == "primary":
+            snapshot["aggregate_rule"] = {
+                **_browser_count_rule(feature_keys, feature_names),
+                "where": {"op": "eq", "field": "event.outcome", "value": "failure"},
+            }
         if key == "legacy":
             for field in (
                 "time_basis",
@@ -237,6 +249,7 @@ def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0, brow
             "findings-late",
             [{"code": "event_time_fallback"}],
         ),
+        ((lower + timedelta(milliseconds=500)).isoformat(), "findings-filtered", []),
         ((upper + timedelta(microseconds=1)).isoformat(), "findings-outside", []),
     )
     writer = SqlAlchemyProcessingRepository(session)
@@ -254,9 +267,11 @@ def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0, brow
             backend_received_at=now,
             backend_processed_at=now,
         )
+        event_id = uuid4()
         written = writer.store_event(
             record,
             ParsedLog(
+                id=event_id,
                 source_id=source,
                 connection_id=connection,
                 normalizer_name="findings-test",
@@ -272,10 +287,18 @@ def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0, brow
                 backend_processed_at=now,
                 normalization_diagnostics=diagnostics,
                 raw="private raw fixture",
-                ecs_data={"@timestamp": event_time, "message": message},
+                ecs_data={"@timestamp": event_time, "message": message,
+                          "event": {"outcome": "success" if index == 3 else "failure"}},
             ),
         )
         assert written
+        if index < 2 or index == 3:
+            session.add(AggregateMembership(closure_id=closures["primary"], event_id=event_id))
+        if index == 0:
+            session.add(AggregateMembership(closure_id=closures["single"], event_id=event_id))
+        if index == 2:
+            session.add(AggregateLateEvent(closure_id=closures["primary"], event_id=event_id,
+                event_time=datetime.fromisoformat(event_time), detected_at=now, reason="late"))
     return {
         "source": str(source),
         "source_name": SOURCE_NAME,
@@ -318,7 +341,8 @@ def seed_activity(session, actor, aggregate_id, *, large=False, close_values=Fal
             payload_state="cleared" if cleared else "present", point_kind="working"))
         session.flush()
         if index == 4:
-            session.add(AggregateSnapshot(closure_id=point_id, metadata_json={"membership_count": 0}))
+            session.add(AggregateSnapshot(closure_id=point_id, metadata_json={
+                "membership_count": 0, "received_quality": "complete"}))
         grade = 0.75 if index in (2, 6) else 0
         confidence = 0.83 if grade else 0.61
         before = [2**60 + 1, 2**60 + 2] if large else [25, 33]
@@ -377,6 +401,108 @@ def browser_activity(session, actor, source_id):
     return seed_activity(session, actor, identity, close_values=True)
 
 
+
+def browser_series(session, actor, source_id):
+    """Two typed values, 320 closed minutes and a shared pair across findings pages."""
+    from app.aggregation.entities import entity_key
+    from app.models import AggregateEntity, EntityAggregatePoint, WorkingWindowPoint
+
+    source = UUID(source_id)
+    anchor = (datetime.now(UTC) - timedelta(days=9)).replace(second=0, microsecond=0)
+    schedule, aggregate, detector = uuid4(), uuid4(), uuid4()
+    rule = _browser_count_rule(["count", "errors"], ["Входы", "Ошибки"])
+    rule["features"][1]["where"] = {"field": "event.outcome", "op": "eq", "value": "failure"}
+    session.add(AggregateSchedule(id=schedule, source_identity=source, anchor_utc=anchor,
+        duration_seconds=60, next_index=320, semantic_basis="event_time", paused=False))
+    session.flush()
+    session.add(Aggregate(id=aggregate, schedule_id=schedule, name="Активность по пути",
+        kind="entity", entity_field="file.path", source_identity=source, source_name=SOURCE_NAME,
+        source_type="kafka", rule=rule, rule_hash=digest(rule), original_boundary=anchor.isoformat(),
+        timezone="UTC", created_at=anchor, created_by=actor, request_key=str(aggregate),
+        request_hash=digest(str(aggregate)), state="active", semantic_basis="event_time",
+        execution_mode="current"))
+    session.flush()
+    model = asdict(ModelConfig(dimensions=4))
+    coordinates = [f"entity:{role}:{key}" for key in ("count", "errors")
+                   for role in ("current", "initial")]
+    names = [name + " · " + role for name in ("Входы", "Ошибки")
+             for role in ("текущая", "начальная")]
+    title = "Активность файлов"
+    session.add(Detector(id=detector, name=title, aggregate_id=aggregate, created_by=actor,
+        created_at=anchor, updated_at=anchor, config=model, config_hash=digest(model),
+        feature_keys=coordinates, feature_names=names, rule_hash=digest(rule), step_seconds=60,
+        state="ready", execution_state="stopped", checkpoint={}, kind="entity", history_k=3,
+        evaluation_start_index=0, consumed_index=319, evaluated_index=319))
+    values = {}
+    for value in (r"C:\Logs\daily", r"C:\Logs\rare"):
+        raw = json.dumps(value)
+        key = entity_key(source, "file.path", "string", raw)
+        values[key] = raw
+        session.add(AggregateEntity(aggregate_id=aggregate, entity_key=key,
+                                    value_type="string", value_json=raw))
+    session.flush()
+    results, anomalies = [], []
+    norm = {"period_start_utc": (anchor - timedelta(minutes=3)).isoformat(),
+        "period_end_utc": anchor.isoformat(), "median": ["12", "2"], "mad": ["0", "1"], "scale": ["3", "1.4826"]}
+    for index in range(320):
+        start = anchor + timedelta(minutes=index)
+        end = start + timedelta(minutes=1)
+        closure = uuid4()
+        session.add(AggregateClosure(origin_point_id=closure, aggregate_id=aggregate,
+            schedule_id=schedule, source_identity=source, window_index=index, start_utc=start,
+            end_utc=end, origin="online", time_basis="event_time", snapshot_reference_at=end,
+            closed_at=end, close_not_before_at=end, payload_state="present", point_kind="entity_window"))
+        counts = []
+        for pos, (key, raw) in enumerate(values.items()):
+            if (pos and index not in (0, 60, 120, 157, 162, 220)) or 158 <= index <= 161:
+                continue
+            identity = uuid4()
+            spike = index in (0, 162, 319)
+            grade = 0.81 if spike or index >= 220 else 0
+            count = 80 if spike else 12 + index % 5
+            counts.append(count)
+            features = [{"key": k, "value": v, "valid_count": v, "invalid_count": 0, "reason": None}
+                        for k, v in (("count", count), ("errors", index % 3))]
+            session.add(EntityAggregatePoint(id=identity, closure_id=closure, aggregate_id=aggregate,
+                window_index=index, entity_key=key, value_type="string", value_json=raw,
+                event_count=count, event_time_min=start, event_time_max=start, features=features))
+            prepared = [str((count - 14) / 3), str((count - 12) / 3), "0.123456", "0.75"]
+            data = {"start": start.isoformat(), "end": end.isoformat(), "prepared_input": prepared,
+                "original_values": [count, index % 3], "result": {"grade": grade, "confidence": 0.912345,
+                "expected": [0] * 4, "expected_origin": "preceding_median"}}
+            results.append(DetectorOutcome(id=uuid4(), detector_id=detector, working_point_id=closure,
+                entity_point_id=identity, window_index=index, revision=0, kind="evaluated", data=data))
+            if grade:
+                snapshot = dict(**data, grade=grade, confidence=0.912345, kind="entity",
+                    detector_name=title, source_name=SOURCE_NAME, source_id=source_id,
+                    aggregate_rule=rule, feature_keys=coordinates, feature_names=names,
+                    original_features=features, original_feature_values=[count, index % 3],
+                    entity_field="file.path", entity_key=key, entity_value_json=raw,
+                    entity_value_type="string", event_count=count, initial_norm=norm,
+                    current_norm_before={**norm, "median": ["14", "1.25"]},
+                    coordinate_attribution=[{"key": k, "value": w} for k, w in
+                        zip(coordinates, [75, 20, 5, 0], strict=True)],
+                    expected_model_coordinates=[{"key": k, "value": 0, "origin": "preceding_median"}
+                        for k in coordinates])
+                anomalies.append(Finding(id=uuid4(), detector_id=detector, working_point_id=closure,
+                    entity_point_id=identity, created_at=end, data=snapshot))
+        session.add(WorkingWindowPoint(id=closure, schedule_id=schedule, window_index=index,
+            start_utc=start, end_utc=end, scheduled_at=end, actual_started_at=end,
+            actual_completed_at=end, event_count=sum(counts), event_time_min=start if counts else None,
+            event_time_max=start if counts else None,
+            completeness="interrupted" if index == 159 else "complete",
+            completeness_reason="known_source_or_processing_stop" if index == 159 else "received_event_snapshot",
+            evidence_refs={}, time_basis="event_time",
+            features=[]))
+    session.flush()
+    session.add_all(results + anomalies)
+    session.flush()
+    session.get(AggregateSchedule, schedule).paused = True
+    return {"detector": str(detector), "aggregate": str(aggregate), "start": anchor.isoformat(),
+                "stop": end.isoformat(), "target": str(anomalies[-1].id), "key": next(iter(values)),
+                "total": len(anomalies)}
+
+
 def main():
     from app.config import settings
 
@@ -400,6 +526,7 @@ def main():
                 )
             )
             config = seed_findings(session, actor, extra_sources=51, browser=True)
+            config["series"] = browser_series(session, actor, config["source"])
             config["activity"] = browser_activity(session, actor, config["source"])
         print(json.dumps({**config, "guest": guest}))
     finally:

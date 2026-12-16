@@ -14,6 +14,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from ...core.errors import DomainError
 from ...ecs import EcsCatalog
 from ...repositories.protocols.events import EventQueryRepository, EventSourceRepository
+from ...repositories.protocols.findings import FindingRepository
 from ...schemas.events import (
     EventCard,
     EventFieldDTO,
@@ -80,7 +81,8 @@ class PostgreSqlEventQueryProvider:
     source_type = "kafka"
 
     def __init__(self, repository: EventQueryRepository, catalog: EcsCatalog, secret: str,
-                 archive: EventArchiveService | None = None):
+                 archive: EventArchiveService | None = None, *, findings: FindingRepository | None = None):
+        self.findings = findings
         self.repository = repository
         self.catalog = catalog
         self.archive = archive
@@ -170,7 +172,32 @@ class PostgreSqlEventQueryProvider:
         return bool(self.archive and self.archive.has_deleted_history(source_id, start, end))
 
     def search(self, source_id: UUID, request: EventSearchRequest) -> EventSearchResponse:
+        rule = None
         filters = []
+        if request.finding_id:
+            from ...aggregation.rules import AggregateRule, compile_rule
+            from .findings import _event_range
+
+            snapshot = self.findings.snapshot(request.finding_id) if self.findings else None
+            if not snapshot or snapshot[2].get("source_id") != str(source_id):
+                raise DomainError("finding_not_found", "Finding not found", 404)
+            data = snapshot[2]
+            bounds, _ = _event_range(data, source_id)
+            if (not bounds or not request.timestamp_from or not request.timestamp_to
+                    or request.timestamp_from < bounds.timestamp_from
+                    or request.timestamp_to > bounds.timestamp_to):
+                raise DomainError("finding_range_invalid", "Выберите время внутри диапазона находки.", 422)
+            if data.get("kind") == "entity":
+                if not all(data.get(k) for k in ("entity_key", "entity_field", "entity_value_json")):
+                    raise DomainError("finding_entity_missing", "Сущность недоступна.", 409)
+                filters.append((data["entity_field"], "snapshot_entity", data["entity_value_json"]))
+            elif (data.get("aggregate_rule") or {}).get("where"):
+                # Ordinary membership includes the whole input, before the global condition.
+                try:
+                    rule = compile_rule(AggregateRule.model_validate(data["aggregate_rule"]), self.catalog)
+                except ValueError:
+                    raise DomainError("finding_rule_unavailable", "Условие отбора недоступно.", 409) from None
+
         for index, item in enumerate(request.filters):
             field = self.catalog.get(item.field)
             if field is None or not field.filterable:
@@ -248,8 +275,16 @@ class PostgreSqlEventQueryProvider:
                           reverse=request.sort == "desc")[:request.limit + 1]
         more = len(rows) > request.limit
         rows = rows[: request.limit]
+        participants = (self.findings.participants(request.finding_id, [row[0] for row in rows])
+                        if request.finding_id and self.findings else {})
+        if rule is not None and self.findings:
+            candidates = {row[0]: row[2] for row in rows if participants.get(row[0]) == "participant"}
+            if candidates:
+                for identity in candidates.keys() - self.findings.matching(rule, candidates):
+                    participants[identity] = "filtered"
         items = [
             KafkaEventSearchItem(
+                participation=participants.get(identity, "unconfirmed") if request.finding_id else None,
                 source_id=source_id,
                 source_type=self.source_type,
                 id=self._opaque_id(identity),
@@ -350,7 +385,18 @@ class EventQueryServiceImpl:
         return self._provider(source_id).fields(source_id, q, limit, offset)
 
     def search(self, source_id: UUID, request: EventSearchRequest) -> EventSearchResponse:
-        return self._provider(source_id).search(source_id, request)
+        provider = self._provider(source_id)
+        if request.finding_id and provider.source_type != "kafka":
+            raise DomainError("finding_not_found", "Finding not found", 404)
+        return provider.search(source_id, request)
+
+    def participant_page(self, source_id, request):
+        provider = self._provider(source_id)
+        if not isinstance(provider, PostgreSqlEventQueryProvider) or not request.finding_id:
+            raise DomainError("finding_not_found", "Finding not found", 404)
+        page = provider.search(source_id, request)
+        return {provider.ids.decode(item.id) for item in page.items
+                if item.participation == "participant"}, page.next_cursor
 
     def has_deleted_history(self, source_id: UUID, request: EventSearchRequest) -> bool:
         provider = self._provider(source_id)

@@ -98,8 +98,8 @@ def create(body: CreateAggregateRequest, service: Service, principal: Write,
 def list_aggregates(service: Service, _: Read, limit: int = Query(50, ge=1, le=100),
                     offset: int = Query(0, ge=0, le=100000),
                     q: str | None = Query(None, max_length=200),
-                    state: Literal["active", "archived"] | None = None,
-                    kind: Literal["general", "entity"] = "general"):
+                    state: Literal["active", "archived", "paused", "not_started", "running"] | None = None,
+                    kind: Literal["general", "entity"] | None = None):
     return service.list(limit, offset, q, state, kind)
 
 
@@ -109,10 +109,10 @@ def set_auto_cleanup(aggregate_id: UUID, body: AutoCleanupSetting, service: Serv
 
 
 @router.get("/{aggregate_id}/points", response_model=EntitySeriesPage | PointPage)
-def points(aggregate_id: UUID, service: Service, _: Read, limit: int = Query(50, ge=1, le=100),
+def points(aggregate_id: UUID, service: Service, _: Read, hide_absent: bool = False, limit: int = Query(50, ge=1, le=100),
            offset: int = Query(0, ge=0, le=100000),
            entity_key: str | None = Query(None, pattern=r"^[0-9a-f]{64}$")):
-    return service.points(aggregate_id, limit, offset, entity_key)
+    return service.points(aggregate_id, limit, offset, entity_key, hide_absent)
 
 
 @router.get("/{aggregate_id}/entities", response_model=EntityValuePage)
@@ -151,6 +151,12 @@ def resume(aggregate_id: UUID, service: Service, principal: Write):
 @router.delete("/{aggregate_id}", response_model=AggregateCard)
 def delete(aggregate_id: UUID, service: Service, principal: Write):
     return service.lifecycle(aggregate_id, "delete", principal[1].id)
+
+
+@router.post("/{aggregate_id}/start", response_model=AggregateCommandReceipt)
+def start(aggregate_id: UUID, service: Service, principal: Write,
+          idempotency_key: str = Header(..., min_length=1, max_length=200)):
+    return service.aggregate_command(aggregate_id, principal[1].id, idempotency_key, "start")
 
 
 @router.post("/{aggregate_id}/pause", response_model=AggregateCommandReceipt)

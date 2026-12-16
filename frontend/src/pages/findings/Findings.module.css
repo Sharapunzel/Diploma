@@ -5,6 +5,32 @@
   gap: 16px;
   min-width: 0;
 }
+.fullLegend {
+  display: grid;
+  gap: 12px;
+  padding: 0;
+  max-height: 60vh;
+  overflow: auto;
+  list-style: none;
+}
+.fullLegend li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--color-border);
+  padding-block: 6px;
+}
+.fullLegend strong {
+  margin-inline-start: auto;
+}
+.details summary {
+  cursor: pointer;
+}
+.panel h3 {
+  margin-block: 12px 6px;
+}
 
 .details {
   gap: 24px;
@@ -24,12 +50,112 @@
   gap: 8px 12px;
 }
 
-.actions {
-  position: sticky;
-  z-index: 5;
-  top: 0;
-  padding-block: 8px;
-  background: var(--color-surface-solid);
+.summary {
+  display: grid;
+  gap: 12px;
+}
+.summary .metrics {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.summary .tile {
+  padding: 10px 12px;
+  gap: 6px;
+  font-size: 0.88rem;
+}
+.summary .tile strong {
+  font-size: 1.05rem;
+  margin-top: 0;
+}
+.distribution {
+  min-width: 0;
+}
+.panel .distribution h3,
+.distribution p {
+  margin: 0 0 4px;
+}
+@container (min-width: 930px) {
+  .summary {
+    grid-template-columns: clamp(370px, 28%, 465px) minmax(0, 1fr);
+    gap: 20px;
+    align-items: center;
+  }
+  .summary .distribution .histogram,
+  .summary .distribution .timelineTools {
+    margin-inline-start: 0;
+  }
+  .summary:has(.distribution) ~ .timelineScroll .axis {
+    margin-inline-start: calc(clamp(370px, 28%, 465px) + 20px);
+  }
+  .summary:has(.distribution) ~ .timelineScroll .detectorTrack {
+    grid-template-columns: calc(clamp(370px, 28%, 465px) + 20px) minmax(0, 1fr);
+  }
+  .summary .metrics {
+    grid-template-columns: 0.8fr 1fr 1.25fr;
+  }
+  .summary .tile {
+    min-height: 84px;
+    justify-content: center;
+  }
+}
+@container (max-width: 470px) {
+  .summary .metrics {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .summary .metrics .tile {
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 8px;
+  }
+  .summary .metrics strong {
+    text-align: right;
+    font-size: 0.9rem;
+  }
+}
+.timelineFrame {
+  min-width: 0;
+}
+.panel {
+  container-type: inline-size;
+}
+.histogram[data-compact="false"],
+.timelineTools[data-compact="false"] {
+  margin-inline-start: 168px;
+}
+.histogram[data-compact="true"] {
+  height: clamp(64px, 11vh, 116px);
+}
+.timelineTools {
+  font-size: 0.87rem;
+}
+@media (max-width: 580px) {
+  .filterButton:global(.ant-btn) {
+    padding-inline: 6px;
+    font-size: 12px;
+  }
+  .filterButton :global(.ant-btn-icon) {
+    display: none;
+  }
+}
+@container (max-width: 710px) {
+  .timelineFrame .detectorTrack {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .timelineFrame .axis,
+  .histogram[data-compact="false"],
+  .timelineTools[data-compact="false"] {
+    margin-inline-start: 0;
+  }
+  .timelineFrame .axis > span:nth-child(2):not(:last-child) {
+    display: none;
+  }
+  .timelineFrame .trackLabel {
+    position: static;
+  }
+  .timelineFrame .axis {
+    font-size: clamp(9px, 3cqw, 12px);
+  }
 }
 
 .contributions {
@@ -73,6 +199,7 @@
 }
 
 .timelineScroll {
+  scroll-padding-inline-start: 168px;
   max-height: 340px;
   margin-top: 12px;
   overflow: auto;
@@ -105,6 +232,7 @@
 }
 
 .windowPlot {
+  overflow: clip;
   position: relative;
   isolation: isolate;
   min-width: 0;
@@ -134,7 +262,8 @@
 .gridLine {
   position: absolute;
   inset-block: 0;
-  border-left: 1px solid var(--color-border);
+  width: 0;
+  box-shadow: -1px 0 var(--color-border);
   pointer-events: none;
 }
 
@@ -142,33 +271,53 @@
   transform: translateX(-1px);
 }
 
+.tipAnchor {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
 .windowMark {
   position: absolute;
-  z-index: 1;
-  min-width: 4px;
+  left: min(var(--window-start), calc(100% - 1px));
+  min-width: 1px;
   height: 22px;
   padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: 2px;
+  box-shadow: inset 1px 0
+    color-mix(in srgb, var(--color-surface-solid) 68%, transparent);
   cursor: pointer;
 }
 
+/* All visible intervals sit above every expanded hit target in the plot.
+   Keep the buttons themselves out of separate stacking contexts. */
+.windowMark::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+}
+
 .windowMark::after {
+  z-index: 1;
+  content: "";
   position: absolute;
   inset-block: 0;
-  inset-inline-start: 0;
-  width: max(100%, 14px);
-  content: "";
+  left: 50%;
+  transform: translateX(-50%);
+  width: max(100%, var(--hit-width));
 }
 
 .windowMark[data-highlighted="true"],
 .windowMark:focus-visible {
-  z-index: 2;
   outline: 2px solid var(--color-text);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
-.page :global(.ant-table-tbody) > tr[data-highlighted="true"] > td {
+.page
+  :global(.ant-table-tbody)
+  > tr[data-highlighted="true"]
+  > td:global(.ant-table-cell) {
   background-color: color-mix(
     in srgb,
     var(--color-accent) 25%,
@@ -183,11 +332,11 @@
 }
 
 .windowTooltip :global(.ant-tooltip-inner) {
+  overflow-wrap: anywhere;
   padding: 10px 12px;
   border: 1px solid var(--color-border);
-  background: var(--color-surface-raised);
+  background: var(--color-surface-solid);
   color: var(--color-text);
-  backdrop-filter: blur(10px);
 }
 
 .windowTooltipDetails {
@@ -214,7 +363,6 @@
   text-align: start;
 }
 
-.legend,
 .flags {
   display: flex;
   flex-wrap: wrap;
@@ -229,19 +377,32 @@
 }
 
 .legend {
-  margin: 8px 0 0;
+  display: grid;
+  margin: 0 0 10px;
   padding: 0;
   list-style: none;
 }
 
 .legend li {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr) max-content;
+  align-items: center;
+  padding-block: 7px;
+  border-bottom: 1px solid var(--color-border);
+  gap: 10px;
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
+.origin {
+  display: block;
+  color: var(--color-text-secondary);
+}
+.legend strong,
+.fullLegend strong {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 .swatch {
   display: inline-block;
   flex: 0 0 14px;
@@ -287,7 +448,8 @@
 
 .detailWrap :global(.ant-modal-body) {
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   overscroll-behavior: contain;
   padding: 3px 5px;
 }
@@ -327,7 +489,7 @@
 
 .metrics strong {
   margin-top: auto;
-  font-size: clamp(1.45rem, 3vw, 2.1rem);
+  font-size: 1.25rem;
 }
 
 .processFlow {
@@ -399,8 +561,8 @@
   margin-top: 8px;
 }
 
-.attribution ul {
-  flex: 1 1 200px;
+.attribution > div:last-child {
+  flex: 1 1 280px;
   min-width: 0;
 }
 
@@ -450,7 +612,16 @@
   font-size: inherit;
 }
 
+.workDetector {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+  margin-block: 12px 16px;
+}
+
 .select {
+  min-width: 0;
   width: 100%;
 }
 
@@ -471,4 +642,78 @@
 .chartViews [aria-current="true"] {
   color: var(--color-text);
   font-weight: 700;
+}
+
+.warmup,
+.available,
+.cleared,
+.divider {
+  position: absolute;
+  inset-block: 0;
+}
+.warmup {
+  min-width: 4px;
+  cursor: help;
+  background: rgba(222, 137, 42, 0.35);
+}
+.available {
+  background: rgba(44, 175, 105, 0.13);
+}
+.cleared {
+  background: repeating-linear-gradient(
+    45deg,
+    transparent 0 4px,
+    var(--color-border) 4px 6px
+  );
+}
+.divider {
+  left: 0;
+  right: 0;
+  border-top: 1px dashed var(--color-text-secondary);
+  pointer-events: none;
+}
+.histogram {
+  display: flex;
+  align-items: stretch;
+  gap: 1px;
+  height: clamp(72px, 10vh, 110px);
+  min-width: 0;
+}
+.histogram button {
+  display: flex;
+  align-items: flex-end;
+  min-width: 0;
+  flex: 1;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.histogram button span {
+  width: 100%;
+  background: light-dark(#217c54, #64f86a);
+  border-radius: 3px 3px 0 0;
+}
+.histogram button:is(:hover, :focus-visible) span {
+  background: #d48f27;
+}
+.clock {
+  position: relative;
+  width: min(140px, 100%);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  margin: 12px auto;
+}
+.clock span {
+  position: absolute;
+  left: 50%;
+  bottom: 50%;
+  width: 2px;
+  height: 48%;
+  background: var(--color-text);
+  transform-origin: bottom;
+}
+.details > *,
+.tile {
+  min-width: 0;
 }

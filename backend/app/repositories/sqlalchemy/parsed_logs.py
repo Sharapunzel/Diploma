@@ -12,6 +12,7 @@ from sqlalchemy import (
     delete,
     exists,
     func,
+    insert,
     literal,
     select,
     tuple_,
@@ -20,7 +21,8 @@ from sqlalchemy.dialects.postgresql import ARRAY, INET, JSONB
 from sqlalchemy.orm import Session, load_only
 
 from ...ecs import ValidatedEcsFilter
-from ...models import EventArchiveEvent, ParsedLog
+from ...models import EventArchiveEvent, EventArchiveTombstone, ParsedLog
+from .event_archive import SqlAlchemyEventArchiveRepository
 from .telemetry import increment_storage_tally
 
 
@@ -314,19 +316,32 @@ class SqlAlchemyParsedLogRepository:
 
             event_time = _timestamp_expression()
             statement = statement.where(event_time >= timestamp_from, event_time < timestamp_to)
-        removed = statement.returning(ParsedLog.id, ParsedLog.source_identity).cte(
-            "removed_hot_logs")
+        removed = statement.returning(
+            ParsedLog.id, ParsedLog.source_identity, ParsedLog.event_time_utc
+        ).cte("removed_hot_logs")
+        # Use the actual DELETE result in the same statement. Releasing a hot
+        # copy with a surviving archive locator does not delete the event.
+        lost = select(
+            removed.c.id, removed.c.source_identity, func.timezone("UTC", removed.c.event_time_utc)
+        ).where(removed.c.source_identity.is_not(None), ~select(EventArchiveEvent.event_id).where(
+            EventArchiveEvent.event_id == removed.c.id).exists())
+        tombstones = insert(EventArchiveTombstone).from_select(
+            ["event_id", "source_identity", "event_time"], lost
+        ).cte("deleted_events")
         counts = self.session.execute(select(
             removed.c.source_identity,
             func.count().label("removed"),
             func.count(EventArchiveEvent.event_id).label("archived"),
         ).select_from(removed.outerjoin(EventArchiveEvent,
             EventArchiveEvent.event_id == removed.c.id)).group_by(
-            removed.c.source_identity)).all()
+            removed.c.source_identity).add_cte(tombstones)).all()
+        archive = SqlAlchemyEventArchiveRepository(self.session)
         for identity, removed_count, archived_count in counts:
             if identity is not None:
                 increment_storage_tally(self.session, identity,
                     deleted_events=removed_count - archived_count,
                     deleted_hot=removed_count - archived_count,
                     released_hot=archived_count)
+                if removed_count > archived_count:
+                    archive.bump_generation(identity)
         return sum(removed_count for _, removed_count, _ in counts)

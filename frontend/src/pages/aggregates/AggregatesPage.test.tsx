@@ -1,3 +1,4 @@
+import { fireEvent } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
@@ -8,6 +9,8 @@ import {
   aggregateFixture,
   executionFixture,
 } from "../../app/api/aggregateTestData";
+import { ListStore } from "../../features/aggregates/ListStore";
+import { AggregatesApi } from "../../app/api/aggregates";
 import { AggregatesPage } from "./AggregatesPage";
 
 const owned: AppStores[] = [];
@@ -93,12 +96,37 @@ it("keeps the entity list on its own route and server kind", async () => {
     </StoresProvider>,
   );
   expect(await screen.findByRole("link", { name: item.name })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /Создать агрегат/ }));
   expect(
-    screen
-      .getByRole("link", { name: "Создать агрегат сущностей" })
-      .getAttribute("href"),
+    (await screen.findByRole("link", { name: "Сущностный" })).getAttribute(
+      "href",
+    ),
   ).toBe("/aggregates/new?kind=entity");
   expect(
     request.mock.calls.some(([path]) => String(path).includes("kind=entity")),
   ).toBe(true);
+});
+
+it("restores the aggregate page and filters only for the same session", async () => {
+  const stores = new AppStores();
+  owned.push(stores);
+  const api = new AggregatesApi(stores.api);
+  const list = vi
+    .spyOn(api, "list")
+    .mockResolvedValue({ items: [], total: 70 });
+  const first = new ListStore(api);
+  first.bindScope(stores.api, "admin");
+  const filters = { q: "за сутки", kind: "entity", state: "paused" } as const;
+  expect(await first.load(50, filters)).toBe(true);
+  first.dispose();
+  const restored = new ListStore(api);
+  restored.bindScope(stores.api, "admin");
+  await restored.load();
+  expect(list).toHaveBeenLastCalledWith(50, expect.any(AbortSignal), filters);
+  restored.dispose();
+  const guest = new ListStore(api);
+  guest.bindScope(stores.api, "guest");
+  await guest.load();
+  expect(list).toHaveBeenLastCalledWith(0, expect.any(AbortSignal), { q: "" });
+  guest.dispose();
 });

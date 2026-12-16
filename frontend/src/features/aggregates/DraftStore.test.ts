@@ -85,6 +85,29 @@ it("preserves legacy output coordinates through visual/JSON transitions and adop
   expect(definitionOrder(store.rule)).toEqual(["b", "a"]);
   store.dispose();
 });
+it("reuses one validation across adjacent completed trials and invalidates the previous result", async () => {
+  const preview = vi.fn().mockResolvedValue(previewFixture());
+  const api = measuredApi(preview);
+  const store = draft(api);
+  await store.validate();
+  await store.runPreview();
+  await Promise.all([store.nextWindow(), store.nextWindow()]);
+  await store.nextWindow();
+  expect(api.validate).toHaveBeenCalledTimes(1);
+  expect(preview.mock.calls.map(([body]) => body.window_start_utc)).toEqual([
+    "1899-12-31T18:38:50.123456Z",
+    "1899-12-31T18:43:50.123456Z",
+    "1899-12-31T18:48:50.123456Z",
+  ]);
+  store.setField("window", boundary);
+  expect(store.validation).toBeTruthy();
+  expect(store.canCreate).toBe(false);
+  store.setField("duration", "60");
+  expect(store.validation).toBeNull();
+  await store.validate();
+  expect(api.validate).toHaveBeenCalledTimes(2);
+  store.dispose();
+});
 const validProcess = {
   name: "Число событий",
   source: "source",

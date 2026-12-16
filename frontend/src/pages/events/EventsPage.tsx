@@ -1,4 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useRead } from "../../shared/hooks/useRead";
+import { FindingsApi } from "../../app/api/findings";
+import { entityValue } from "../../shared/format/entityValue";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Button, Input, Modal, Select, Spin, Table, Tag } from "antd";
 import { observer } from "mobx-react-lite";
 import { Link, useLocation } from "react-router-dom";
@@ -280,6 +283,29 @@ export const EventsPage = observer((props: EventsPageProps) => {
   const { api, session } = useStores();
   const [store] = useState(() => new EventsStore(new EventsApi(api)));
   const eventsApi = new EventsApi(api);
+  const identity =
+    finding && finding !== "invalid" && session.has("findings.read")
+      ? finding.findingId
+      : undefined;
+  const findings = useMemo(() => new FindingsApi(api), [api]);
+  const loadCard = useCallback(
+    (signal: AbortSignal) => findings.card(identity!, signal),
+    [findings, identity],
+  );
+  // A new successful search replaces the page even when the link and
+  // filters stay the same. Verify membership for the whole finding again.
+  const results = store.results;
+  const loadStats = useMemo(
+    () =>
+      identity && results
+        ? (signal: AbortSignal) => findings.statistics(identity, signal)
+        : null,
+    [findings, identity, results],
+  );
+  const snapshot = useRead(identity ? loadCard : null);
+  const summary = useRead(loadStats);
+  const context = snapshot.data;
+  const stats = summary.data;
   const [draftFrom, setDraftFrom] = useState("");
   const [draftTo, setDraftTo] = useState("");
   const [draftSort, setDraftSort] = useState<"asc" | "desc">("desc");
@@ -542,6 +568,36 @@ export const EventsPage = observer((props: EventsPageProps) => {
           action={<Link to="/events">Обычный поиск</Link>}
         />
       )}
+      {context?.kind === "entity" && (
+        <p>
+          <strong>Закреплённая сущность</strong> · {context.entity_field} ={" "}
+          {entityValue(context.entity_value_json ?? "")} (
+          {context.entity_value_type})
+        </p>
+      )}
+      {!!snapshot.error && (
+        <AppRequestError error={snapshot.error} onRetry={snapshot.retry} />
+      )}
+      {!!summary.error && (
+        <AppRequestError error={summary.error} onRetry={summary.retry} />
+      )}
+      {summary.loading && <span role="status">Проверяем состав находки…</span>}
+      {stats && (
+        <p role="status">
+          По всей находке ·{" "}
+          {stats.status === "complete"
+            ? `Состав подтверждён полностью · ${stats.count}`
+            : stats.status === "partial"
+              ? `Подтверждена часть событий · ${stats.count} из ${context?.event_count ?? "неизвестного числа"}`
+              : "Состав недоступен или его нельзя подтвердить."}
+        </p>
+      )}
+      {(store.results?.history_deleted || stats?.deleted) && (
+        <Alert
+          type="warning"
+          message="В диапазоне источника удалялись события. Это могло затронуть другие записи."
+        />
+      )}
       {store.loadingLinkedSource && !store.source && (
         <Spin aria-label="Загрузка источника" />
       )}
@@ -632,7 +688,9 @@ export const EventsPage = observer((props: EventsPageProps) => {
                 {store.sort === "desc" ? "Новые сначала" : "Старые сначала"}
               </span>
               {store.filters.length === 0 ? (
-                <span>Условий: 0</span>
+                <span>
+                  {identity ? "Дополнительных условий нет" : "Условий: 0"}
+                </span>
               ) : (
                 <span
                   className={styles.conditions}
@@ -643,7 +701,7 @@ export const EventsPage = observer((props: EventsPageProps) => {
                     )
                     .join("; ")}
                 >
-                  Условия:{" "}
+                  {identity ? "Дополнительные условия" : "Условия"}{" "}
                   {store.filters
                     .slice(0, 2)
                     .map(
@@ -1004,9 +1062,12 @@ export const EventsPage = observer((props: EventsPageProps) => {
                   ? "Загрузка"
                   : store.error
                     ? "Не удалось загрузить события"
-                    : finding
-                      ? "В этом диапазоне событий нет"
-                      : "Событий нет",
+                    : store.results?.history_deleted ||
+                        stats?.status === "unavailable"
+                      ? "Доступных событий по запросу нет"
+                      : finding
+                        ? "В этом диапазоне событий нет"
+                        : "Событий нет",
               }}
               columns={[
                 {
@@ -1014,6 +1075,24 @@ export const EventsPage = observer((props: EventsPageProps) => {
                   dataIndex: "event_timestamp",
                   render: (value: string) => displayTime(value),
                 },
+                ...(finding && finding !== "invalid" && finding.findingId
+                  ? [
+                      {
+                        title: "Участие в расчёте",
+                        key: "participation",
+                        render: (_: unknown, row: EventRow) =>
+                          row.participation === "participant" ? (
+                            <Tag color="green">В расчёте</Tag>
+                          ) : row.participation === "filtered" ? (
+                            <Tag color="blue">Отсеяно правилом</Tag>
+                          ) : row.participation === "late" ? (
+                            <Tag color="orange">Опоздало</Tag>
+                          ) : (
+                            <Tag>Участие не подтверждено</Tag>
+                          ),
+                      },
+                    ]
+                  : []),
                 ...store.columns.map((name) => ({
                   title: name,
                   key: name,

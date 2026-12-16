@@ -1,3 +1,13 @@
+import {
+  compareValues,
+  contributionShares,
+} from "../../features/findings/numbers";
+import { entityValue } from "../../shared/format/entityValue";
+import { useCallback, useMemo, useState } from "react";
+import { FindingsApi } from "../../app/api/findings";
+import { useStores } from "../../app/providers/StoresProvider";
+import { useRead } from "../../shared/hooks/useRead";
+import { Activity, PersonalComparison } from "./Investigation";
 import { ArrowRightOutlined } from "@ant-design/icons";
 import { Button, Modal, Spin, Table, Tag } from "antd";
 import { Link } from "react-router-dom";
@@ -10,7 +20,6 @@ import { AppRequestError } from "../../app/ui/AppRequestError";
 import { findingEventsPath } from "../../features/events/findingLink";
 import { timeBasisHelp, timeBasisLabel } from "../../features/findings/labels";
 import {
-  exactMeasurement,
   featureCaption,
   measurement,
   percent,
@@ -19,15 +28,6 @@ import { displayZone, exactLocalTime } from "../../shared/time/utc";
 import tableStyles from "../../shared/ui/WorkspaceTable.module.css";
 import { ColumnLabel } from "./ColumnLabel";
 import styles from "./Findings.module.css";
-
-const featureColors = [
-  "#2f80d0",
-  "#d48f27",
-  "#8b62d1",
-  "#299578",
-  "#c85170",
-  "#6477a1",
-];
 
 export function FindingFlags({ finding }: { finding: FindingRow }) {
   if (!finding.late && !finding.accelerated_used) return null;
@@ -44,33 +44,44 @@ export function FindingFlags({ finding }: { finding: FindingRow }) {
 }
 
 function Attribution({ features }: { features: FindingFeature[] }) {
+  const [open, setOpen] = useState(false);
   if (
     !features.length ||
     features.some((feature) => feature.attribution === null)
   )
     return <p>В снимке нет полного набора вкладов RCF.</p>;
-  const maximum = features.reduce(
-    (max, feature) => Math.max(max, feature.attribution!),
-    0,
-  );
-  if (!maximum) return <p>Все сохранённые вклады равны нулю.</p>;
-
-  const total = features.reduce(
-    (sum, feature) => sum + feature.attribution! / maximum,
-    0,
-  );
-  let accumulated = 0;
-  const entries = features.map((feature, index) => {
-    const share = feature.attribution! / maximum / total;
-    const start = accumulated;
-    accumulated += share;
-    return {
+  const sorted = features
+    .map((feature, index) => ({
       ...feature,
       name: featureCaption(feature.name, index),
+    }))
+    .sort((a, b) => b.attribution! - a.attribution!);
+  const shares = contributionShares(sorted.map((f) => f.attribution!));
+  const nonzero = features.some((f) => f.attribution! > 0);
+  let accumulated = 0;
+  const entries = sorted.map((feature, index) => {
+    const { share, significant } = shares[index];
+    const start = accumulated;
+    accumulated += share;
+    const caption = feature.name;
+    const role = feature.key.startsWith("entity:current:")
+      ? "текущая"
+      : feature.key.startsWith("entity:initial:")
+        ? "начальная"
+        : feature.key.startsWith("entity:time:")
+          ? "время суток"
+          : "";
+    return {
+      ...feature,
+      name:
+        role && !caption.toLowerCase().includes(role)
+          ? caption + " · " + role
+          : caption,
+      significant,
       share,
       start,
       end: accumulated,
-      color: featureColors[index % featureColors.length],
+      color: `hsl(${(211 + index * 137.508) % 360} 65% ${index % 2 ? 44 : 56}%)`,
     };
   });
   const segments = entries
@@ -82,25 +93,62 @@ function Attribution({ features }: { features: FindingFeature[] }) {
       : `conic-gradient(${segments.join(", ")})`;
   return (
     <div className={styles.attribution}>
-      <div className={styles.pie} style={{ background }} aria-hidden="true" />
-      <ul
-        className={styles.legend}
-        aria-label="Доли вкладов признаков"
-        tabIndex={0}
-      >
-        {entries.map(({ key, name, color, share }) => (
-          <li key={key}>
-            <span
-              className={styles.swatch}
-              style={{ background: color }}
-              aria-hidden="true"
-            />
-            <span>
-              <strong>{name}</strong> · {percent.format(share)}
-            </span>
-          </li>
-        ))}
-      </ul>
+      {nonzero ? (
+        <div className={styles.pie} style={{ background }} aria-hidden="true" />
+      ) : (
+        <p>Все сохранённые вклады равны нулю.</p>
+      )}
+      <div>
+        {nonzero && entries.some((item) => item.significant) && (
+          <ul
+            className={styles.legend}
+            aria-label="Доли вкладов признаков"
+            tabIndex={0}
+          >
+            {entries
+              .filter((item) => item.significant)
+              .map(({ key, name, color, share }) => (
+                <li key={key}>
+                  <span
+                    className={styles.swatch}
+                    style={{ background: color }}
+                    aria-hidden="true"
+                  />
+                  <span>{name}</span>
+                  <strong>{percent.format(share)}</strong>
+                </li>
+              ))}
+          </ul>
+        )}
+        {nonzero && !entries.some((item) => item.significant) && (
+          <p>Долей больше 5% нет.</p>
+        )}
+        <Button onClick={() => setOpen(true)}>Подробнее</Button>
+        <Modal
+          open={open}
+          title="Все вклады признаков"
+          onCancel={() => setOpen(false)}
+          footer={
+            <Button onClick={() => setOpen(false)}>Закрыть список</Button>
+          }
+        >
+          <ul className={styles.fullLegend}>
+            {entries.map((item) => (
+              <li key={item.key}>
+                <span
+                  className={styles.swatch}
+                  style={{ background: item.color }}
+                />
+                <span>{item.name}</span>
+                <strong>
+                  {nonzero ? percent.format(item.share) : "Нет доли"}
+                </strong>
+                <span>Вклад · {measurement(item.attribution)}</span>
+              </li>
+            ))}
+          </ul>
+        </Modal>
+      </div>
     </div>
   );
 }
@@ -130,6 +178,7 @@ function RangeLink({ finding }: { finding: FindingCard }) {
         className={styles.eventLink}
         to={findingEventsPath({
           sourceId,
+          findingId: finding.id,
           from: range.timestamp_from,
           to: range.timestamp_to,
         })}
@@ -141,6 +190,15 @@ function RangeLink({ finding }: { finding: FindingCard }) {
 }
 
 function Details({ finding }: { finding: FindingCard }) {
+  const { api, session } = useStores();
+  const allowed = session.has("events.read");
+  const client = useMemo(() => new FindingsApi(api), [api]);
+  const load = useCallback(
+    (signal: AbortSignal) => client.statistics(finding.id, signal),
+    [client, finding.id],
+  );
+  const read = useRead(allowed && finding.event_range ? load : null);
+  const entity = finding.kind === "entity";
   const expected =
     finding.expected_origin === "aws_rcf"
       ? "Ожидаемые значения — ориентир по оценке AWS RCF."
@@ -162,6 +220,14 @@ function Details({ finding }: { finding: FindingCard }) {
   ];
   return (
     <div className={styles.details}>
+      <h3>Общая информация</h3>
+      {entity && (
+        <p>
+          Сущность · {finding.entity_field} ={" "}
+          <strong>{entityValue(finding.entity_value_json ?? "")}</strong> (
+          {finding.entity_value_type})
+        </p>
+      )}
       <div className={styles.overview}>
         <div className={styles.metrics}>
           <section className={styles.tile}>
@@ -181,59 +247,11 @@ function Details({ finding }: { finding: FindingCard }) {
           </section>
         </div>
         <FindingFlags finding={finding} />
-        <section className={styles.tile}>
-          <h3>Вклад признаков</h3>
-          <p className={styles.description}>
-            Доля каждого признака в сумме вкладов RCF для этой находки.
-          </p>
-          <Attribution features={finding.features} />
-        </section>
       </div>
-      <section className={styles.tile}>
-        <h3>Значения признаков</h3>
-        <p className={styles.description}>{expected}</p>
-        <Table<FindingFeature>
-          rowKey="key"
-          className={tableStyles.table}
-          tableLayout="auto"
-          pagination={false}
-          scroll={{ x: 470 }}
-          dataSource={finding.features}
-          locale={{ emptyText: "В снимке нет сохранённых признаков" }}
-          columns={[
-            {
-              title: (
-                <ColumnLabel
-                  name="Признак"
-                  help="Вход модели в порядке сохранённого вектора."
-                />
-              ),
-              dataIndex: "name",
-              render: (name: string, _, index) => featureCaption(name, index),
-            },
-            {
-              title: (
-                <ColumnLabel
-                  name="Фактическое"
-                  help="Точное значение, которое поступило на вход модели."
-                />
-              ),
-              dataIndex: "actual",
-              render: exactMeasurement,
-            },
-            {
-              title: (
-                <ColumnLabel
-                  name="Ожидаемое"
-                  help="Сохранённое значение, с которым можно сопоставить результат окна."
-                />
-              ),
-              dataIndex: "expected",
-              render: exactMeasurement,
-            },
-          ]}
-        />
-      </section>
+      <p>
+        Оба показателя описывают работу модели. Они не измеряют опасность и не
+        доказывают атаку.
+      </p>
       <section className={styles.tile}>
         <h3>Как получена находка · {displayZone}</h3>
         <p className={styles.description}>
@@ -266,6 +284,15 @@ function Details({ finding }: { finding: FindingCard }) {
             {timeBasisHelp[finding.time_basis]}
           </dd>
         </dl>
+        <p>
+          Полнота данных ·{" "}
+          {finding.completeness === "complete"
+            ? "полные"
+            : finding.completeness === "interrupted"
+              ? "есть перерывы"
+              : "не подтверждена"}{" "}
+          {finding.quality_reason}
+        </p>
         <dl className={styles.information}>
           {information.map(([label, value]) => (
             <div key={label}>
@@ -275,9 +302,123 @@ function Details({ finding }: { finding: FindingCard }) {
           ))}
         </dl>
       </section>
+
+      <Activity finding={finding} allowed={allowed} read={read} />
+      <h3>Объяснение аномалии</h3>
+      <section className={styles.tile}>
+        <h3>Вклад признаков</h3>
+        <p className={styles.description}>
+          Доля каждого признака в сумме вкладов RCF для этой находки.
+        </p>
+        <Attribution features={finding.features} />
+      </section>
+
+      <section className={styles.tile}>
+        <h3>Значения признаков</h3>
+        {entity ? (
+          <PersonalComparison finding={finding} />
+        ) : (
+          <p className={styles.description}>{expected}</p>
+        )}
+        {!!finding.zeroed_features?.length && (
+          <p>
+            Подставлен ноль при отсутствии значений ·{" "}
+            {finding.zeroed_features.join(", ")}
+          </p>
+        )}
+        {(!entity || !finding.original_features?.length) && (
+          <Table<FindingFeature>
+            rowKey="key"
+            className={tableStyles.table}
+            tableLayout="auto"
+            pagination={false}
+            scroll={{ x: 710 }}
+            dataSource={finding.features}
+            locale={{ emptyText: "В снимке нет сохранённых признаков" }}
+            columns={[
+              {
+                title: (
+                  <ColumnLabel
+                    name="Признак"
+                    help="Вход модели в порядке сохранённого вектора."
+                  />
+                ),
+                dataIndex: "name",
+                sorter: (a, b) => a.name.localeCompare(b.name),
+                render: (name: string, _, index) => featureCaption(name, index),
+              },
+              {
+                title: (
+                  <ColumnLabel
+                    name="Фактическое"
+                    help="Точное значение, которое поступило на вход модели."
+                  />
+                ),
+                dataIndex: "actual",
+                render: measurement,
+                sorter: (a, b) => compareValues(a.actual, b.actual),
+              },
+              {
+                title: (
+                  <ColumnLabel
+                    name="Ожидаемое"
+                    help="Сохранённое значение, с которым можно сопоставить результат окна."
+                  />
+                ),
+                dataIndex: "expected",
+                sorter: (a, b) => compareValues(a.expected, b.expected),
+                render: (v: string | null, row) =>
+                  v === null ? (
+                    "Ориентир не сохранён"
+                  ) : (
+                    <>
+                      {measurement(v)}
+                      {entity && (
+                        <small>
+                          {" "}
+                          ·{" "}
+                          {row.expected_origin === "aws_rcf"
+                            ? "AWS RCF"
+                            : row.expected_origin === "preceding_median"
+                              ? "Медиана"
+                              : "Источник неизвестен"}
+                        </small>
+                      )}
+                    </>
+                  ),
+              },
+              {
+                title: "Вклад",
+                dataIndex: "attribution",
+                sorter: (a, b) => compareValues(a.attribution, b.attribution),
+                render: measurement,
+              },
+            ]}
+          />
+        )}
+        <details>
+          <summary>Подготовленные координаты и ориентиры RCF</summary>
+          {finding.features.map((row) => (
+            <p key={row.key}>
+              <strong>{row.name}</strong> · {row.key} · Вход RCF{" "}
+              {measurement(row.model_input)} · Ориентир{" "}
+              {measurement(row.expected)} ·{" "}
+              {row.expected_origin === "aws_rcf"
+                ? "AWS RCF"
+                : row.expected_origin === "preceding_median"
+                  ? "Медиана предшествующих входов"
+                  : "Источник не сохранён"}
+            </p>
+          ))}
+        </details>
+      </section>
       <section className={styles.tile}>
         <h3>Исходные события · {displayZone}</h3>
-        <RangeLink finding={finding} />
+        {allowed ? (
+          <RangeLink finding={finding} />
+        ) : (
+          <p>Нет права на чтение событий.</p>
+        )}
       </section>
     </div>
   );

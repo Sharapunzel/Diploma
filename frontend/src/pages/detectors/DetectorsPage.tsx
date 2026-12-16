@@ -25,6 +25,7 @@ import {
 import { CommandFeedback, DetectorError, Flame, Time } from "./Parts";
 import { DetectorActions } from "./DetectorActions";
 import styles from "./Detectors.module.css";
+import { KindTag, KindFilter, CreateMenu } from "../../shared/ui/AnomalyKind";
 import management from "./DetectorManagement.module.css";
 
 const DetectorRowActions = observer(
@@ -34,7 +35,7 @@ const DetectorRowActions = observer(
     const list = detectors.list;
     const refresh = () => void list.refreshAfterCommand(store, detector);
     return (
-      <div className={styles.cell}>
+      <div className={`${styles.cell} ${management.tile}`}>
         <DetectorActions
           detector={detector}
           store={store}
@@ -54,19 +55,22 @@ const DetectorRowActions = observer(
 export const DetectorsPage = observer(() => {
   const { detectors, session } = useStores();
   const [searchParams] = useSearchParams();
-  const kind = searchParams.get("kind") === "entity" ? "entity" : "general";
+  const explicitEntity = searchParams.get("kind") === "entity";
+  const kind = explicitEntity ? "entity" : detectors.list.kind;
   const s = detectors.list;
   const [filters, setFilters] = useState<{
+    kind: "general" | "entity" | "";
     aggregate: string;
     execution: string;
   } | null>(null);
   useEffect(() => {
-    void s.selectKind(kind);
+    if (explicitEntity) void s.selectKind("entity");
+    else void s.load();
     return () => {
       s.lifecycle.cancel("read");
       s.lifecycle.cancel("load");
     };
-  }, [s, kind]);
+  }, [s, explicitEntity]);
   useEffect(() => {
     setFilters(null);
   }, [s, session.version]);
@@ -83,6 +87,10 @@ export const DetectorsPage = observer(() => {
           <Flame used={d.accelerated_used} />
         </div>
       ),
+    },
+    {
+      title: "Тип",
+      render: (_, d) => <KindTag kind={d.kind} />,
     },
     {
       title: "Агрегат / источник",
@@ -131,10 +139,18 @@ export const DetectorsPage = observer(() => {
       width: 228,
       render: (_, d) => (
         <div className={styles.cell}>
-          <span>
-            Обработано:{" "}
-            <Time value={d.last_consumed?.end_utc ?? null} zone="UTC" />
-          </span>
+          {d.last_consumed?.origin === "empty_history_tail" ? (
+            <span>
+              Пропущен пустой промежуток от{" "}
+              <Time value={d.last_consumed.start_utc} zone="UTC" /> до{" "}
+              <Time value={d.last_consumed.end_utc} zone="UTC" />
+            </span>
+          ) : (
+            <span>
+              Обработано:{" "}
+              <Time value={d.last_consumed?.end_utc ?? null} zone="UTC" />
+            </span>
+          )}
           <span>
             Оценено:{" "}
             <Time value={d.last_evaluated?.end_utc ?? null} zone="UTC" />
@@ -168,46 +184,6 @@ export const DetectorsPage = observer(() => {
     });
   return (
     <div className={styles.page}>
-      <nav aria-label="Виды детекторов" className={styles.inline}>
-        {kind === "entity" ? (
-          <Link to="/detectors">Детекторы</Link>
-        ) : (
-          <strong>Детекторы</strong>
-        )}
-        <span aria-hidden="true">/</span>
-        {kind === "entity" ? (
-          <strong>Детекторы сущностей</strong>
-        ) : (
-          <Link to="/detectors?kind=entity">Детекторы сущностей</Link>
-        )}
-      </nav>
-      <div className={styles.toolbar}>
-        {canWrite && (
-          <Link
-            to={
-              kind === "entity"
-                ? "/detectors/new?kind=entity"
-                : "/detectors/new"
-            }
-          >
-            <Button type="primary">
-              {kind === "entity"
-                ? "Создать детектор сущностей"
-                : "Создать детектор"}
-            </Button>
-          </Link>
-        )}
-        <Button
-          onClick={() =>
-            setFilters({ aggregate: s.aggregate, execution: s.execution })
-          }
-        >
-          Фильтры
-        </Button>
-        <Button loading={loading} onClick={() => void s.load()}>
-          Обновить
-        </Button>
-      </div>
       {s.notice && (
         <Alert
           type="success"
@@ -225,6 +201,25 @@ export const DetectorsPage = observer(() => {
             : "Список детекторов"
         }
       >
+        <div className={styles.toolbar} style={{ justifyContent: "flex-end" }}>
+          {canWrite && (
+            <CreateMenu path="/detectors/new" label="Создать детектор" />
+          )}
+          <Button
+            onClick={() =>
+              setFilters({
+                kind: s.kind,
+                aggregate: s.aggregate,
+                execution: s.execution,
+              })
+            }
+          >
+            Фильтры
+          </Button>
+          <Button loading={loading} onClick={() => void s.load()}>
+            Обновить
+          </Button>
+        </div>
         {s.error !== null && (
           <DetectorError error={s.error} onRetry={() => void s.load()} />
         )}
@@ -281,7 +276,9 @@ export const DetectorsPage = observer(() => {
             </Button>
             <Button
               disabled={loading}
-              onClick={() => setFilters({ aggregate: "", execution: "" })}
+              onClick={() =>
+                setFilters({ kind: "", aggregate: "", execution: "" })
+              }
             >
               Сбросить
             </Button>
@@ -298,7 +295,7 @@ export const DetectorsPage = observer(() => {
               onClick={() => {
                 if (filters)
                   void s
-                    .filter(filters.aggregate, filters.execution)
+                    .filter(filters.aggregate, filters.execution, filters.kind)
                     .then((ok) => {
                       if (ok) setFilters(null);
                     });
@@ -310,6 +307,12 @@ export const DetectorsPage = observer(() => {
         }
       >
         <div className={styles.formFields}>
+          {filters && (
+            <KindFilter
+              value={filters.kind}
+              onChange={(kind) => setFilters({ ...filters, kind })}
+            />
+          )}
           <label className={styles.field}>
             UUID агрегата
             <Input

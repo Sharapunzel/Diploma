@@ -15,9 +15,8 @@ import { reasonText, timeBases } from "../../features/aggregates/labels";
 import { featureCaption } from "../../shared/format/measurement";
 import { AggregateError } from "./AggregateError";
 import { FieldLabel } from "./AggregateHelp";
-import { SnapshotSummary } from "./SnapshotSummary";
-import { FeatureTable, Time, quality, UncomputedNotice } from "./ResultView";
-import { BudgetView } from "./BudgetView";
+import { Time, quality, FeatureTable, UncomputedNotice } from "./ResultView";
+import { PointDialog } from "./PointDialog";
 import styles from "./PointsView.module.css";
 
 const pageSize = 3;
@@ -366,7 +365,25 @@ export const PointsView = observer(
                             {s.values.map(
                               (v) =>
                                 v.value !== null && (
-                                  <g key={v.point.id}>
+                                  <g
+                                    key={v.point.id}
+                                    role="button"
+                                    aria-label={
+                                      "Точка на графике " + v.point.id
+                                    }
+                                    tabIndex={0}
+                                    style={{ cursor: "pointer" }}
+                                    onClick={(e) => {
+                                      e.currentTarget.focus();
+                                      selectPoint(v.point);
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter" || e.key === " ") {
+                                        e.preventDefault();
+                                        selectPoint(v.point);
+                                      }
+                                    }}
+                                  >
                                     <title>{`${v.point.id}: ${v.exact}; ${displayTime(v.point.end_utc, zone)}`}</title>
                                     {s.kind === "working" ? (
                                       <circle
@@ -588,60 +605,14 @@ export const PointsView = observer(
           />
         </div>
         {selected && (
-          <section
-            className={styles.tile}
-            aria-label="Подробности выбранной точки"
-          >
-            <h3>Точка {selected.id}</h3>
-            <p>
-              Окно: [<Time value={selected.start_utc} zone={zone} />
-              , <Time value={selected.end_utc} zone={zone} />
-              ).
-            </p>
-            <p>
-              Происхождение:{" "}
-              {selected.origin === "initial_history"
-                ? "Начальная история"
-                : selected.origin === "online"
-                  ? "Online"
-                  : "Прежний сохранённый результат"}
-              , основание:{" "}
-              {timeBases[selected.time_basis] ?? selected.time_basis}
-            </p>
-            <p>
-              Начало расчёта:{" "}
-              <Time value={selected.actual_started_at} zone={zone} />;
-              завершение:{" "}
-              <Time value={selected.actual_completed_at} zone={zone} />
-            </p>
-            {selected.calculation_status === "uncomputed" ? (
-              <UncomputedNotice />
-            ) : (
-              <>
-                <p>
-                  Диапазон ECS @timestamp:{" "}
-                  <Time value={selected.event_time_min} zone={zone} /> —{" "}
-                  <Time value={selected.event_time_max} zone={zone} />
-                </p>
-                <p>
-                  Момент снимка:{" "}
-                  <Time value={selected.snapshot_reference_at} zone={zone} />;
-                  закрытие не ранее{" "}
-                  <Time value={selected.close_not_before_at} zone={zone} />.
-                  Индекс {exact(selected.window_index)}.
-                </p>
-                <SnapshotSummary
-                  metadata={selected.snapshot_metadata ?? {}}
-                  zone={zone}
-                />
-                <FeatureTable features={selected.features} />
-              </>
-            )}
-            <BudgetView
-              duration={aggregate.duration_seconds}
-              execution={selected.execution}
-            />
-          </section>
+          <PointDialog
+            point={selected}
+            start={selected.start_utc}
+            end={selected.end_utc}
+            id={selected.id}
+            zone={zone}
+            onClose={() => setSelectedPoint(null)}
+          />
         )}
       </section>
     );

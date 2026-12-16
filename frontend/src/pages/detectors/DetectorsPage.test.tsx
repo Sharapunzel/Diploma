@@ -54,23 +54,26 @@ function DeleteRoute({ kind }: { kind: DetectorKind }) {
   const navigate = useNavigate();
   const { detectorId } = useParams();
   return (
-    <button
-      onClick={() =>
-        void detectors
-          .card(detectorId!)
-          .send("delete")
-          .then(() => {
-            if (detectors.card(detectorId!).outcome === "confirmed")
-              navigate(listPath(kind));
-          })
-      }
-    >
-      Подтвердить удаление
-    </button>
+    <>
+      <button onClick={() => navigate("/detectors")}>К списку</button>
+      <button
+        onClick={() =>
+          void detectors
+            .card(detectorId!)
+            .send("delete")
+            .then(() => {
+              if (detectors.card(detectorId!).outcome === "confirmed")
+                navigate(listPath(kind));
+            })
+        }
+      >
+        Подтвердить удаление
+      </button>
+    </>
   );
 }
 
-function mountList(kind: DetectorKind) {
+function mountList(kind: DetectorKind, started = true) {
   const stores = new AppStores();
   stores.session.accept(
     {
@@ -88,6 +91,14 @@ function mountList(kind: DetectorKind) {
     id,
     kind,
     name: "Исходный детектор",
+    aggregate_started: started,
+    reason: started
+      ? null
+      : {
+          code: "aggregate_not_started",
+          message: "Сначала запустите агрегат.",
+          factor: null,
+        },
   } as DetectorSummary;
   const created = {
     ...fixture(),
@@ -102,7 +113,9 @@ function mountList(kind: DetectorKind) {
     if (path.startsWith("/detectors?")) {
       const query = new URLSearchParams(path.split("?")[1]);
       queries.push(query);
-      const selected = rows.filter((row) => row.kind === query.get("kind"));
+      const selected = rows.filter(
+        (row) => !query.has("kind") || row.kind === query.get("kind"),
+      );
       const offset = Number(query.get("offset"));
       const limit = Number(query.get("limit"));
       return {
@@ -141,8 +154,43 @@ function mountList(kind: DetectorKind) {
       </MemoryRouter>
     </StoresProvider>,
   );
-  return { stores, queries };
+  return { stores, queries, rows };
 }
+
+it.each(kinds)(
+  "explains the required first aggregate start in the %s table",
+  async (kind) => {
+    const { stores, rows } = mountList(kind, false);
+    try {
+      await screen.findByText(/Агрегат не запущен/);
+      expect(screen.queryByRole("button", { name: "Запустить" })).toBeNull();
+      const refresh = screen.getByRole("button", { name: "Обновить" });
+      expect(refresh.closest("section")?.querySelector("table")).toBeTruthy();
+      // A failure saved before the first-start guard must keep its own reason.
+      rows[0] = {
+        ...rows[0],
+        execution_state: "failed",
+        reason: {
+          code: "history_insufficient",
+          message: "Недостаточно истории",
+          factor: null,
+        },
+      };
+      await act(async () => {
+        await stores.detectors.list.load();
+      });
+      await screen.findByText("Запуск не состоялся");
+      expect(screen.getByText(/Агрегат не запущен/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Запустить" })).toBeNull();
+      rows[0] = { ...rows[0], aggregate_started: true, reason: null };
+      fireEvent.click(refresh);
+      await screen.findByRole("button", { name: "Запустить" });
+    } finally {
+      cleanup();
+      stores.dispose();
+    }
+  },
+);
 
 it.each(kinds)(
   "shows a newly created %s detector after returning to a populated list",
@@ -150,9 +198,12 @@ it.each(kinds)(
     const { stores, queries } = mountList(kind);
     await screen.findByRole("link", { name: "Исходный детектор" });
     expect(queries).toHaveLength(1);
-    const createLabel =
-      kind === "entity" ? "Создать детектор сущностей" : "Создать детектор";
-    fireEvent.click(screen.getByRole("link", { name: createLabel }));
+    fireEvent.click(screen.getByRole("button", { name: /Создать детектор/ }));
+    fireEvent.click(
+      await screen.findByRole("link", {
+        name: kind === "entity" ? "Сущностный" : "Обычный",
+      }),
+    );
     expect(stores.detectors.list.items.map((row) => row.name)).toEqual([
       "Исходный детектор",
     ]);
@@ -166,7 +217,7 @@ it.each(kinds)(
       screen.getByRole("link", { name: "Исходный детектор" }),
     ).toBeTruthy();
     expect(queries).toHaveLength(2);
-    expect(queries[1].get("kind")).toBe(kind);
+    expect(queries[1].get("kind")).toBe(kind === "entity" ? kind : null);
     expect(queries[1].get("offset")).toBe("0");
   },
 );
@@ -190,7 +241,36 @@ it.each(kinds)(
     expect(
       screen.queryByRole("link", { name: "Исходный детектор" }),
     ).toBeNull();
-    expect(queries[1].get("kind")).toBe(kind);
+    expect(queries[1].get("kind")).toBe(kind === "entity" ? kind : null);
     expect(queries[1].get("offset")).toBe("0");
   },
 );
+
+it("restores the detector type, applied filters and page on return to the common list", async () => {
+  const { stores, queries, rows } = mountList("general");
+  await screen.findByRole("link", { name: "Исходный детектор" });
+  rows.push(
+    ...Array.from({ length: 25 }, (_, i) => ({
+      ...rows[0],
+      id: "00000000-0000-4000-8000-" + String(500 + i).padStart(12, "0"),
+      name: "Детектор " + i,
+    })),
+  );
+  await act(async () => {
+    await stores.detectors.list.load(25, {
+      kind: "general",
+      aggregate: id,
+      execution: "stopped",
+    });
+  });
+  fireEvent.click(await screen.findByRole("link", { name: "Детектор 24" }));
+  fireEvent.click(await screen.findByRole("button", { name: "К списку" }));
+  await waitFor(() => expect(queries).toHaveLength(3));
+  expect(Object.fromEntries(queries[2])).toMatchObject({
+    offset: "25",
+    kind: "general",
+    execution_state: "stopped",
+    aggregate_id: id,
+  });
+  expect(await screen.findByRole("link", { name: "Детектор 24" })).toBeTruthy();
+});

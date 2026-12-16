@@ -60,10 +60,13 @@ def get_event_fields(
 
 
 @router.post("/search", response_model=EventSearchResponse, responses=READ_ERRORS)
-def search_events(source_id: UUID, body: EventSearchRequest, _: ReadPermission,
+def search_events(source_id: UUID, body: EventSearchRequest, principal: ReadPermission,
                   service: Service, response: Response):
+    if body.finding_id is not None:
+        require_permission("findings.read")(principal)
     result = service.search(source_id, body)
     if service.has_deleted_history(source_id, body):
+        result.history_deleted = True
         response.headers["X-Event-History-Deleted"] = "true"
     return result
 

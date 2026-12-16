@@ -2,7 +2,7 @@ import { Table } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import type { FeatureValue, Preview } from "../../app/api/aggregates";
 import { exact } from "../../app/api/aggregateJson";
-import { displayTime } from "../../features/aggregates/time";
+import { scheduleTime } from "../../features/aggregates/time";
 import { reasonText, timeBases } from "../../features/aggregates/labels";
 import { BudgetView } from "./BudgetView";
 import styles from "./ResultView.module.css";
@@ -17,8 +17,13 @@ export const quality: Record<string, string> = {
 export function Time({ value, zone }: { value: string | null; zone: string }) {
   return (
     <span className={styles.time}>
-      {displayTime(value, zone)}
-      {value && <code>{value}</code>}
+      {value ? (
+        <time dateTime={value} title={value}>
+          {scheduleTime(value, zone)}
+        </time>
+      ) : (
+        "Нет данных"
+      )}
     </span>
   );
 }
@@ -129,95 +134,105 @@ export function ResultView({
           не расширяет сохранённый ряд или прогрев.
         </p>
       )}
-      <div className={styles.overview}>
-        <section className={styles.tile}>
-          <h4>Расчётное окно</h4>
-          <dl className={styles.facts}>
-            <div className={styles.fact}>
-              <dt>Начало окна, включительно</dt>
-              <dd>
-                <Time value={result.start_utc} zone={zone} />
-              </dd>
-            </div>
-            <div className={styles.fact}>
-              <dt>Конец окна, не включается</dt>
-              <dd>
-                <Time value={result.end_utc} zone={zone} />
-              </dd>
-            </div>
-            <div className={styles.fact}>
-              <dt>Конец окна по расписанию</dt>
-              <dd>
-                <Time value={result.scheduled_at} zone={zone} />
-              </dd>
-            </div>
-            <div className={styles.fact}>
-              <dt>Не ранее закрытия online-окна</dt>
-              <dd>
-                <Time value={result.close_not_before_at} zone={zone} />
-              </dd>
-            </div>
-            <div className={styles.fact}>
-              <dt>Момент пробного снимка</dt>
-              <dd>
-                <Time value={result.snapshot_reference_at} zone={zone} />
-              </dd>
-            </div>
-            <div className={styles.fact}>
-              <dt>Происхождение</dt>
-              <dd>Предварительный расчёт (preview)</dd>
-            </div>
-          </dl>
-        </section>
-        <section className={styles.tile}>
-          <h4>Состояние данных</h4>
-          <p className={styles.quality}>
-            {quality[result.completeness] || result.completeness}
-          </p>
-          <p>{reasonText(result.completeness_reason)}</p>
-          <dl className={styles.facts}>
-            <div className={styles.fact}>
-              <dt>Временное основание</dt>
-              <dd>{timeBases[result.time_basis] ?? result.time_basis}</dd>
-            </div>
-            <div className={styles.fact}>
-              <dt>Наблюдалось записей</dt>
-              <dd>{exact(result.observed_rows)}</dd>
-            </div>
-            <div className={styles.fact}>
-              <dt>Отобрано событий</dt>
-              <dd>{exact(result.event_count)}</dd>
-            </div>
-          </dl>
-          <p className={styles.notice}>
-            Отсутствие отобранных событий само по себе не доказывает непрерывную
-            работу источника.
-          </p>
-        </section>
-        <section className={styles.tile}>
-          <h4>Время возникновения событий</h4>
-          <p className={styles.notice}>
-            Диапазон исходного ECS @timestamp вошедших событий. При отсутствии
-            событий диапазон не подставляется.
-          </p>
-          <dl className={styles.facts}>
-            <div className={styles.fact}>
-              <dt>Самое раннее событие</dt>
-              <dd>
-                <Time value={result.event_time_min} zone={zone} />
-              </dd>
-            </div>
-            <div className={styles.fact}>
-              <dt>Самое позднее событие</dt>
-              <dd>
-                <Time value={result.event_time_max} zone={zone} />
-              </dd>
-            </div>
-          </dl>
-        </section>
-      </div>
-      {result.snapshot_metadata && (
-        <SnapshotSummary metadata={result.snapshot_metadata} zone={zone} />
+      {showBudget ? (
+        <>
+          <div className={styles.overview}>
+            <section className={styles.tile}>
+              <h4>Расчётное окно</h4>
+              <dl className={styles.facts}>
+                <div className={styles.fact}>
+                  <dt>Начало окна, включительно</dt>
+                  <dd>
+                    <Time value={result.start_utc} zone={zone} />
+                  </dd>
+                </div>
+                <div className={styles.fact}>
+                  <dt>Конец окна, не включается</dt>
+                  <dd>
+                    <Time value={result.end_utc} zone={zone} />
+                  </dd>
+                </div>
+                <div className={styles.fact}>
+                  <dt>Конец окна по расписанию</dt>
+                  <dd>
+                    <Time value={result.scheduled_at} zone={zone} />
+                  </dd>
+                </div>
+                <div className={styles.fact}>
+                  <dt>Не ранее закрытия online-окна</dt>
+                  <dd>
+                    <Time value={result.close_not_before_at} zone={zone} />
+                  </dd>
+                </div>
+                <div className={styles.fact}>
+                  <dt>Момент пробного снимка</dt>
+                  <dd>
+                    <Time value={result.snapshot_reference_at} zone={zone} />
+                  </dd>
+                </div>
+                <div className={styles.fact}>
+                  <dt>Происхождение</dt>
+                  <dd>Предварительный расчёт (preview)</dd>
+                </div>
+              </dl>
+            </section>
+            <section className={styles.tile}>
+              <h4>Состояние данных</h4>
+              <p className={styles.quality}>
+                {quality[result.completeness] || result.completeness}
+              </p>
+              <p>{reasonText(result.completeness_reason)}</p>
+              <dl className={styles.facts}>
+                <div className={styles.fact}>
+                  <dt>Временное основание</dt>
+                  <dd>{timeBases[result.time_basis] ?? result.time_basis}</dd>
+                </div>
+                <div className={styles.fact}>
+                  <dt>Наблюдалось записей</dt>
+                  <dd>{exact(result.observed_rows)}</dd>
+                </div>
+                <div className={styles.fact}>
+                  <dt>Отобрано событий</dt>
+                  <dd>{exact(result.event_count)}</dd>
+                </div>
+              </dl>
+              <p className={styles.notice}>
+                Отсутствие отобранных событий само по себе не доказывает
+                непрерывную работу источника.
+              </p>
+            </section>
+            <section className={styles.tile}>
+              <h4>Время возникновения событий</h4>
+              <p className={styles.notice}>
+                Диапазон исходного ECS @timestamp вошедших событий. При
+                отсутствии событий диапазон не подставляется.
+              </p>
+              <dl className={styles.facts}>
+                <div className={styles.fact}>
+                  <dt>Самое раннее событие</dt>
+                  <dd>
+                    <Time value={result.event_time_min} zone={zone} />
+                  </dd>
+                </div>
+                <div className={styles.fact}>
+                  <dt>Самое позднее событие</dt>
+                  <dd>
+                    <Time value={result.event_time_max} zone={zone} />
+                  </dd>
+                </div>
+              </dl>
+            </section>
+          </div>
+          {result.snapshot_metadata && (
+            <SnapshotSummary metadata={result.snapshot_metadata} zone={zone} />
+          )}
+        </>
+      ) : (
+        <p>
+          Отобрано событий · {exact(result.event_count)}.{" "}
+          {quality[result.completeness] ?? result.completeness} ·{" "}
+          {reasonText(result.completeness_reason)}
+        </p>
       )}
       <section className={styles.tile}>
         <h4>Значения признаков</h4>

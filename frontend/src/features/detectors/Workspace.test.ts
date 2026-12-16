@@ -123,6 +123,48 @@ describe("detector command intents", () => {
   });
 });
 describe("draft and list", () => {
+  it.each(["general", "entity"] as const)(
+    "allows %s creation before first start and gates history until refresh",
+    async (kind) => {
+      const api = { ...service(), history: vi.fn() };
+      const aggregate = {
+        id,
+        kind,
+        state: "active",
+        execution_mode: "current",
+        duration_seconds: 60,
+        paused: false,
+        started: false,
+      };
+      const list = vi.fn().mockResolvedValue({ items: [aggregate], total: 1 });
+      const draft = new DraftStore(
+        api as unknown as DetectorsApi,
+        { list } as unknown as AggregatesApi,
+      );
+      try {
+        draft.setKind(kind);
+        await draft.catalog();
+        draft.change("aggregateId", id);
+        draft.change("name", "Без запуска");
+        if (kind === "entity") draft.change("historyK", "3");
+        expect(draft.payload()).toMatchObject({ kind, aggregate_id: id });
+        expect(draft.historyKey).toBeNull();
+        await draft.checkHistory();
+        expect(api.history).not.toHaveBeenCalled();
+        list.mockResolvedValue({
+          items: [{ ...aggregate, started: true }],
+          total: 1,
+        });
+        await draft.catalog();
+        expect(draft.historyKey).toBeTruthy();
+        await draft.checkHistory();
+        expect(api.history).toHaveBeenCalledOnce();
+        expect(api.command).not.toHaveBeenCalled();
+      } finally {
+        draft.dispose();
+      }
+    },
+  );
   it("keeps entity K and time options in create requests while paging history candidates", async () => {
     const api = {
       ...service(),

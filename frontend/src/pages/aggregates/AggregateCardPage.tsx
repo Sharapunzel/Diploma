@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
-import { Button, Input, Pagination, Select, Spin } from "antd";
+import { Button, Pagination, Select, Spin } from "antd";
 import { LoadingOverlay } from "../../shared/ui/LoadingOverlay";
 import { observer } from "mobx-react-lite";
 import { Link, useParams, useLocation } from "react-router-dom";
 import { exact, object, printAggregate } from "../../app/api/aggregateJson";
 import { CardStore } from "../../features/aggregates/CardStore";
 import { useAggregateScope } from "../../features/aggregates/useAggregateScope";
-import { browserZone } from "../../features/aggregates/time";
+import { useDebouncedSearch } from "../../shared/hooks/useDebouncedSearch";
+import { entityValue } from "../../shared/format/entityValue";
+import { scheduleTime, scheduledBounds } from "../../features/aggregates/time";
 import { CalendarTime } from "./CalendarTime";
 import { RuleEditor } from "./RuleEditor";
 import { RuleExchange } from "./RuleExchange";
@@ -16,8 +18,6 @@ import { AggregateError } from "./AggregateError";
 import { PointsView } from "./PointsView";
 import { EntityPointsView } from "./EntityPointsView";
 import { Time } from "./ResultView";
-import { BudgetView } from "./BudgetView";
-import { FieldLabel } from "./AggregateHelp";
 import { AggregateNotice } from "./AggregateNotice";
 import { CleanupPanel } from "./CleanupPanel";
 import { AutoCleanupPanel } from "./AutoCleanupPanel";
@@ -30,7 +30,7 @@ export const AggregateCardPage = observer(() => {
     (api) => new CardStore(api, id),
     id,
   );
-  const [zone, setZone] = useState(browserZone);
+
   const [confirm, setConfirm] = useState<{
     action: "archive" | "delete" | "pause";
     owner: typeof store;
@@ -44,7 +44,8 @@ export const AggregateCardPage = observer(() => {
   const [refresh, setRefresh] = useState(0);
   const [entityKey, setEntityKey] = useState("");
   const [entityLabel, setEntityLabel] = useState("");
-  const [entityQuery, setEntityQuery] = useState("");
+  const [entitySearch, setEntitySearch] = useState("");
+  const entityQuery = useDebouncedSearch(entitySearch);
   const [entityOffset, setEntityOffset] = useState(0);
   const [entityRetry, setEntityRetry] = useState(0);
   const [entityPage, setEntityPage] = useState<Awaited<
@@ -62,12 +63,21 @@ export const AggregateCardPage = observer(() => {
     void store.loadOperators();
   }, [store, service]);
   const a = store.card;
+  const zone = a?.timezone ?? "UTC";
+  const current = a?.current_attempt
+    ? scheduledBounds(
+        a.anchor_utc,
+        exact(a.current_attempt.window_index),
+        a.duration_seconds,
+      )
+    : null;
   useEffect(() => {
     if (a?.kind !== "entity") return;
-    const request = new AbortController();
     setEntityPage(null);
     setEntityLoading(true);
     setEntityError(null);
+    if (entitySearch !== entityQuery) return;
+    const request = new AbortController();
     void service
       .entities(a.id, entityQuery, entityOffset, request.signal)
       .then(
@@ -82,7 +92,15 @@ export const AggregateCardPage = observer(() => {
         if (!request.signal.aborted) setEntityLoading(false);
       });
     return () => request.abort();
-  }, [a?.id, a?.kind, service, entityQuery, entityOffset, entityRetry]);
+  }, [
+    a?.id,
+    a?.kind,
+    service,
+    entitySearch,
+    entityQuery,
+    entityOffset,
+    entityRetry,
+  ]);
   const write = session.has("aggregates.write");
   const confirmationOpen = confirm !== null && confirm.owner === store;
   const openConfirmation = (action: "archive" | "delete" | "pause") => {
@@ -91,9 +109,7 @@ export const AggregateCardPage = observer(() => {
   };
   return (
     <div className={styles.page} key={`${session.version}|${id}`}>
-      <Link to={a?.kind === "entity" ? "/aggregates/entities" : "/aggregates"}>
-        ← К {a?.kind === "entity" ? "агрегатам сущностей" : "агрегатам"}
-      </Link>
+      <Link to="/aggregates">← К агрегатам</Link>
       {location.state?.aggregateCreated === id && (
         <AggregateNotice
           type="success"
@@ -145,12 +161,12 @@ export const AggregateCardPage = observer(() => {
                   (a.state === "archived" ? (
                     <Button
                       key="resume"
-                      aria-label="Возобновить"
+                      aria-label="Вернуть из архива"
                       disabled={!store.canMutate || !!a.active_cleanup_id}
                       loading={store.lifecycle.isPending("action")}
                       onClick={() => void store.action("resume")}
                     >
-                      Возобновить
+                      Вернуть из архива
                     </Button>
                   ) : (
                     <Button
@@ -164,16 +180,28 @@ export const AggregateCardPage = observer(() => {
                   ))}
                 {a.execution_mode !== "retired" && a.state === "active" && (
                   <Button
-                    aria-label={a.paused ? "Продолжить" : "Пауза"}
+                    aria-label={
+                      a.started === false
+                        ? "Запустить"
+                        : a.paused
+                          ? "Возобновить"
+                          : "Пауза"
+                    }
                     disabled={!store.canCommand || !!a.active_cleanup_id}
                     loading={store.commandBusy}
                     onClick={() =>
-                      a.paused
-                        ? void store.sendCommand("unpause")
-                        : openConfirmation("pause")
+                      a.started === false
+                        ? void store.sendCommand("start")
+                        : a.paused
+                          ? void store.sendCommand("unpause")
+                          : openConfirmation("pause")
                     }
                   >
-                    {a.paused ? "Продолжить" : "Пауза"}
+                    {a.started === false
+                      ? "Запустить"
+                      : a.paused
+                        ? "Возобновить"
+                        : "Пауза"}
                   </Button>
                 )}
                 <Button
@@ -227,20 +255,9 @@ export const AggregateCardPage = observer(() => {
           {a.execution_mode === "retired" && (
             <AggregateNotice
               type="info"
-              message="Прежний расчёт остановлен. Сохранённые результаты используют прежнее основание времени и доступны для чтения. Для событийного расчёта создайте копию и новый детектор с отдельным прогревом."
+              message="Прежний расчёт остановлен. Сохранённые результаты используют прежнее время доступности и доступны для чтения. Для событийного расчёта создайте копию и новый детектор с отдельным прогревом."
             />
           )}
-          <div className={styles.field}>
-            <FieldLabel help="UTC или название IANA, например Asia/Yekaterinburg. Меняет только подписи времени; сохранённое расписание остаётся прежним.">
-              Пояс отображения
-            </FieldLabel>
-            <Input
-              aria-label="Пояс отображения"
-              value={zone}
-              onChange={(e) => setZone(e.target.value)}
-            />
-          </div>
-
           <section className={styles.block}>
             <h3 aria-label="1. Параметры процесса">1. Параметры процесса </h3>
             <p className={styles.notice}>
@@ -249,136 +266,43 @@ export const AggregateCardPage = observer(() => {
             <dl>
               <dt>Имя</dt>
               <dd>{a.name}</dd>
-              <dt>Тип агрегата</dt>
-              <dd>{a.kind === "entity" ? "По сущностям" : "Общий"}</dd>
-              {a.kind === "entity" && (
-                <>
-                  <dt>Поле сущности</dt>
-                  <dd>
-                    <code>{a.entity_field}</code>
-                  </dd>
-                </>
-              )}
-              <dt>Идентификатор агрегата</dt>
-              <dd>{a.id}</dd>
-              <dt>Источник (снимок)</dt>
+              <dt>Тип</dt>
+              <dd>
+                {a.kind === "entity"
+                  ? "Сущностный · " + a.entity_field
+                  : "Обычный"}
+              </dd>
+              <dt>Источник</dt>
               <dd>
                 {a.source_name} ·{" "}
-                {a.source_type === "kafka" ? "собственный" : "внешний"} ·{" "}
-                {a.source_id}
+                {a.source_type === "kafka" ? "собственный" : "внешний"}
               </dd>
-              <dt>Создал</dt>
-              <dd>
-                {a.created_by}; <Time value={a.created_at} zone={zone} />
-              </dd>
-              <dt>
-                {a.execution_mode === "retired"
-                  ? "Прежняя исходная граница и пояс"
-                  : "Начало истории, сетка окон и исходный пояс"}
-              </dt>
-              <dd>
-                {a.original_boundary} ({a.timezone})
-              </dd>
-              <dt>Начало расписания и длительность окна</dt>
-              <dd>
-                <Time value={a.anchor_utc} zone={zone} />; {a.duration_seconds}{" "}
-                с
-              </dd>
+              <dt>Часовой пояс</dt>
+              <dd>{zone}</dd>
+              <dt>Начало истории</dt>
+              <dd>{scheduleTime(a.anchor_utc, zone)}</dd>
+              <dt>Длительность окна</dt>
+              <dd>{a.duration_seconds} с</dd>
               <dt>Состояние</dt>
               <dd>
-                {states[a.state] || a.state}
+                {a.state === "active" && a.started === false
+                  ? "Не запущен"
+                  : states[a.state]}
                 {a.paused && " · Пауза"}
                 {a.execution_mode === "retired" &&
                   " · Прежний расчёт остановлен"}
-                {a.active_cleanup_id && " · Очистка истории"}
               </dd>
-              {a.current_attempt && (
-                <>
-                  <dt>Текущая попытка</dt>
-                  <dd>
-                    {a.current_attempt.phase
-                      ? {
-                          preparing: "Подготовка снимка",
-                          calculating: "Расчёт признаков",
-                          waiting:
-                            a.last_error === "aggregate_disk_unavailable"
-                              ? "Ожидание освобождения места"
-                              : a.last_error === "archive_root_unavailable" ||
-                                  a.last_error === "archive_unavailable" ||
-                                  a.last_error === "archive_corrupt"
-                                ? "Ожидание восстановления архива"
-                                : "Ожидание процесса",
-                          paused: "Расчёт на паузе",
-                          publishing: "Сохранение результата",
-                          stalled: "Нет прогресса, ожидается восстановление",
-                        }[a.current_attempt.phase]
-                      : {
-                          running: "Расчёт начат",
-                          retryable: "Ожидает повторного запуска",
-                          finalizing: "Проверяется сохранение результата",
-                        }[a.current_attempt.state]}{" "}
-                    ·{" "}
-                    {a.current_attempt.origin === "online"
-                      ? "текущее окно"
-                      : "историческое окно"}{" "}
-                    № {exact(a.current_attempt.window_index)}. Активное время{" "}
-                    {exact(a.current_attempt.elapsed_seconds)} с.
-                    {a.current_attempt.phase && (
-                      <>
-                        <p>
-                          Обработано событий{" "}
-                          {exact(a.current_attempt.processed_events ?? null)}
-                          {a.current_attempt.total_events != null &&
-                            ` из ${exact(a.current_attempt.total_events)}`}
-                          . Ожидание{" "}
-                          {a.current_attempt.queue_seconds == null
-                            ? "не измерено"
-                            : `${exact(a.current_attempt.queue_seconds)} с`}
-                          .
-                        </p>
-                        <p>
-                          Память процесса при последнем замере (RSS){" "}
-                          {a.current_attempt.process_rss_bytes == null
-                            ? "не измерена"
-                            : `${exact(a.current_attempt.process_rss_bytes)} байт`}
-                          . Пик{" "}
-                          {a.current_attempt.process_peak_bytes == null
-                            ? "не измерен"
-                            : `${exact(a.current_attempt.process_peak_bytes)} байт`}
-                          . Память PostgreSQL учитывается отдельно.
-                        </p>
-                      </>
-                    )}
-                  </dd>
-                </>
-              )}
-              <dt>Конец следующего окна по расписанию</dt>
+              <dt>Текущее окно</dt>
               <dd>
-                <Time value={a.next_scheduled_at} zone={zone} />
+                {current
+                  ? scheduleTime(current.start, zone) +
+                    " — " +
+                    scheduleTime(current.end, zone)
+                  : "Окно ещё не обрабатывается"}
               </dd>
-              <dt>Закрытие следующего online-окна не ранее</dt>
-              <dd>
-                <Time value={a.next_close_not_before_at} zone={zone} />
-              </dd>
-              <dt>Последняя подтверждённая позиция</dt>
-              <dd>Следующий индекс: {exact(a.next_index)}</dd>
-              <dt>Запуск процесса / начало online</dt>
-              <dd>
-                <Time value={a.bootstrap_at} zone={zone} />; индекс{" "}
-                {exact(a.online_start_index)}
-              </dd>
-              <dt>Отставание расчёта после срока</dt>
-              <dd>{exact(a.lag_seconds)} с</dd>
+              <dt>Отставание</dt>
+              <dd>{a.started === false ? "—" : exact(a.lag_seconds) + " с"}</dd>
             </dl>
-            <p>
-              Принадлежность:{" "}
-              {a.semantic_basis === "event_time"
-                ? "исходный ECS @timestamp"
-                : "прежнее время доступности"}
-              .{" "}
-              {a.execution_mode === "current" &&
-                "Срок online — конец + min(длительность, 300 секунд). Пауза и перезапуск его не переносят. Начальная завершённая история рассчитывается сразу."}
-            </p>
             {a.paused &&
               a.state === "active" &&
               a.execution_mode === "current" && (
@@ -388,7 +312,7 @@ export const AggregateCardPage = observer(() => {
                   остановленные детекторы не запускаются.
                 </p>
               )}
-            {a.state === "archived" && (
+            {a.state === "archived" && a.started !== false && (
               <p role="status">
                 Во время архивирования окна намеренно пропускаются и не
                 восполняются при архивном возобновлении.
@@ -412,12 +336,6 @@ export const AggregateCardPage = observer(() => {
                 description={<Time value={a.last_error_at} zone={zone} />}
               />
             )}
-            <details>
-              <summary>Пропущенные диапазоны</summary>
-              <pre className={styles.code}>
-                {printAggregate(a.skipped_ranges, true)}
-              </pre>
-            </details>
           </section>
           <section className={styles.block}>
             <h3 aria-label="2. Выходной вектор и неизменяемое правило">
@@ -481,9 +399,7 @@ export const AggregateCardPage = observer(() => {
             </details>
           </section>
           <section className={styles.block}>
-            <h3 aria-label="3. Проверка, диагностика и история">
-              3. Проверка, диагностика и история{" "}
-            </h3>
+            <h3 aria-label="3. История">3. История </h3>
             {a.kind === "entity" && (
               <section className={styles.modalTile} aria-label="Выбор сущности">
                 <h3>Сущность</h3>
@@ -491,10 +407,7 @@ export const AggregateCardPage = observer(() => {
                   Выберите значение поля <code>{a.entity_field}</code>. История
                   и график показывают только его точки.
                 </p>
-                <p>
-                  Общий детектор работает только с общим агрегатом. Детектор
-                  сущностей будет доступен после отдельной задачи.
-                </p>
+
                 <Select
                   aria-label="Значение сущности"
                   className={styles.fullWidth}
@@ -504,7 +417,7 @@ export const AggregateCardPage = observer(() => {
                   value={entityKey || undefined}
                   loading={entityLoading}
                   onSearch={(value) => {
-                    setEntityQuery(value);
+                    setEntitySearch(value);
                     setEntityOffset(0);
                   }}
                   onChange={(value) => {
@@ -514,7 +427,7 @@ export const AggregateCardPage = observer(() => {
                     );
                     if (chosen)
                       setEntityLabel(
-                        `${chosen.value_json} · ${chosen.value_type}`,
+                        `${entityValue(chosen.value_json)} · ${chosen.value_type}`,
                       );
                     setStart("");
                     setHistoryError("");
@@ -529,7 +442,7 @@ export const AggregateCardPage = observer(() => {
                       : []),
                     ...(entityPage?.items ?? []).map((item) => ({
                       value: item.entity_key,
-                      label: `${item.value_json} · ${item.value_type}`,
+                      label: `${entityValue(item.value_json)} · ${item.value_type}`,
                     })),
                   ]}
                 />
@@ -555,11 +468,7 @@ export const AggregateCardPage = observer(() => {
                 )}
               </section>
             )}
-            <BudgetView
-              duration={a.duration_seconds}
-              policy={a.execution_policy}
-              execution={a.last_execution}
-            />
+
             {write && a.execution_mode !== "retired" && (
               <section className={styles.modalTile}>
                 <h3>Просмотр сохранённого окна</h3>

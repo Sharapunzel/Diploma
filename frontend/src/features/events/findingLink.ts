@@ -1,6 +1,7 @@
 import { utcSortKey } from "../../shared/time/utc";
 
 export type FindingLink = {
+  findingId?: string;
   sourceId: string;
   from: string;
   to: string;
@@ -13,6 +14,7 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 export function findingEventsPath(link: FindingLink) {
   return `/events?${new URLSearchParams({
+    ...(link.findingId ? { finding_id: link.findingId } : {}),
     [source]: link.sourceId,
     [lower]: link.from,
     [upper]: link.to,
@@ -33,5 +35,11 @@ export function parseFindingLink(
   const toKey = utcSortKey(to);
   if (!uuid.test(sourceId) || !fromKey || !toKey || fromKey >= toKey)
     return "invalid";
-  return { sourceId, from, to };
+  const id = params.get("finding_id");
+  if (
+    id !== null &&
+    (!uuid.test(id) || params.getAll("finding_id").length !== 1)
+  )
+    return "invalid";
+  return { sourceId, from, to, ...(id ? { findingId: id } : {}) };
 }

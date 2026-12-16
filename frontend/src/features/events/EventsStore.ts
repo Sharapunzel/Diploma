@@ -128,6 +128,8 @@ export class EventsStore {
     );
   }
 
+  private findingId?: string;
+
   async openFinding(link: FindingLink) {
     this.linkedSourceController?.abort();
     const controller = new AbortController();
@@ -192,12 +194,13 @@ export class EventsStore {
     }
   }
 
-  async select(id: string | null, range?: Pick<FindingLink, "from" | "to">) {
+  async select(id: string | null, range?: FindingLink) {
     if (this.disposed) return;
     this.generation++;
     this.controller?.abort();
     this.cardController?.abort();
     const generation = this.generation;
+    this.findingId = range?.findingId;
     this.source = this.sources.find((item) => item.id === id) ?? null;
     this.fields = [];
     this.columns = [];
@@ -268,6 +271,7 @@ export class EventsStore {
 
   private request(cursor?: string): EventSearch {
     return {
+      ...(this.findingId ? { finding_id: this.findingId } : {}),
       timestamp_from: this.from,
       timestamp_to: this.to,
       sort: this.sort,
@@ -334,6 +338,7 @@ export class EventsStore {
     this.controller = new AbortController();
     const sourceId = this.source.id;
     const request: EventSearch = {
+      ...(this.findingId ? { finding_id: this.findingId } : {}),
       timestamp_from: from,
       timestamp_to: to,
       sort,

@@ -21,6 +21,9 @@ export const aggregateStates: Record<string, string> = {
   deleted: "Удалён",
 };
 const reasons: Record<string, string> = {
+  no_entities: "В этом окне нет точек наблюдаемых сущностей.",
+  personal_warmup:
+    "Для этой сущности ещё накапливается личная история перед первой оценкой.",
   empty_window_excluded:
     "Пустое окно исключено настройкой учёта периодов без событий.",
   execution_budget_exceeded:
@@ -41,6 +44,11 @@ const reasons: Record<string, string> = {
   working_point_not_completed: "Рабочее окно ещё не завершено.",
   working_point_cleared:
     "Результат окна очищен. Модель продолжит со следующего окна.",
+  aggregate_not_started: "Агрегат не запущен. Сначала запустите агрегат.",
+  history_tail_pending:
+    "Ожидаем закрытия окна или подтверждения пустого промежутка. Проверка истории и доступности данных повторится автоматически.",
+  empty_history_tail:
+    "Между историей и регулярным расчётом нет подходящих событий источника. Промежуток пропущен без оценки.",
   intentional_archive:
     "Расчёт этого окна был пропущен во время архивирования агрегата.",
   start_failed:

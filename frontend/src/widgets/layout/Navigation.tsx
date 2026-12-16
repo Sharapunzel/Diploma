@@ -1,4 +1,7 @@
 import {
+  BarChartOutlined,
+  RadarChartOutlined,
+  AlertOutlined,
   ApiOutlined,
   AppstoreOutlined,
   BranchesOutlined,
@@ -25,6 +28,12 @@ const iconForPage = (path: string) => {
       return <ApiOutlined />;
     case "/normalizers":
       return <BranchesOutlined />;
+    case "/aggregates":
+      return <BarChartOutlined />;
+    case "/detectors":
+      return <RadarChartOutlined />;
+    case "/findings":
+      return <AlertOutlined />;
     default:
       return <AppstoreOutlined />;
   }

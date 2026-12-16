@@ -224,6 +224,7 @@ def create_formula(fixture):
         api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Formula RCF",
             rule_hash=checked.rule_hash), UUID(int=1), str(uuid4()))
+        api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
     start = card.anchor_utc + timedelta(seconds=card.next_index * 2)
     fixture.coverage_start = start
     return card, body, start

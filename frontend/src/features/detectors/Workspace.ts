@@ -415,6 +415,10 @@ export class DraftStore {
         if (r.current())
           runInAction(() => {
             this.aggregates = page.items;
+            const selected = page.items.find(
+              (item) => item.id === this.aggregateId,
+            );
+            if (selected) this.selectedAggregate = selected;
             this.total = page.total;
             this.offset = 0;
             this.catalogError = null;
@@ -554,6 +558,7 @@ export class DraftStore {
         };
   }
   get historyKey() {
+    if (this.selected?.started === false) return null;
     const body = this.historyPayload({});
     return body ? printAggregate(body) : null;
   }
@@ -575,7 +580,13 @@ export class DraftStore {
   }
   async checkHistory() {
     const body = this.historyPayload({});
-    if (!body || this.frozen || this.historyPending) return;
+    if (
+      !body ||
+      this.selected?.started === false ||
+      this.frozen ||
+      this.historyPending
+    )
+      return;
     const key = printAggregate(body);
     this.historyError = null;
     await this.lifecycle.once("history", async () => {
@@ -668,7 +679,7 @@ export class ListStore {
   total = 0;
   offset = 0;
   limit = 25;
-  kind: DetectorKind = "general";
+  kind: DetectorKind | "" = "";
   aggregate = "";
   execution = "";
   error: unknown = null;
@@ -699,7 +710,7 @@ export class ListStore {
           {
             limit: this.limit,
             offset,
-            kind: filters.kind,
+            ...(filters.kind ? { kind: filters.kind } : {}),
             ...(filters.aggregate ? { aggregate_id: filters.aggregate } : {}),
             ...(filters.execution
               ? { execution_state: filters.execution }
@@ -753,12 +764,12 @@ export class ListStore {
   showNotice(message: string) {
     this.notice = message;
   }
-  filter(aggregate: string, execution: string) {
+  filter(aggregate: string, execution: string, kind = this.kind) {
     this.items = [];
     this.total = 0;
-    return this.load(0, { aggregate, execution, kind: this.kind });
+    return this.load(0, { aggregate, execution, kind });
   }
-  selectKind(kind: DetectorKind) {
+  selectKind(kind: DetectorKind | "") {
     if (this.kind === kind) return this.load();
     this.aggregate = "";
     this.execution = "";
@@ -815,7 +826,13 @@ export class DetectorWorkspace {
   }
   entities(
     id: string,
-    params: { search?: string; limit: number; offset: number },
+    params: {
+      search?: string;
+      limit: number;
+      offset: number;
+      sort?: string;
+      direction?: "asc" | "desc";
+    },
     signal?: AbortSignal,
   ): Promise<EntityPage> {
     return this.api.entities(id, params, signal);

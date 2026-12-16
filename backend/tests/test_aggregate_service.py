@@ -122,7 +122,9 @@ def create(database, catalog, source_id, key=None, duration=1, clock_shift=0):
         validated = api.validate(body)
         body = CreateAggregateRequest(**body.model_dump(), name="Authentication count", rule_hash=validated.rule_hash)
         api.preview(body, actor=UUID(int=1))
-        return api.create(body, UUID(int=1), key or str(uuid4())), body
+        card = api.create(body, UUID(int=1), key or str(uuid4()))
+        api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
+        return api.card(card.id), body
 
 
 def close_one(api, aggregate_id):
@@ -131,6 +133,23 @@ def close_one(api, aggregate_id):
         if result["state"] == "closed":
             return api.repository.session.get(WorkingWindowPoint, result["point_id"])
     pytest.fail("No due event-time window was closed")
+
+
+@pytest.mark.parametrize("rule", [
+    {"features": [{"key": "ratio", "name": "Отношение", "op": "formula", "expr": {
+        "op": "divide", "args": [{"aggregate": {"op": "sum", "field": "source.bytes"}},
+                                 {"aggregate": {"op": "sum", "field": "destination.bytes"}}]}}]},
+    {"auxiliary": [{"key": "events", "name": "События", "op": "count"}],
+     "features": [{"key": "rate", "name": "Частота", "op": "formula",
+                   "expr": {"op": "per_second", "args": [{"ref": "events"}]}}]},
+])
+def test_rule_exchange_examples_validate_and_preview(database, catalog, source, rule):
+    body = AggregatePreviewRequest(**{**request(source).model_dump(), "aggregate_rule": rule})
+    with database.session_factory() as session:
+        api = service(session, catalog)
+        checked = api.validate(body)
+        preview = api.preview(body, actor=UUID(int=1))
+        assert preview.rule_hash == checked.rule_hash and preview.event_count == 0
 
 
 def test_preview_readonly_hash_and_creation_idempotency(database, catalog, source):
@@ -253,7 +272,7 @@ def test_api_permissions_csrf_and_typed_contract(database, catalog, source):
                 aggregate_id = uuid4()
                 for route in ["", f"/{aggregate_id}", f"/{aggregate_id}/points", f"/{aggregate_id}/copy"]:
                     assert client.get("/api/v1/aggregates" + route).status_code == 403
-                for action in ["archive", "resume", "historical-points"]:
+                for action in ["start", "archive", "resume", "historical-points"]:
                     response = client.post(f"/api/v1/aggregates/{aggregate_id}/{action}",
                         headers=csrf, json={"window_start_utc": body["window_start_utc"]} if action == "historical-points" else None)
                     assert response.status_code == 403
@@ -278,6 +297,7 @@ def test_catalog_search_is_server_side_literal_scoped_and_backward_compatible(da
             session.add(AggregateSchedule(id=schedule, source_identity=source, anchor_utc=at - timedelta(seconds=600), duration_seconds=2, next_index=300, semantic_basis="event_time", bootstrap_at=at, online_start_index=300))
             session.flush()
             session.add(Aggregate(id=identity, schedule_id=schedule, name=names[identity], source_identity=source,
+                kind="entity" if index % 2 else "general", entity_field="user.name" if index % 2 else None,
                 source_name="Источник поиска", source_type="kafka", rule={"features": [{"key":"n","name":"Count","op":"count"}]},
                 rule_hash="f" * 64, original_boundary=at.isoformat(), timezone="UTC", created_at=at,
                 created_by=uuid4(), state="active" if index < 57 else "archived" if index < 59 else "deleted",
@@ -303,6 +323,12 @@ def test_catalog_search_is_server_side_literal_scoped_and_backward_compatible(da
         assert listing(q=prefix + " одинаковое имя", state="active")["total"] == 2
         assert listing(state="archived")["total"] == 2
         assert listing()["total"] == 59 and len(listing()["items"]) == 50
+        for kind, members in (("general", identities[::2]), ("entity", identities[1::2])):
+            expected = [identity for identity in active if identity in members]
+            filtered = listing(kind=kind, state="active", limit=10, offset=10)
+            assert filtered["total"] == len(expected)
+            assert [UUID(item["id"]) for item in filtered["items"]] == expected[10:20]
+            assert all(item["kind"] == kind for item in filtered["items"])
         assert len(listing(offset=50)["items"]) == 9
         assert listing(q="несуществующее имя")["total"] == 0
         old = client.get("/api/v1/aggregates", params={"limit":50,"offset":0})
@@ -650,6 +676,7 @@ def test_array_literal_estimate_allows_preview_and_atomic_point(database, catalo
         api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name='Array budget',
             rule_hash=checked.rule_hash), UUID(int=1), uuid4().hex)
+        api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
     with database.session_factory() as session:
         api = service(session, catalog)
         api.budget_limits = replace(api.budget_limits, cost=1000)
@@ -702,6 +729,7 @@ def test_bad_date_commits_quality_point_and_cursor_without_retry(database, catal
         api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name='Date boundary',
             rule_hash=checked.rule_hash), UUID(int=1), uuid4().hex)
+        api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
     with database.session_factory.begin() as session:
         origin = session.get(Source, source)
         stored = session.get(AggregateSchedule, card.schedule_id)

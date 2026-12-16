@@ -33,6 +33,7 @@ from .aggregate_field_catalog import SqlAlchemyFieldCatalogQueries
 from .aggregate_overlap import SqlAlchemyAggregateOverlapQueries
 from .aggregate_retention import SqlAlchemyAggregateRetentionQueries
 from .aggregate_runs import SqlAlchemyRunQueries
+from .entity_history import unobserved_entity, visible_value
 
 
 class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEventTimeQueries,
@@ -176,13 +177,18 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
     def refresh(self, aggregate):
         self.session.refresh(aggregate)
 
-    def list(self, limit, offset, q=None, state=None, kind="general"):
-        query = select(Aggregate).where(Aggregate.state != "deleted", Aggregate.kind == kind)
-        if state is not None:
+    def list(self, limit, offset, q=None, state=None, kind=None):
+        query = select(Aggregate).where(Aggregate.state != "deleted")
+        if kind is not None:
+            query = query.where(Aggregate.kind == kind)
+        if state in ("paused", "not_started", "running"):
+            query = query.join(AggregateSchedule, Aggregate.schedule_id == AggregateSchedule.id).where(
+                Aggregate.state == "active", AggregateSchedule.started.is_(state != "not_started"),
+                AggregateSchedule.paused.is_(state == "paused"))
+        elif state is not None:
             query = query.where(Aggregate.state == state)
         if q:
-            literal = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            query = query.where(Aggregate.name.ilike(f"%{literal}%", escape="\\"))
+            query = query.where(Aggregate.name.icontains(q, autoescape=True))
         total = self.session.scalar(select(func.count()).select_from(query.subquery()))
         return list(self.session.scalars(query.order_by(Aggregate.created_at.desc(), Aggregate.id.desc()).limit(limit).offset(offset))), total
 
@@ -202,22 +208,25 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
     def entity_values(self, aggregate_id, q, limit, offset):
         query = select(AggregateEntity).where(AggregateEntity.aggregate_id == aggregate_id)
         if q:
-            literal = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            query = query.where(AggregateEntity.value_json.ilike(f"%{literal}%", escape="\\"))
+            query = query.where(visible_value().icontains(q, autoescape=True))
         total = self.session.scalar(select(func.count()).select_from(query.subquery()))
         items = list(self.session.scalars(query.order_by(AggregateEntity.value_json,
             AggregateEntity.entity_key).limit(limit).offset(offset)))
         return items, total
 
-    def entity_windows(self, aggregate_id, entity_key, limit, offset):
+    def entity_windows(self, aggregate_id, entity_key, limit, offset, hide_absent=False):
         # Page canonical windows, including gaps and cleared payloads. The join
         # reads at most one point of the selected value per window.
         base = select(AggregateClosure).where(AggregateClosure.aggregate_id == aggregate_id,
             AggregateClosure.window_index.is_not(None))
-        total = self.session.scalar(select(func.count()).select_from(base.subquery()))
-        rows = self.session.execute(base.outerjoin(EntityAggregatePoint,
+        base = base.outerjoin(EntityAggregatePoint,
             (EntityAggregatePoint.closure_id == AggregateClosure.origin_point_id) &
-            (EntityAggregatePoint.entity_key == entity_key)).add_columns(EntityAggregatePoint)
+            (EntityAggregatePoint.entity_key == entity_key))
+        if hide_absent:
+            base = base.outerjoin(WorkingWindowPoint,
+                WorkingWindowPoint.id == AggregateClosure.origin_point_id).where(~unobserved_entity())
+        total = self.session.scalar(select(func.count()).select_from(base.subquery()))
+        rows = self.session.execute(base.add_columns(EntityAggregatePoint)
             .order_by(AggregateClosure.window_index.desc(), AggregateClosure.origin_point_id)
             .limit(limit).offset(offset)).all()
         return rows, total
@@ -255,7 +264,7 @@ class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEve
             Aggregate.schedule_id == AggregateSchedule.id).where(
                 AggregateSchedule.active_cleanup_id.is_not(None)
                 | ((Aggregate.execution_mode == "current") & (Aggregate.state == "active")
-                   & AggregateSchedule.paused.is_(False) & AggregateSchedule.id.not_in(blocked)
+                   & AggregateSchedule.started.is_(True) & AggregateSchedule.paused.is_(False) & AggregateSchedule.id.not_in(blocked)
                    & (Aggregate.last_error.is_(None) | Aggregate.last_error.not_in(STORAGE_ERRORS)))
             )
         if exclude_ids:

@@ -7,6 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { runInAction } from "mobx";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -77,10 +78,28 @@ function setup(
   offPage?: FindingRow,
 ) {
   const stores = new AppStores();
+  runInAction(() => {
+    stores.session.data = {
+      authenticated: true,
+      user: {
+        id: "reader",
+        username: "reader",
+        email: null,
+        display_name: "Reader",
+      },
+      role: "reader",
+      permissions: ["events.read", "findings.read"],
+      authentication_method: "local",
+      csrf_token: "csrf",
+    };
+    stores.session.state = "authenticated";
+  });
   let first = true;
   const request = vi.fn(async (path: string) => {
     const all = offPage ? [...rows, offPage] : rows;
     if (path === "/findings/detectors") return all;
+    if (path === `/findings/${id}/statistics`)
+      return { status: "unavailable", counts: [], count: null };
     if (path === `/findings/${id}`) return card;
     const chart = path.startsWith("/findings/timeline?");
     if (chart || path.startsWith("/findings?")) {
@@ -96,7 +115,7 @@ function setup(
         (query.get("anchor_id") === offPage.id || query.get("offset") === "25");
       return {
         items: filtered ? [] : chart ? all : nextPage ? [offPage] : rows,
-        total: filtered ? 0 : offPage ? 26 : rows.length,
+        total: filtered ? 0 : chart ? all.length : offPage ? 26 : rows.length,
         limit: chart ? 100 : 25,
         offset: nextPage ? 25 : 0,
       };
@@ -159,9 +178,11 @@ it("groups windows by detector and explains the time basis on each window", asyn
   fireEvent.blur(last);
   expect(first.getAttribute("aria-label")).not.toMatch(/:\d{2}\.\d+/);
   expect(first.style.width).toBe("40%");
-  expect(middle.style.left).toBe("20%");
+  expect(middle.style.getPropertyValue("--window-start")).toBe("20%");
   expect(middle.style.width).toBe("80%");
-  expect(last.style.left).toBe(middle.style.left);
+  expect(last.style.getPropertyValue("--window-start")).toBe(
+    middle.style.getPropertyValue("--window-start"),
+  );
   expect(last.style.width).toBe(middle.style.width);
   expect(first.closest("[data-detector-track]")).not.toBe(
     middle.closest("[data-detector-track]"),
@@ -169,7 +190,7 @@ it("groups windows by detector and explains the time basis on each window", asyn
   expect(last.closest("[data-detector-track]")).toBe(
     middle.closest("[data-detector-track]"),
   );
-  expect(last.style.top).not.toBe(middle.style.top);
+  expect(last.style.top).toBe(middle.style.top);
   const color = middle.style.backgroundColor;
   expect(color).not.toBe(first.style.backgroundColor);
   expect(color).toBe(last.style.backgroundColor);
@@ -273,7 +294,7 @@ it("jumps to the finding on another table page and back to its window", async ()
     act(() => vi.advanceTimersByTime(1999));
     expect(column.getAttribute("data-highlighted")).toBe("true");
     act(() => vi.advanceTimersByTime(1));
-    expect(column.getAttribute("data-highlighted")).toBeNull();
+    expect(column.getAttribute("data-highlighted")).toBe("true");
   } finally {
     vi.useRealTimers();
   }
@@ -281,7 +302,7 @@ it("jumps to the finding on another table page and back to its window", async ()
 
 it("shows saved exact feature values and diagnostic details in a finding", async () => {
   await act(async () => {
-    setup(fixture, false);
+    setup({ ...fixture, features: [...fixture.features].reverse() }, false);
   });
   await act(async () => {
     fireEvent.click(
@@ -293,18 +314,26 @@ it("shows saved exact feature values and diagnostic details in a finding", async
   });
   expect(await within(dialog).findByText("1152921504606846977")).toBeTruthy();
   expect(within(dialog).getByText("1152921504606846976,75")).toBeTruthy();
-  expect(within(dialog).getByText("0,003", { exact: true })).toBeTruthy();
-  expect(within(dialog).getByText("0,004", { exact: true })).toBeTruthy();
+  expect(
+    within(dialog).getAllByText("0", { exact: true }).length,
+  ).toBeGreaterThanOrEqual(3);
+  expect(
+    within(dialog).queryByRole("columnheader", { name: "Вход RCF" }),
+  ).toBeNull();
   expect(
     within(dialog)
       .getAllByRole("heading")
       .map((heading) => heading.textContent),
   ).toEqual([
+    "Общая информация",
     "Степень аномальности",
     "Уверенность оценки",
+    expect.stringMatching(/^Как получена находка/),
+    "Динамика активности",
+    "Общая статистика",
+    "Объяснение аномалии",
     "Вклад признаков",
     "Значения признаков",
-    expect.stringMatching(/^Как получена находка/),
     expect.stringMatching(/^Исходные события/),
   ]);
   expect(within(dialog).getByText("Запоздалая оценка")).toBeTruthy();
@@ -323,14 +352,31 @@ it("shows saved exact feature values and diagnostic details in a finding", async
     name: "Доли вкладов признаков",
   });
   expect(legend.getAttribute("tabindex")).toBe("0");
+  expect(
+    within(legend)
+      .getAllByRole("listitem")
+      .map((row) => row.textContent?.split(/\d/)[0].trim()),
+  ).toEqual(["Первый", "Второй"]);
   for (const [name, percentage] of [
     ["Первый", "75"],
     ["Второй", "25"],
-    ["Третий", "0"],
   ])
     expect(within(legend).getByText(name).parentElement?.textContent).toContain(
       percentage,
     );
+  expect(within(legend).queryByText("Третий")).toBeNull();
+  await act(async () => {
+    fireEvent.click(within(dialog).getByRole("button", { name: "Подробнее" }));
+  });
+  const list = (
+    await screen.findByText("Все вклады признаков")
+  ).closest<HTMLElement>('[role="dialog"]')!;
+  expect(list).toBeTruthy();
+  expect(list).not.toBe(dialog);
+  expect(within(list).getByText("Третий").parentElement?.textContent).toContain(
+    "0",
+  );
+  fireEvent.click(within(list).getByRole("button", { name: "Закрыть список" }));
   const href = within(dialog)
     .getByRole("link", { name: "Перейти к событиям" })
     .getAttribute("href")!;
@@ -418,3 +464,38 @@ it.each([
     ).toBeNull();
   },
 );
+
+it("places the pending +20900 us finding into the second bin and zooms without losing its filters", () => {
+  const filters = {
+    timestamp_from: "2026-11-12T20:00:00Z",
+    timestamp_to: "2026-11-12T20:00:01Z",
+    grade_min: "0.3",
+    detector_ids: [id],
+  };
+  const onZoom = vi.fn();
+  render(
+    <Timeline
+      pending
+      filters={filters}
+      total={1}
+      items={[{ ...fixture, window_start: "2026-11-12T20:00:00.020900Z" }]}
+      detectors={[]}
+      highlighted={null}
+      onSelect={vi.fn()}
+      onZoom={onZoom}
+    />,
+  );
+  const bars = screen.getAllByRole("button", { name: / · \d+ находок/ });
+  expect(bars).toHaveLength(48);
+  expect(
+    bars.filter((bar) =>
+      bar.getAttribute("aria-label")!.includes(" · 1 находок"),
+    ),
+  ).toEqual([bars[1]]);
+  fireEvent.click(bars[1]);
+  expect(onZoom).toHaveBeenCalledWith({
+    ...filters,
+    timestamp_from: "2026-11-12T20:00:00.020834Z",
+    timestamp_to: "2026-11-12T20:00:00.041667Z",
+  });
+});

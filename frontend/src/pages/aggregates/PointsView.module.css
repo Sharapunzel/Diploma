@@ -246,6 +246,33 @@
   overflow-wrap: anywhere;
 }
 
+.pending {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.entityChart {
+  min-height: 390px;
+}
+.table.history {
+  min-width: 960px;
+  table-layout: fixed;
+}
+.history th:first-child {
+  width: 106px;
+}
+.history td:first-child :global(.ant-btn) {
+  padding-inline: 8px;
+}
+.history th:nth-child(2) {
+  width: 21%;
+}
+.history tbody tr {
+  height: 112px;
+}
+
 .pagination {
   display: flex;
   justify-content: center;

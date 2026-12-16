@@ -15,6 +15,7 @@ export type EventField = {
 };
 export type EventFilter = { field: string; operator: string; value?: unknown };
 export type EventSearch = {
+  finding_id?: string;
   timestamp_from: string;
   timestamp_to: string;
   sort: "asc" | "desc";
@@ -23,6 +24,7 @@ export type EventSearch = {
   cursor?: string;
 };
 export type EventRow = {
+  participation?: "participant" | "filtered" | "late" | "unconfirmed";
   id: string;
   source_id: string;
   source_type: "kafka" | "external";
@@ -39,6 +41,7 @@ export type EventCard = Omit<EventRow, "event_timestamp"> & {
 };
 export type EventResults = {
   items: EventRow[];
+  history_deleted?: boolean;
   has_more: boolean;
   next_cursor: string | null;
 };

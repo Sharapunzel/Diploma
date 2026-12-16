@@ -3,7 +3,7 @@ import { Alert, Button, Input, Modal, Select } from "antd";
 import type { FindingDetector, FindingFilters } from "../../app/api/findings";
 import { AppRequestError } from "../../app/ui/AppRequestError";
 import { detectorLabel } from "../../features/findings/labels";
-import { displayZone, utcSortKey } from "../../shared/time/utc";
+import { displayZone, localTime, utcSortKey } from "../../shared/time/utc";
 import { FieldHelp } from "../../shared/ui/FieldHelp";
 import styles from "./Findings.module.css";
 
@@ -109,6 +109,7 @@ export function FindingFilterDialog({
               <Input
                 id={prefix + name}
                 type="datetime-local"
+                aria-describedby={prefix + name + "-exact"}
                 step="1"
                 required
                 value={localInput(draft[name])}
@@ -120,16 +121,37 @@ export function FindingFilterDialog({
                   );
                 }}
               />
+              <small id={prefix + name + "-exact"}>
+                {localTime(draft[name], true)}
+              </small>
             </div>
           ))}
         </fieldset>
+        <label className={styles.filterField}>
+          Тип
+          <Select
+            aria-label="Тип"
+            value={draft.kind ?? "all"}
+            options={[
+              { value: "all", label: "Все" },
+              { value: "general", label: "Обычный" },
+              { value: "entity", label: "Сущностный" },
+            ]}
+            onChange={(value) => {
+              const next = { ...draft };
+              if (value === "general" || value === "entity") next.kind = value;
+              else delete next.kind;
+              setDraft(next);
+            }}
+          />
+        </label>
         {!!error && <AppRequestError error={error} onRetry={onRetry} />}
         <div className={styles.filterField}>
           <div className={styles.fieldCaption}>
             <label htmlFor={prefix + "detector"}>Детектор</label>
             <FieldHelp
               name="Детектор"
-              text="Выберите до 50 детекторов. Пустой фильтр показывает все находки. Для графика работы выберите один детектор. Тёзки различаются по UUID."
+              text="Выберите до 50 детекторов. Пустой фильтр показывает все находки. В режиме работы детектор можно выбрать прямо над графиком. Тёзки различаются по UUID."
             />
           </div>
           <Select

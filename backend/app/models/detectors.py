@@ -205,7 +205,7 @@ class DetectorOutcome(Base):
             postgresql_where=text("(data ->> 'compacted')::boolean IS DISTINCT FROM true")),
         CheckConstraint("kind IN ('evaluated','skipped')", name="kind_valid"),
         CheckConstraint("working_point_id IS NOT NULL OR (kind = 'skipped' AND reason IS NOT NULL "
-            "AND reason = 'intentional_archive')", name="range_outcome_valid"),
+            "AND reason IN ('intentional_archive', 'empty_history_tail'))", name="range_outcome_valid"),
         CheckConstraint("entity_point_id IS NULL OR working_point_id IS NOT NULL",
             name="entity_closure_valid"),
         {"schema": "logs"},

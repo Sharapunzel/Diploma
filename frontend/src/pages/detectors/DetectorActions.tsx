@@ -34,6 +34,7 @@ export const DetectorActions = observer(
     const canStart =
       detector.aggregate_state === "active" &&
       detector.aggregate_execution_mode === "current" &&
+      detector.aggregate_started &&
       !detector.aggregate_paused &&
       ["created", "stopped", "failed"].includes(detector.execution_state);
     const resumes =
@@ -68,6 +69,11 @@ export const DetectorActions = observer(
 
     return (
       <div className={styles.actions}>
+        {detector.aggregate_started === false &&
+          detector.aggregate_state === "active" &&
+          detector.reason?.code !== "aggregate_not_started" && (
+            <span>Агрегат не запущен. Сначала запустите агрегат.</span>
+          )}
         {canStart && (
           <Button
             type="primary"

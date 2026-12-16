@@ -1,8 +1,27 @@
 import { makeAutoObservable, observable, runInAction } from "mobx";
 import type { Aggregate, AggregatesApi } from "../../app/api/aggregates";
 import { RequestLifecycle } from "../resources/RequestLifecycle";
-export type AggregateFilters = { q: string; state: "" | "active" | "archived" };
+export type AggregateFilters = {
+  q: string;
+  kind?: "general" | "entity" | "";
+  state: "" | "active" | "archived" | "not_started" | "paused" | "running";
+};
+const remembered = new WeakMap<
+  object,
+  { actor: string; filters: AggregateFilters; offset: number }
+>();
+
 export class ListStore {
+  private scope?: { owner: object; actor: string };
+
+  bindScope(owner: object, actor: string) {
+    this.scope = { owner, actor };
+    const last = remembered.get(owner);
+    if (last?.actor === actor && !this.filters.kind) {
+      this.filters = { ...last.filters };
+      this.offset = last.offset;
+    }
+  }
   items: Aggregate[] = [];
   total = 0;
   offset = 0;
@@ -11,8 +30,9 @@ export class ListStore {
   lifecycle = new RequestLifecycle();
   constructor(
     private api: AggregatesApi,
-    readonly kind: "general" | "entity" = "general",
+    kind: "general" | "entity" | "" = "",
   ) {
+    this.filters.kind = kind;
     makeAutoObservable(this, { api: false, items: observable.ref } as never, {
       autoBind: true,
     });
@@ -32,7 +52,7 @@ export class ListStore {
         const page = await this.api.list(offset, r.signal, {
           q: filters.q,
           ...(filters.state ? { state: filters.state } : {}),
-          kind: this.kind,
+          ...(filters.kind ? { kind: filters.kind } : {}),
         });
         if (r.current()) {
           runInAction(() => {
@@ -40,6 +60,12 @@ export class ListStore {
             this.total = page.total;
             this.offset = offset;
             this.filters = { ...filters };
+            if (this.scope)
+              remembered.set(this.scope.owner, {
+                actor: this.scope.actor,
+                filters: { ...filters },
+                offset,
+              });
           });
           return true;
         }

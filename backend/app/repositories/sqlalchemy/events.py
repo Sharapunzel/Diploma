@@ -86,6 +86,8 @@ def _typed_date_or_ip(value, field_type: str):
 
 def _filter_clause(field: EcsField, operator: str, value, document=None):
     document = ParsedLog.ecs_data if document is None else document
+    if operator == "snapshot_entity":
+        return document[tuple(field.split("."))] == cast(literal(value), JSONB)
     path = _path(field, document)
     if operator == "exists":
         return path.is_not(None)

@@ -21,16 +21,30 @@ def _probability(value):
 
 
 def activity_window(row, feature, *, include_finding_ids=False):
-    result = {"index": row["index"], "start_utc": row["start_utc"], "end_utc": row["end_utc"],
+    removed = row.get("compacted") or row.get("cleared")
+    interrupted = row.get("quality") == "interrupted"
+    empty = (not removed and (row.get("quality") == "complete" or interrupted)
+             and row.get("membership_count") == "0")
+    result = {"original": _number(row.get("original")), "index": row["index"], "start_utc": row["start_utc"], "end_utc": row["end_utc"],
               "kind": row["kind"], "actual": None, "expected": None, "expected_origin": None,
               "confidence": None, "anomalous": False, "zeroed": False, "reason": None,
-              "empty_window": row["membership_count"] == "0" or row["reason"] == "empty_window_excluded",
+              "empty_window": False,
               "finding_id": row["finding_id"] if include_finding_ids else None}
+    if row["reason"] == "entity_absent":
+        # These rows are projected only from consumed, calculated closures.
+        result.update(empty_window=True, reason=(
+            "Обработка прервана. Точки выбранной сущности нет." if interrupted else
+            "В полном окне выбранная сущность отсутствовала."))
+        return result
     if row["kind"] == "skipped":
         result["reason"] = row["error_message"] or REASONS[safe_reason(row["reason"])]
+        result["empty_window"] = row["reason"] == "empty_history_tail" or empty and (
+            row["reason"] == "empty_window_excluded" or
+            interrupted and row["reason"] == "coverage:interrupted")
+        if result["empty_window"] and interrupted:
+            result["reason"] = "Обработка прервана. В снимке нет событий."
         return result
 
-    removed = row["compacted"] or row["cleared"]
     actual = _number(row["finding_actual"])
     if actual is None and not removed:
         actual = "0" if row["feature_reason"] == "no_values" and row["raw"] is None else _number(row["raw"])
@@ -44,10 +58,13 @@ def activity_window(row, feature, *, include_finding_ids=False):
         reason = "Сохранённые значения оценки очищены." if removed else "Значение признака недоступно."
     elif expected is None:
         reason = "Ожидаемое значение не сохранено."
-    result.update(kind="unavailable" if actual is None else "evaluated", actual=actual,
+    source_key = (feature.split(":", 2)[2] if feature.startswith(
+        ("entity:current:", "entity:initial:")) else feature)
+    result.update(empty_window=actual is not None and empty,
+                  kind="unavailable" if actual is None else "evaluated", actual=actual,
                   expected=expected, expected_origin=expected_origin if expected is not None else None,
                   confidence=_probability(row["confidence"]), anomalous=anomalous, reason=reason,
                   zeroed=actual is not None and (
-                      feature in (row["zeroed_features"] or row["finding_zeroed"] or [])
+                      source_key in (row["zeroed_features"] or row["finding_zeroed"] or [])
                       or row["raw"] is None and row["feature_reason"] == "no_values"))
     return result

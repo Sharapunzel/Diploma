@@ -186,18 +186,23 @@ def test_empty_0023_0024_schema_roundtrip_restores_columns_and_guards(legacy_dat
         assert "authorization_txid" in previous_guard
         assert " ".join(restored_guard.split()) == " ".join(previous_guard.split())
     migrate("upgrade", CURRENT)
+    assert column_contract(engine) == upgraded
     migrate("upgrade", "head")
     migrate("check")
-    assert column_contract(engine) == upgraded
+    latest = column_contract(engine)
+    assert latest["aggregate_schedules"].pop("started") == {
+        "type": "BOOLEAN", "nullable": False, "default": "true"}
+    assert latest == upgraded
     with engine.connect() as connection:
         assert connection.scalar(text("SELECT count(*) FROM logs.aggregate_window_attempts")) == 0
 
 
 def test_active_budget_upgrade_keeps_legacy_deadline_and_refuses_lossy_downgrade(legacy_database):
     import pytest
+    from sqlalchemy import Table
     from sqlalchemy.exc import IntegrityError
 
-    from app.models import Aggregate, AggregateSchedule, AggregateWindowAttempt
+    from app.models import Aggregate, AggregateWindowAttempt
 
     engine, _, migrate = legacy_database
     previous, current = "0050_entity_detectors", "0051_aggregate_active_time"
@@ -224,7 +229,8 @@ def test_active_budget_upgrade_keeps_legacy_deadline_and_refuses_lossy_downgrade
             connection.execute(attempts.delete().where(attempts.c.schedule_id == schedule))
 
     with engine.begin() as connection:
-        connection.execute(AggregateSchedule.__table__.insert(), {"id": schedule, "source_identity": source,
+        schedules = Table("aggregate_schedules", MetaData(), schema="logs", autoload_with=connection)
+        connection.execute(schedules.insert(), {"id": schedule, "source_identity": source,
             "anchor_utc": anchor, "duration_seconds": 604800, "next_index": 0, "semantic_basis": "event_time",
             "bootstrap_at": anchor, "online_start_index": 0})
         connection.execute(Aggregate.__table__.insert(), {"id": aggregate, "schedule_id": schedule,
@@ -252,6 +258,25 @@ def test_active_budget_upgrade_keeps_legacy_deadline_and_refuses_lossy_downgrade
     migrate("check")
 
 
+def test_explicit_start_preserves_existing_schedules_and_guards_downgrade(legacy_database):
+    engine, _, migrate = legacy_database
+    migrate("upgrade", "0052_aggregate_runs")
+    with engine.begin() as connection:
+        for paused in (False, True):
+            connection.execute(text("INSERT INTO logs.aggregate_schedules "
+                "(source_identity, anchor_utc, duration_seconds, semantic_basis, paused, next_index) "
+                "VALUES (:source, now(), 300, 'event_time', :paused, 42)"),
+                {"source": uuid4(), "paused": paused})
+    migrate("upgrade", "head")
+    with engine.begin() as connection:
+        assert connection.execute(text("SELECT started, paused, next_index "
+            "FROM logs.aggregate_schedules ORDER BY paused")).all() == [(True, False, 42), (True, True, 42)]
+        connection.execute(text("UPDATE logs.aggregate_schedules SET started=false WHERE NOT paused"))
+    refused = migrate("downgrade", "0052_aggregate_runs", check=False)
+    assert refused.returncode != 0 and "RaiseException" in refused.stderr and "unstarted aggregate schedules" in refused.stderr
+    migrate("check")
+
+
 def test_private_workspace_survives_rejected_downgrade(legacy_database):
     from app.models import AggregateRun
     from app.services.implementations.aggregate_runs import new_run
@@ -266,7 +291,7 @@ def test_private_workspace_survives_rejected_downgrade(legacy_database):
     refused = migrate("downgrade", "0051_aggregate_active_time", check=False)
     assert refused.returncode != 0 and "unfinished aggregate workspaces" in refused.stderr
     with engine.begin() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0052_aggregate_runs"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0054_detector_history_tail"
         assert connection.scalar(text("SELECT id FROM logs.aggregate_runs WHERE state='paused'")) == run.id
         connection.execute(table.delete().where(table.c.id == run.id))
     migrate("downgrade", "0051_aggregate_active_time")

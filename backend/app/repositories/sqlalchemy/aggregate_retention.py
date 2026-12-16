@@ -7,9 +7,11 @@ from sqlalchemy import JSON, Text, case, delete, func, literal_column, select, u
 from ...aggregation.event_time import MAX_SNAPSHOT_BYTES, EventTimeBudgetError
 from ...aggregation.retention import POLICY_VERSION, REASONS, STATUSES, MembershipCompaction
 from ...models import (
+    Aggregate,
     AggregateClosure,
     AggregateMembership,
     AggregateRetentionState,
+    AggregateSchedule,
     AggregateSnapshot,
     Detector,
     DetectorOutcome,
@@ -52,8 +54,10 @@ class SqlAlchemyAggregateRetentionQueries:
         return self.session.scalar(select(running_trained_detector(aggregate_id)))
 
     def maintenance_due(self, limit=100, exclude_ids=()):
-        query = select(AggregateRetentionState.aggregate_id).where(
-            AggregateRetentionState.next_check_at <= func.clock_timestamp())
+        query = select(AggregateRetentionState.aggregate_id).join(
+            Aggregate, Aggregate.id == AggregateRetentionState.aggregate_id
+        ).join(AggregateSchedule, Aggregate.schedule_id == AggregateSchedule.id).where(
+            AggregateSchedule.started.is_(True), AggregateRetentionState.next_check_at <= func.clock_timestamp())
         if exclude_ids:
             query = query.where(AggregateRetentionState.aggregate_id.not_in(exclude_ids))
         return list(self.session.scalars(query.order_by(AggregateRetentionState.next_check_at,

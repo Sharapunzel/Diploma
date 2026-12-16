@@ -154,6 +154,7 @@ export const AppLayout = observer(({ children }: { children: ReactNode }) => {
               icon={<MenuOutlined />}
               onClick={() => layout.setMobileOpen(true)}
             />
+            <div id="workspace-page-actions" className={styles.pageActions} />
             {normalizerEditor && (
               <Link
                 aria-label="← К списку"

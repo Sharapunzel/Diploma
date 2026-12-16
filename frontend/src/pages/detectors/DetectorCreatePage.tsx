@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, Button, Checkbox, Collapse, Input, Radio, Select } from "antd";
+import { Alert, Button, Checkbox, Input, Radio, Select } from "antd";
 import { observer } from "mobx-react-lite";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useStores } from "../../app/providers/StoresProvider";
@@ -40,7 +40,6 @@ export const DetectorCreatePage = observer(() => {
   const catalogOpen = useRef(false);
   const historyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [zone] = useState(browserZone);
-  const [rcfOpen, setRcfOpen] = useState(false);
   const guard = useDraftGuard(s);
   useEffect(() => {
     if (session.has("detectors.write")) {
@@ -129,13 +128,6 @@ export const DetectorCreatePage = observer(() => {
         onSubmit={(e) => {
           e.preventDefault();
           void s.submit();
-          if (
-            s.errors.trees ||
-            s.errors.sample ||
-            s.errors.output ||
-            s.errors.seed
-          )
-            setRcfOpen(true);
         }}
       >
         <section
@@ -203,7 +195,9 @@ export const DetectorCreatePage = observer(() => {
                           ? "Агрегат на паузе"
                           : a.active_cleanup_id
                             ? "Идёт очистка истории"
-                            : "",
+                            : a.started === false
+                              ? "Агрегат не запущен"
+                              : "",
                   }))}
                 labelRender={(option) =>
                   s.selected?.id === option.value
@@ -235,6 +229,12 @@ export const DetectorCreatePage = observer(() => {
                   s.errors.aggregateId ? "detector-aggregate-error" : undefined
                 }
               />
+              {s.selected?.started === false && (
+                <span role="status">
+                  Агрегат не запущен. Можно создать детектор и запустить его
+                  после запуска агрегата.
+                </span>
+              )}
               {s.errors.aggregateId && (
                 <span
                   id="detector-aggregate-error"
@@ -628,33 +628,19 @@ export const DetectorCreatePage = observer(() => {
               </div>
             )}
           </section>
-          <Collapse
-            className={`${createStyles.modelSettings} ${createStyles.tile}`}
-            activeKey={rcfOpen ? ["rcf"] : []}
-            onChange={(keys) => setRcfOpen(keys.includes("rcf"))}
-            items={[
-              {
-                key: "rcf",
-                label: (
-                  <div>
-                    <span>Дополнительные настройки RCF</span>
-                    <span className={createStyles.rcfSummary}>
-                      Настройте память модели, чувствительность и
-                      воспроизводимость расчёта.
-                    </span>
-                  </div>
-                ),
-                children: (
-                  <div className={styles.formFields}>
-                    {field("trees")}
-                    {field("sample")}
-                    {field("output")}
-                    {field("seed")}
-                  </div>
-                ),
-              },
-            ]}
-          />
+          <section className={createStyles.tile}>
+            <h3>Дополнительные настройки RCF</h3>
+            <p className={createStyles.rcfSummary}>
+              Настройте память модели, чувствительность и воспроизводимость
+              расчёта.
+            </p>
+            <div className={styles.formFields}>
+              {field("trees")}
+              {field("sample")}
+              {field("output")}
+              {field("seed")}
+            </div>
+          </section>
         </div>
         <div className={createStyles.buttons}>
           <Button

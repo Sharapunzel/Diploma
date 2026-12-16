@@ -286,7 +286,7 @@ it("names the own source without exposing its transport in the aggregate card", 
   const context = setup();
   context.mount();
   await ready();
-  expect(screen.getByText(/· собственный ·/)).toBeTruthy();
+  expect(screen.getByText(/Источник · собственный/)).toBeTruthy();
   context.stores.dispose();
 });
 async function openPause() {
@@ -342,10 +342,11 @@ it("requires pause confirmation, cancellation sends nothing, loading blocks dupl
     aggregateFixture({ name: "Агрегат А", paused: true, next_index: 7 }),
   );
   await act(async () => release(json(receiptFixture())));
-  await screen.findByLabelText("Продолжить");
-  expect(screen.getByText("Следующий индекс: 7")).toBeTruthy();
+  await screen.findByLabelText("Возобновить");
+  expect(screen.getByText("Окно ещё не обрабатывается")).toBeTruthy();
+  expect(screen.queryByText(/Следующий индекс/)).toBeNull();
   context.intercept(() => undefined);
-  fireEvent.click(screen.getByLabelText("Продолжить"));
+  fireEvent.click(screen.getByLabelText("Возобновить"));
   await waitFor(() => expect(context.attempts).toHaveLength(2));
   expect(context.attempts.map((item) => item.path.split("/").at(-1))).toEqual([
     "pause",
@@ -400,7 +401,7 @@ it("retains the unknown pause body/key, never confirms it from an old receipt an
     expect(refresh.querySelector('[aria-label="loading"]')).toBeNull(),
   );
   fireEvent.click(refresh);
-  await screen.findByLabelText("Продолжить");
+  await screen.findByLabelText("Возобновить");
   expect(context.attempts).toHaveLength(2);
   // The old accepted receipt must not claim that this later independent
   // manual read is still the command's unresolved follow-up.
@@ -585,6 +586,12 @@ it("treats 202 as acceptance, reads cleanup_operation_id, updates rows only at s
   await ready();
   fireEvent.click(screen.getByLabelText(`Выбрать точку ${pointFixture().id}`));
   await screen.findByLabelText("Подробности выбранной точки");
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", {
+      name: /close|закрыть/i,
+    }),
+  );
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   await prepareCleanup();
   await confirmCleanup();
   await screen.findByText(new RegExp("Ожидает выполнения.*" + cleanupId));
@@ -675,9 +682,9 @@ it("reads retired results with their original basis and offers copy/cleanup with
   await screen.findByText("Прежний агрегат");
   await screen.findByLabelText("Таблица точек");
   expect(screen.queryByLabelText("Пауза")).toBeNull();
-  expect(screen.queryByLabelText("Продолжить")).toBeNull();
-  expect(screen.queryByLabelText("Архивировать")).toBeNull();
   expect(screen.queryByLabelText("Возобновить")).toBeNull();
+  expect(screen.queryByLabelText("Архивировать")).toBeNull();
+  expect(screen.queryByLabelText("Вернуть из архива")).toBeNull();
   expect(screen.queryByLabelText("Просмотреть сохранённое окно")).toBeNull();
   expect(button("Проверить защиту истории", cleanupPanel())).toBeTruthy();
   expect(
@@ -719,7 +726,7 @@ it("keeps archived lifecycle and its intentional skip separate after archiving a
     return undefined;
   });
   context.mount();
-  await screen.findByLabelText("Продолжить");
+  await screen.findByLabelText("Возобновить");
   expect(lifecycleText()).toMatch(/Активен.*Пауза/);
   expect(
     screen.getByText(
@@ -731,9 +738,9 @@ it("keeps archived lifecycle and its intentional skip separate after archiving a
     name: "Архивировать агрегат?",
   });
   fireEvent.click(button("Архивировать", dialog));
-  await screen.findByLabelText("Возобновить");
+  await screen.findByLabelText("Вернуть из архива");
   expect(lifecycleText()).toMatch(/В архиве.*Пауза/);
-  expect(screen.queryByLabelText("Продолжить")).toBeNull();
+  expect(screen.queryByLabelText("Возобновить")).toBeNull();
   expect(screen.queryByLabelText("Пауза")).toBeNull();
   expect(
     screen.queryByText(
@@ -781,7 +788,7 @@ it.each(["current", "retired"] as const)(
       "Архивировать",
       "Возобновить",
       "Пауза",
-      "Продолжить",
+      "Вернуть из архива",
       "Удалить агрегат",
     ])
       expect(screen.queryByRole("button", { name })).toBeNull();

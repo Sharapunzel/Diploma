@@ -26,6 +26,18 @@ describe("detector DTO", () => {
       }),
     ).toContain("поиск сбалансированной когорты");
   });
+  it.each([
+    ["no_entities", "нет точек наблюдаемых сущностей"],
+    ["personal_warmup", "личная история перед первой оценкой"],
+  ])("explains ordinary entity outcomes locally for %s", (code, expected) => {
+    const text = reasonText({
+      code,
+      message: "private traceback",
+      factor: null,
+    });
+    expect(text).toContain(expected);
+    expect(text).not.toMatch(/private traceback|администратор/);
+  });
   it("keeps consumed/skipped and evaluated windows distinct with exact indices", () => {
     const window = {
       index: 1,
@@ -59,6 +71,17 @@ describe("detector DTO", () => {
     expect(c.last_consumed?.kind).toBe("skipped");
     expect(c.last_evaluated?.kind).toBe("evaluated");
     expect(exact(c.last_evaluated?.index)).toBe("0");
+    const tail = {
+      ...window,
+      origin: "empty_history_tail",
+      reason: { code: "empty_history_tail", message: "Пропуск", factor: null },
+    };
+    const skipped = decodeCard(
+      JSON.stringify({ ...fixture(), last_consumed: tail }),
+      id,
+    );
+    expect(skipped.last_consumed?.origin).toBe("empty_history_tail");
+    expect(reasonText(tail.reason)).toContain("без оценки");
     expect(c.last_consumed?.time_basis).toBe("event_time");
     expect(c.last_consumed?.close_not_before_at).toBe("2026-11-10T00:00:02Z");
   });
@@ -99,6 +122,8 @@ describe("detector DTO", () => {
       { aggregate_execution_mode: "paused" },
       { aggregate_paused: "true" },
       { aggregate_paused: undefined },
+      { aggregate_started: "false" },
+      { aggregate_started: undefined },
       { next_close_not_before_at: undefined },
       { warmup: {} },
       { last_consumed: {} },

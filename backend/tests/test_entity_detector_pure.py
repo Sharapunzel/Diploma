@@ -182,3 +182,40 @@ def test_coverage_search_budget_has_a_public_diagnostic_factor():
     reason = "resource_budget:coverage_search"
     assert safe_reason(reason) == "resource_limit"
     assert reason_details(reason) == {"factor": "coverage_search"}
+
+
+@pytest.mark.parametrize("coordinate", ["entity:current:bytes", "entity:initial:bytes"])
+@pytest.mark.parametrize("cleared", [False, True])
+def test_entity_zero_substitution_uses_source_key(coordinate, cleared):
+    from app.detection.activity import activity_window
+
+    row = {"index": 1, "start_utc": None, "end_utc": None, "kind": "evaluated", "reason": None,
+               "compacted": cleared, "cleared": cleared, "finding_actual": "0", "grade": "0.5",
+               "expected": "1", "expected_origin": "aws_rcf", "membership_count": "1", "confidence": "0.9",
+               "raw": None if cleared else "0", "feature_reason": None, "zeroed_features": [],
+               "finding_zeroed": [], "original": "0"}
+    assert not activity_window(row, coordinate)["zeroed"]
+    row["finding_zeroed" if cleared else "zeroed_features"] = ["bytes"]
+    assert activity_window(row, coordinate)["zeroed"]
+    assert not activity_window(row, "entity:time:sin")["zeroed"]
+
+
+@pytest.mark.parametrize(("quality", "cleared", "empty"), [
+    ("complete", False, True), ("complete", True, False), ("unknown", False, False),
+    ("interrupted", False, True), ("interrupted", True, False), (None, False, False),
+])
+def test_only_confirmed_empty_intervals_can_be_hidden(quality, cleared, empty):
+    from app.detection.activity import activity_window
+
+    row = {"index": 1, "start_utc": None, "end_utc": None, "kind": "skipped",
+           "error_message": None, "reason": "empty_window_excluded", "quality": quality,
+           "membership_count": "0", "cleared": cleared}
+    result = activity_window(row, "bytes")
+    assert result["empty_window"] is empty
+    if quality == "interrupted" and not cleared:
+        assert "прервана" in result["reason"] and result["actual"] is None
+        assert not activity_window({**row, "reason": "feature_quality:bytes"}, "bytes")["empty_window"]
+        assert activity_window({**row, "reason": "coverage:interrupted"}, "bytes")["empty_window"]
+        row["membership_count"] = "1"
+        assert not activity_window(row, "bytes")["empty_window"]
+        assert not activity_window({**row, "reason": "coverage:interrupted"}, "bytes")["empty_window"]

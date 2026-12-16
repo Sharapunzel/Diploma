@@ -157,6 +157,7 @@ class DetectorActivityFeature(BaseModel):
 
 
 class DetectorActivityWindow(DetectorHistorySpan):
+    original: str | None = None
     index: int
     kind: Literal["evaluated", "skipped", "unavailable"]
     actual: str | None
@@ -320,6 +321,7 @@ class DetectorSummary(BaseModel):
     aggregate_semantic_basis: str
     aggregate_execution_mode: str
     aggregate_paused: bool
+    aggregate_started: bool
     source_id: UUID
     source_name: str
     created_at: UtcDateTime

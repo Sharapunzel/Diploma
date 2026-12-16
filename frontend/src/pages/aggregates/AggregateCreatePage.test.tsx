@@ -205,11 +205,11 @@ it("exposes an enabled explicit retry after an unknown create result without cha
   releaseValidation();
   await diagnostics.findByText("Правило и расписание проверены сервером.");
   expect(
-    diagnostics.getAllByRole("list", { name: "Ресурсы расчёта" }),
-  ).toHaveLength(1);
-  expect(diagnostics.getByRole("listitem").textContent).toBe(
-    "Записей в окне: 11",
-  );
+    diagnostics.queryByRole("list", { name: "Ресурсы расчёта" }),
+  ).toBeNull();
+  expect(
+    diagnostics.getByRole("button", { name: "Следующее окно" }),
+  ).toBeTruthy();
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     await act(async () => {
@@ -225,20 +225,16 @@ it("exposes an enabled explicit retry after an unknown create result without cha
   }
   await diagnostics.findByRole("region", { name: "Предварительный результат" });
   expect(
-    diagnostics.getAllByRole("list", { name: "Ресурсы расчёта" }),
-  ).toHaveLength(1);
-  expect(diagnostics.getByRole("listitem").textContent).toBe(
-    "Записей в окне: 22",
-  );
+    diagnostics.queryByRole("list", { name: "Ресурсы расчёта" }),
+  ).toBeNull();
+  expect(diagnostics.getByText(/Отобрано событий/)).toBeTruthy();
   const zone = process.getByLabelText("Пояс отображения", { exact: true });
   fireEvent.change(zone, { target: { value: "Missing/Zone" } });
   expect((ruleBlock as HTMLFieldSetElement).disabled).toBe(true);
   expect((diagnosticsBlock as HTMLFieldSetElement).disabled).toBe(true);
   fireEvent.change(zone, { target: { value: "UTC" } });
   expect((diagnosticsBlock as HTMLFieldSetElement).disabled).toBe(false);
-  expect(diagnostics.getByRole("listitem").textContent).toBe(
-    "Записей в окне: 22",
-  );
+  expect(diagnostics.getByText(/Отобрано событий/)).toBeTruthy();
   expect(
     request.mock.calls.filter(([path]) => path === "/aggregates/previews"),
   ).toHaveLength(1);

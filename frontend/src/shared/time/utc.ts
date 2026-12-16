@@ -16,6 +16,16 @@ export function utcSortKey(value: string): string | null {
   return `${match[1]}.${(match[2] ?? "").padEnd(6, "0")}`;
 }
 
+const localDateTime = new Intl.DateTimeFormat("ru-RU", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
 export function localTime(
   value: string | null,
   includeFraction = false,
@@ -23,7 +33,7 @@ export function localTime(
   if (!value) return "Нет данных";
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return value;
-  const local = date.toLocaleString("ru-RU", { hourCycle: "h23" });
+  const local = localDateTime.format(date);
   const fraction = includeFraction && utcPattern.exec(value)?.[2];
   return fraction ? `${local}.${fraction}` : local;
 }

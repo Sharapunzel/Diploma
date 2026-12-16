@@ -7,8 +7,12 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { DetectorCard, EntityStatus } from "../../app/api/detectors";
-import type { DraftStore } from "../../features/detectors/Workspace";
+import type {
+  DetectorWorkspace,
+  DraftStore,
+} from "../../features/detectors/Workspace";
 import {
+  EntityCardPanel,
   EntityHistoryPanel,
   EntityModelDiagnostics,
   EntityNormsPanel,
@@ -306,4 +310,41 @@ it("shows exact prepared coordinates, actual RCF input, evaluation metrics and s
   expect(diagnostics.getByText("Пропущена без оценки")).toBeTruthy();
   expect(diagnostics.getByText("Счёт RCF: Нет оценки")).toBeTruthy();
   expect(diagnostics.getByText(/В личной истории есть разрыв/)).toBeTruthy();
+});
+
+it("distinguishes numeric and text identities while leaving copied paths intact in personal norms", async () => {
+  const workspace = {
+    entities: async () => ({
+      limit: 20,
+      total: 3,
+      offset: 0,
+      items: [
+        {
+          ...entity,
+          entity_key: "number:1",
+          value_type: "number",
+          value_json: "1",
+        },
+        { ...entity, entity_key: "string:1", value_json: '"1"' },
+        {
+          ...entity,
+          entity_key: "string:path",
+          value_json: JSON.stringify("C:\\Logs\\rare"),
+        },
+      ],
+    }),
+  } as unknown as DetectorWorkspace;
+  render(
+    <EntityCardPanel
+      card={{ id: "detector", history_k: 3 } as DetectorCard}
+      workspace={workspace}
+      zone="UTC"
+      refreshVersion={0}
+    />,
+  );
+  expect(await screen.findByRole("button", { name: "1 (число)" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "1 (строка)" })).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: "C:\\Logs\\rare" }).textContent,
+  ).toBe("C:\\Logs\\rare");
 });

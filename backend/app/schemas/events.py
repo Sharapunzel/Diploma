@@ -40,6 +40,7 @@ class EventSearchRequest(StrictRequest):
             }
         },
     )
+    finding_id: UUID | None = None
     filters: list[EventFilter] = Field(default_factory=list, max_length=20)
     timestamp_from: datetime | None = None
     timestamp_to: datetime | None = None
@@ -87,6 +88,7 @@ class EventSearchItemBase(StrictRequest):
 
 
 class KafkaEventSearchItem(EventSearchItemBase):
+    participation: Literal["participant", "filtered", "late", "unconfirmed"] | None = Field(default=None, exclude_if=lambda value: value is None)
     source_type: Literal["kafka"]
     normalization_status: Literal["complete", "partial"]
 
@@ -101,6 +103,7 @@ EventSearchItem = Annotated[
 
 
 class EventSearchResponse(StrictRequest):
+    history_deleted: bool = Field(default=False, exclude_if=lambda value: not value)
     model_config = ConfigDict(
         extra="forbid",
         json_schema_extra={

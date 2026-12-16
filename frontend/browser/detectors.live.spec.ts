@@ -137,7 +137,12 @@ async function create(
     await page.getByText("Ускоренный прогрев", { exact: true }).click();
     await page.getByLabel("Шаг прогрева, секунды", { exact: true }).fill("1");
   }
-  await page.getByText("Дополнительные настройки RCF", { exact: true }).click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Дополнительные настройки RCF",
+      exact: true,
+    }),
+  ).toBeVisible();
   await page.getByLabel("Число деревьев", { exact: true }).fill("20");
   await page.getByLabel("Размер выборки", { exact: true }).fill(sample);
   await page.getByLabel("Порог начала оценки", { exact: true }).fill(sample);
@@ -514,7 +519,17 @@ test("insufficient history stays failed until a new explicit start", async ({
     },
   });
   expect(aggregate.ok()).toBeTruthy();
-  const aid = (await aggregate.json()).id;
+  const { id: aid, started } = await aggregate.json();
+  expect(started).toBe(false);
+  const start = await page.request.post(`/api/v1/aggregates/${aid}/start`, {
+    headers: { ...headers, "Idempotency-Key": crypto.randomUUID() },
+    data: {},
+  });
+  expect(start.status()).toBe(200);
+  expect(await start.json()).toMatchObject({
+    aggregate_id: aid,
+    action: "start",
+  });
   const detector = await create(
     page,
     "Ожидание ручного повтора",
@@ -608,7 +623,7 @@ test("real aggregate pause catches up and cleanup protects every detector then p
     await dialog.getByRole("button", { name: "Пауза", exact: true }).click();
     await expect.poll(async () => (await aggregateCard()).paused).toBe(true);
     await expect(
-      page.getByRole("button", { name: "Продолжить", exact: true }),
+      page.getByRole("button", { name: "Возобновить", exact: true }),
     ).toBeEnabled();
   }
   async function stopDetector(identity: string) {
@@ -666,7 +681,7 @@ test("real aggregate pause catches up and cleanup protects every detector then p
     const pauseObservedAt = Date.now();
     await page.reload();
     await expect(
-      page.getByRole("button", { name: "Продолжить", exact: true }),
+      page.getByRole("button", { name: "Возобновить", exact: true }),
     ).toBeVisible();
     // Exercise a real pause across several fixed close deadlines; readiness
     // below is still proved by canonical worker results, never by this clock.
@@ -679,7 +694,9 @@ test("real aggregate pause catches up and cleanup protects every detector then p
     expect(reloadedPause.next_close_not_before_at).toBe(
       paused.next_close_not_before_at,
     );
-    await page.getByRole("button", { name: "Продолжить", exact: true }).click();
+    await page
+      .getByRole("button", { name: "Возобновить", exact: true })
+      .click();
     await expect.poll(async () => (await aggregateCard()).paused).toBe(false);
     await expect
       .poll(async () => (await aggregateCard()).next_index, { timeout: 30_000 })
@@ -904,7 +921,7 @@ test("real aggregate pause catches up and cleanup protects every detector then p
     expect((await cleared.json()).code).toBe("aggregate_point_cleared");
     await page.reload();
     await expect(
-      page.getByRole("button", { name: "Продолжить", exact: true }),
+      page.getByRole("button", { name: "Возобновить", exact: true }),
     ).toBeVisible();
     expect((await points()).total).toBe(after.total);
     expect(
@@ -920,7 +937,9 @@ test("real aggregate pause catches up and cleanup protects every detector then p
       expect(value.last_evaluated).toEqual(model.last_evaluated);
     }
     const afterCleanup = await aggregateCard();
-    await page.getByRole("button", { name: "Продолжить", exact: true }).click();
+    await page
+      .getByRole("button", { name: "Возобновить", exact: true })
+      .click();
     await expect.poll(async () => (await aggregateCard()).paused).toBe(false);
     await expect
       .poll(async () => (await aggregateCard()).next_index, { timeout: 30_000 })

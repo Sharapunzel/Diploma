@@ -75,7 +75,7 @@ class AggregateAttemptService:
 
     def matches(self, aggregate, schedule, attempt, budget):
         allowed = (aggregate.state == "active" and aggregate.execution_mode == "current"
-            and not schedule.paused and schedule.active_cleanup_id is None
+            and schedule.started and not schedule.paused and schedule.active_cleanup_id is None
             and schedule.execution_generation == attempt.execution_generation
             and (attempt.origin != "online" or schedule.next_index == attempt.window_index))
         compatible = (attempt.hard_budget_seconds == execution_policy(schedule.duration_seconds)["hard_budget_seconds"]

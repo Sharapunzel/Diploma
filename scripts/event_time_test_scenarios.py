@@ -146,6 +146,8 @@ def aggregate_event_time_smoke(compose, env, production, command, lifecycle):
                 card = request("POST", "aggregates", body | {"name": "Runtime " + str(index), "rule_hash": checked["rule_hash"]},
                     status=201, key=str(uuid4()))
                 assert card["semantic_basis"] == "event_time"
+                assert not card["started"]
+                request("POST", f"aggregates/{card['id']}/start", {}, key=str(uuid4()))
                 ids.append(card["id"])
 
             entity_body = {"source_id": seeded["entity_source"], "kind": "entity",
@@ -159,6 +161,7 @@ def aggregate_event_time_smoke(compose, env, production, command, lifecycle):
             entity_card = request("POST", "aggregates", entity_body | {
                 "name": "Runtime grouped", "rule_hash": validated["rule_hash"]},
                 status=201, key=str(uuid4()))
+            request("POST", f"aggregates/{entity_card['id']}/start", {}, key=str(uuid4()))
             assert entity_card["kind"] == "entity" and entity_card["entity_field"] == "user.name"
 
             def wait(predicate, seconds=45, pump=True):

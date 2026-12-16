@@ -64,7 +64,7 @@ it("edits filter drafts locally, retains failed drafts, applies at offset zero a
     const page = within(container);
     const toolbar = page
       .getByText("Создать детектор")
-      .closest("a")!.parentElement!;
+      .closest("button")!.parentElement!;
     const filters = within(toolbar).getByRole("button", { name: "Фильтры" });
     const list = within(page.getByLabelText("Список детекторов"));
     async function openFilters() {

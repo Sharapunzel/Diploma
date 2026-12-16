@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -6,7 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Button, Checkbox, Select, Spin, Tooltip } from "antd";
+import { Button, Checkbox, Select, Spin } from "antd";
 import type {
   DetectorActivityPeriod,
   DetectorActivityWindow,
@@ -20,6 +21,9 @@ import {
   measurement,
   percent,
 } from "../../shared/format/measurement";
+import { entityLabel as formatEntity } from "../../shared/format/entityValue";
+import { useDebouncedSearch } from "../../shared/hooks/useDebouncedSearch";
+import { useRead } from "../../shared/hooks/useRead";
 import { FieldHelp } from "../../shared/ui/FieldHelp";
 import { displayTime } from "../aggregates/time";
 import {
@@ -38,7 +42,10 @@ const expectedNames = {
   aws_rcf: "Ожидание модели RCF",
   preceding_median: "Медиана предыдущих значений",
 };
-export type ActivityFocus = { id: string; at: string };
+type ActivityFocus = {
+  id: string;
+  onFocused?: () => void;
+};
 type ActivitySelection = (findingId: string) => void;
 
 function windowLabel(window: DetectorActivityWindow) {
@@ -49,6 +56,21 @@ function windowLabel(window: DetectorActivityWindow) {
       : window.kind === "unavailable"
         ? "Значение недоступно"
         : "Обычное окно";
+}
+
+function sourceValue(window: DetectorActivityWindow) {
+  return window.zeroed
+    ? "подставлен 0"
+    : exactMeasurement(window.original ?? null);
+}
+
+function valueDescription(window: DetectorActivityWindow) {
+  const value = exactMeasurement(window.actual);
+  if (window.original != null)
+    return `Исходный признак · ${sourceValue(window)} · Координата модели · ${value}`;
+  return window.zeroed
+    ? `Исходный признак · подставлен 0 · Фактическое · ${value}`
+    : value;
 }
 
 function WindowDetail({
@@ -69,11 +91,16 @@ function WindowDetail({
       </span>
       {window.kind !== "skipped" && (
         <dl>
-          <dt>Фактическое</dt>
-          <dd>
-            {exactMeasurement(window.actual)}
-            {window.zeroed && " · подставлен 0"}
-          </dd>
+          {(window.original != null || window.zeroed) && (
+            <>
+              <dt>Исходный признак</dt>
+              <dd>{sourceValue(window)}</dd>
+            </>
+          )}
+          <dt>
+            {window.original == null ? "Фактическое" : "Координата модели"}
+          </dt>
+          <dd>{exactMeasurement(window.actual)}</dd>
           <dt>Ожидаемое</dt>
           <dd>
             {exactMeasurement(window.expected)}
@@ -89,14 +116,168 @@ function WindowDetail({
           </dd>
         </dl>
       )}
-      {window.empty_window && <span>В снимке окна нет событий.</span>}
+      {window.empty_window && !window.reason && (
+        <span>В снимке окна нет событий.</span>
+      )}
       {window.reason && <span>{window.reason}</span>}
       {canJump && <small>Нажмите метку, чтобы перейти к строке находки.</small>}
     </div>
   );
 }
 
-function Plot({
+function ChartCursor({
+  windows,
+  x,
+  time,
+  zone,
+  focus,
+  onFindingSelect,
+}: {
+  windows: DetectorActivityWindow[];
+  x: (window: DetectorActivityWindow) => number;
+  time: Intl.DateTimeFormat;
+  zone: string;
+  focus?: ActivityFocus;
+  onFindingSelect?: ActivitySelection;
+}) {
+  const [cursor, setCursor] = useState<number>();
+  const [visible, setVisible] = useState(false);
+  const position = Math.min(cursor ?? windows.length - 1, windows.length - 1);
+  const current = windows[position];
+  const left = (100 * x(current)) / WIDTH;
+  const marks = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!focus?.onFocused) return;
+    const target = Array.from(
+      marks.current?.querySelectorAll<HTMLElement>("[data-finding-id]") ?? [],
+    ).find((mark) => mark.dataset.findingId === focus.id);
+    target?.scrollIntoView?.({ block: "center", inline: "nearest" });
+    target?.focus({ preventScroll: true });
+    focus.onFocused();
+  }, [focus]);
+
+  const anomalies = useMemo(
+    () =>
+      windows.flatMap((item, index) => {
+        if (!item.anomalous) return [];
+        const jump = item.finding_id && onFindingSelect;
+        const show = () => {
+          setCursor(index);
+          setVisible(true);
+        };
+        const props = {
+          className: styles.marker,
+          "data-window-mark": "",
+          "data-anomaly": true,
+          "data-finding-id": item.finding_id ?? undefined,
+          "data-highlighted":
+            (focus && focus.id === item.finding_id) || undefined,
+          style: {
+            left: `clamp(7px, ${(100 * x(item)) / WIDTH}%, 100% - 7px)`,
+          },
+          "aria-label": `${windowLabel(item)} · ${time.format(new Date(item.start_utc))}${jump ? " · К строке таблицы" : ""}`,
+          onFocus: show,
+          onPointerEnter: show,
+          tabIndex: -1,
+        };
+        return jump ? (
+          <button
+            type="button"
+            key={item.index}
+            {...props}
+            onClick={() => jump(item.finding_id!)}
+          />
+        ) : (
+          <span role="img" key={item.index} {...props} />
+        );
+      }),
+    [windows, x, focus, onFindingSelect, time],
+  );
+
+  return (
+    <div
+      ref={marks}
+      className={styles.windows}
+      role="group"
+      aria-label="Окна на графике"
+      onBlur={() => setVisible(false)}
+      onPointerLeave={() => setVisible(false)}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") setVisible(false);
+      }}
+    >
+      <div
+        role="slider"
+        tabIndex={0}
+        aria-label="Окно графика"
+        className={styles.cursor}
+        aria-valuemin={1}
+        aria-valuemax={windows.length}
+        aria-valuenow={position + 1}
+        aria-valuetext={`${windowLabel(current)} · ${time.format(new Date(current.start_utc))} · ${valueDescription(current)} ${current.reason ?? ""}`}
+        onFocus={() => setVisible(true)}
+        onPointerMove={(event) => {
+          const rect = event.currentTarget.getBoundingClientRect();
+          const target = (WIDTH * (event.clientX - rect.left)) / rect.width;
+          let low = 0,
+            high = windows.length - 1;
+          while (low < high) {
+            const mid = (low + high) >>> 1;
+            if (x(windows[mid]) < target) low = mid + 1;
+            else high = mid;
+          }
+          setCursor(
+            low > 0 && target - x(windows[low - 1]) < x(windows[low]) - target
+              ? low - 1
+              : low,
+          );
+          setVisible(true);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && current.finding_id && onFindingSelect) {
+            onFindingSelect(current.finding_id);
+            return;
+          }
+          const keys: Record<string, number> = {
+            ArrowLeft: position - 1,
+            ArrowRight: position + 1,
+            Home: 0,
+            End: windows.length - 1,
+          };
+          if (keys[event.key] === undefined) return;
+          event.preventDefault();
+          setCursor(Math.max(0, Math.min(windows.length - 1, keys[event.key])));
+          setVisible(true);
+        }}
+      />
+      {anomalies}
+      {visible && (
+        <>
+          <span
+            aria-hidden="true"
+            className={styles.guide}
+            style={{ left: left + "%" }}
+          />
+          <div
+            role="tooltip"
+            className={styles.bubble}
+            style={
+              left < 50 ? { left: left + "%" } : { right: 100 - left + "%" }
+            }
+          >
+            <WindowDetail
+              window={current}
+              zone={zone}
+              canJump={!!current.finding_id && !!onFindingSelect}
+            />
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+const Plot = memo(function Plot({
   timeline,
   period,
   zone,
@@ -110,31 +291,8 @@ function Plot({
   onFindingSelect?: ActivitySelection;
 }) {
   const windows = timeline.items;
-  const [focusedWindow, setFocusedWindow] = useState<number>();
-  const focusedIndex = windows.findIndex(
-    (window) => window.index === focusedWindow,
-  );
-  const focused = focusedIndex < 0 ? windows.length - 1 : focusedIndex;
-  const marks = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!focus) return;
-    const target = Array.from(
-      marks.current?.querySelectorAll<HTMLElement>("[data-finding-id]") ?? [],
-    ).find((mark) => mark.dataset.findingId === focus.id);
-    target?.scrollIntoView?.({ block: "center", inline: "nearest" });
-    target?.focus({ preventScroll: true });
-  }, [focus]);
-  const first = Math.max(
-    timeline.bounds.get(timeline.first.index)!.start,
-    Date.parse(period.timestamp_from),
-  );
-  const last = timeline.last!;
-  const right = timeline.bounds.get(last.index)!.end;
-  const end =
-    right -
-    (last.kind === "skipped"
-      ? Math.max(0, Date.parse(last.end_utc) - Date.parse(period.timestamp_to))
-      : 0);
+  const first = Date.parse(period.timestamp_from);
+  const end = Date.parse(period.timestamp_to);
   const span = Math.max(1, end - first);
   const x = (window: DetectorActivityWindow) => {
     const bounds = timeline.bounds.get(window.index)!;
@@ -230,78 +388,14 @@ function Plot({
               </g>
             ))}
           </svg>
-          <div
-            className={styles.windows}
-            ref={marks}
-            role="group"
-            aria-label="Окна на графике"
-            onKeyDown={(event) => {
-              const keys: Record<string, number> = {
-                ArrowLeft: focused - 1,
-                ArrowRight: focused + 1,
-                Home: 0,
-                End: windows.length - 1,
-              };
-              const index = keys[event.key];
-              if (index === undefined) return;
-              event.preventDefault();
-              const targets =
-                event.currentTarget.querySelectorAll<HTMLElement>(
-                  "[data-window-mark]",
-                );
-              targets[
-                Math.min(windows.length - 1, Math.max(0, index))
-              ]?.focus();
-            }}
-          >
-            {windows.map((window, index) => {
-              const jump = window.finding_id && onFindingSelect;
-              const props = {
-                className: styles.marker,
-                "data-window-mark": "",
-                "data-kind": window.kind,
-                "data-anomaly": window.anomalous || undefined,
-                "data-zeroed": window.zeroed || undefined,
-                "data-finding-id": window.finding_id ?? undefined,
-                "data-highlighted":
-                  (focus && focus.id === window.finding_id) || undefined,
-                style: { left: `${(100 * x(window)) / WIDTH}%` },
-                "aria-label": `${windowLabel(window)} · ${time.format(new Date(window.start_utc))}${window.zeroed ? " · подставлен 0" : ""}${jump ? " · К строке таблицы" : ""}`,
-                onFocus: () => setFocusedWindow(window.index),
-                tabIndex: focused === index ? 0 : -1,
-              };
-              return (
-                <Tooltip
-                  key={window.index}
-                  title={
-                    <WindowDetail
-                      window={window}
-                      zone={zone}
-                      canJump={Boolean(jump)}
-                    />
-                  }
-                  trigger={["hover", "focus"]}
-                  color="var(--color-surface-solid)"
-                  styles={{
-                    body: {
-                      color: "var(--color-text)",
-                      border: "1px solid var(--color-border)",
-                    },
-                  }}
-                >
-                  {jump ? (
-                    <button
-                      type="button"
-                      {...props}
-                      onClick={() => jump(window.finding_id!)}
-                    />
-                  ) : (
-                    <span role="img" {...props} />
-                  )}
-                </Tooltip>
-              );
-            })}
-          </div>
+          <ChartCursor
+            windows={windows}
+            x={x}
+            time={time}
+            zone={zone}
+            focus={focus}
+            onFindingSelect={onFindingSelect}
+          />
           <div className={styles.time} aria-hidden="true">
             {[0, 0.5, 1].map((fraction) => (
               <span key={fraction}>
@@ -321,7 +415,6 @@ function Plot({
         <span data-line="expected">Ожидаемое</span>
         <span data-line="confidence">Уверенность оценки</span>
         <span data-line="anomaly">Аномалия</span>
-        <span data-line="gap">Пропуск или недоступное значение</span>
         <FieldHelp
           name="Чтение графика"
           text="В обычном окне ожидаемое совпадает с фактическим. Метка аномалии отражает решение модели по всем признакам и открывает сохранённую находку при наличии доступа. Наведите указатель на окно или воспользуйтесь стрелками влево и вправо, чтобы увидеть значения и причины пропуска."
@@ -329,9 +422,20 @@ function Plot({
       </figcaption>
     </figure>
   );
-}
+});
+
+export type ChartChoice = {
+  detectorId: string;
+  entityKey?: string;
+  entityLabel?: string;
+  feature?: string;
+  hideEmpty?: boolean;
+};
 
 export function DetectorWorkChart({
+  choice,
+  onChoice,
+  entity,
   detectorId,
   period,
   periodKey = `${period.timestamp_from}:${period.timestamp_to}`,
@@ -341,47 +445,133 @@ export function DetectorWorkChart({
   onDisplayedPeriodChange,
   onFindingSelect,
 }: {
+  choice?: ChartChoice;
+  onChoice?: (choice: ChartChoice) => void;
   detectorId: string;
+  entity?: boolean;
   period: DetectorActivityPeriod;
   periodKey?: string | number;
   zone: string;
   hideEmptyByDefault: boolean;
   focus?: ActivityFocus;
   onDisplayedPeriodChange?: (period: DetectorActivityPeriod) => void;
-  onFindingSelect?: (findingId: string, period: DetectorActivityPeriod) => void;
+  onFindingSelect?: (
+    findingId: string,
+    period: DetectorActivityPeriod,
+    feature: string,
+    entityKey?: string,
+  ) => void;
 }) {
-  const [visibility, setVisibility] = useState<{
-    detectorId: string;
-    hideEmpty: boolean;
-  }>();
-  const [selection, setSelection] = useState<{
-    detectorId: string;
-    feature: string;
-  }>();
-  const hideEmpty =
-    visibility?.detectorId === detectorId
-      ? visibility.hideEmpty
-      : hideEmptyByDefault;
+  const { api } = useStores();
+  const client = useMemo(() => new DetectorsApi(api), [api]);
+  const [search, setSearch] = useState("");
+  const [offset, setOffset] = useState(0);
+  const query = useDebouncedSearch(search);
+  const [localChoice, setLocalChoice] = useState<ChartChoice>();
+  const fetchEntities = useCallback(
+    (signal: AbortSignal) =>
+      client.entities(detectorId, { search: query, limit: 50, offset }, signal),
+    [client, detectorId, query, offset],
+  );
+  const entities = useRead(entity && query === search ? fetchEntities : null);
+  // Findings owns the selection during navigation. The standalone detector
+  // card uses the same state locally, without a second manual override.
+  const current = onChoice ? choice : localChoice;
+  const restored = current?.detectorId === detectorId ? current : undefined;
+  const entityKey = entity ? restored?.entityKey : undefined;
+  const option = entities.data?.items.find(
+    (item) => item.entity_key === entityKey,
+  );
+  const entityLabel =
+    restored?.entityLabel ??
+    (option && formatEntity(option.value_json, option.value_type));
+  const hideEmpty = restored?.hideEmpty ?? hideEmptyByDefault;
+  const feature = restored?.feature;
+  const save = (change: Partial<ChartChoice>) =>
+    (onChoice ?? setLocalChoice)({
+      detectorId,
+      entityKey,
+      entityLabel,
+      feature,
+      hideEmpty,
+      ...change,
+    });
   return (
-    <WorkChart
-      key={`${detectorId}:${periodKey}`}
-      detectorId={detectorId}
-      period={period}
-      feature={selection?.detectorId === detectorId ? selection.feature : null}
-      onFeatureChange={(feature) => setSelection({ detectorId, feature })}
-      zone={zone}
-      hideEmpty={hideEmpty}
-      onHideEmptyChange={(hideEmpty) =>
-        setVisibility({ detectorId, hideEmpty })
-      }
-      focus={focus}
-      onDisplayedPeriodChange={onDisplayedPeriodChange}
-      onFindingSelect={onFindingSelect}
-    />
+    <>
+      {entity && (
+        <div className={styles.toolbar}>
+          <span>Сущность</span>
+          <Select
+            showSearch
+            filterOption={false}
+            aria-label="Сущность на графике"
+            placeholder="Выберите сущность"
+            labelInValue
+            value={
+              entityKey
+                ? {
+                    value: entityKey,
+                    label: entityLabel ?? entityKey,
+                  }
+                : undefined
+            }
+            options={entities.data?.items.map((item) => ({
+              label: formatEntity(item.value_json, item.value_type),
+              value: item.entity_key,
+            }))}
+            loading={search !== query || entities.loading}
+            onSearch={(q) => {
+              setSearch(q);
+              setOffset(0);
+            }}
+            onChange={({ value, label }) => {
+              save({ entityKey: value, entityLabel: String(label) });
+            }}
+          />
+          {(offset > 0 || (entities.data?.total ?? 0) > 50) && (
+            <>
+              <Button disabled={!offset} onClick={() => setOffset(offset - 50)}>
+                Назад
+              </Button>
+              <Button
+                disabled={offset + 50 >= (entities.data?.total ?? 0)}
+                onClick={() => setOffset(offset + 50)}
+              >
+                Далее
+              </Button>
+            </>
+          )}
+          {!!entities.error && (
+            <AppRequestError error={entities.error} onRetry={entities.retry} />
+          )}
+          <span>
+            Ряд показывает координаты модели. Факт в исходных единицах доступен
+            у точки.
+          </span>
+        </div>
+      )}
+      {(!entity || entityKey) && (
+        <WorkChart
+          entityKey={entityKey}
+          key={`${detectorId}:${periodKey}:${entityKey ?? ""}`}
+          detectorId={detectorId}
+          period={period}
+          feature={feature ?? null}
+          onFeatureChange={(feature) => save({ feature })}
+          zone={zone}
+          hideEmpty={hideEmpty}
+          onHideEmptyChange={(hideEmpty) => save({ hideEmpty })}
+          focus={focus}
+          onDisplayedPeriodChange={onDisplayedPeriodChange}
+          onFindingSelect={onFindingSelect}
+        />
+      )}
+    </>
   );
 }
 
 function WorkChart({
+  entityKey,
   detectorId,
   period,
   feature,
@@ -395,6 +585,7 @@ function WorkChart({
 }: {
   detectorId: string;
   period: DetectorActivityPeriod;
+  entityKey?: string;
   feature: string | null;
   onFeatureChange: (feature: string) => void;
   zone: string;
@@ -402,50 +593,88 @@ function WorkChart({
   onHideEmptyChange: (hideEmpty: boolean) => void;
   focus?: ActivityFocus;
   onDisplayedPeriodChange?: (period: DetectorActivityPeriod) => void;
-  onFindingSelect?: (findingId: string, period: DetectorActivityPeriod) => void;
+  onFindingSelect?: (
+    findingId: string,
+    period: DetectorActivityPeriod,
+    feature: string,
+    entityKey?: string,
+  ) => void;
 }) {
   const { api } = useStores();
   const detectors = useMemo(() => new DetectorsApi(api), [api]);
-  const [pageState, setPageState] = useState<{
-    focus?: ActivityFocus;
-    anchored: boolean;
-    pages: string[];
-    pinnedPeriod?: DetectorActivityPeriod;
-  }>({
-    focus,
-    anchored: !!focus,
-    pages: [],
-  });
-  const { pages, anchored, pinnedPeriod } =
-    pageState.focus === focus ? pageState : { pages: [], anchored: !!focus };
-  const before = pages.at(-1) ?? null;
-  const activeFocus = anchored && !pages.length ? focus : undefined;
-  const focusAt = activeFocus?.at;
   const load = useCallback(
-    (period: DetectorActivityPeriod, signal: AbortSignal) =>
-      detectors.activity(detectorId, period, feature, before, signal, focusAt),
-    [detectors, detectorId, feature, before, focusAt],
+    async (period: DetectorActivityPeriod, signal: AbortSignal) => {
+      const first = await detectors.activity(
+        detectorId,
+        period,
+        feature,
+        null,
+        signal,
+        undefined,
+        entityKey,
+      );
+      const pages = [first.items];
+      let before = first.next_before;
+      while (before !== null) {
+        signal.throwIfAborted();
+        const page = await detectors.activity(
+          detectorId,
+          period,
+          first.feature,
+          before,
+          signal,
+          undefined,
+          entityKey,
+        );
+        if (
+          (page.next_before !== null &&
+            BigInt(page.next_before) >= BigInt(before)) ||
+          page.items.some((item) => BigInt(item.index) >= BigInt(before!))
+        )
+          throw new Error("Нарушена последовательность окон детектора.");
+        pages.push(page.items);
+        before = page.next_before;
+      }
+      return { ...first, items: pages.reverse().flat(), next_before: null };
+    },
+    [detectors, detectorId, feature, entityKey],
   );
-  const response = useActivityRead(load, pinnedPeriod ?? period);
+  const response = useActivityRead(load, period);
   const { displayed } = response;
   const displayedPeriod = displayed?.period;
   useLayoutEffect(() => {
     if (displayedPeriod) onDisplayedPeriodChange?.(displayedPeriod);
   }, [displayedPeriod, onDisplayedPeriodChange]);
-  const setPages = (pages: string[], keepAnchor = anchored) => {
-    setPageState({
-      focus,
-      pages,
-      anchored: keepAnchor,
-      pinnedPeriod: pages.length ? displayedPeriod : undefined,
-    });
-  };
   const data = displayed?.data;
-  const timeline =
-    data && activityTimeline(data.items, hideEmpty, activeFocus?.id);
+  const timeline = useMemo(
+    () => data && activityTimeline(data.items, hideEmpty, focus?.id),
+    [data, hideEmpty, focus?.id],
+  );
+  const selectRef = useRef(onFindingSelect);
+  useLayoutEffect(() => {
+    selectRef.current = onFindingSelect;
+  }, [onFindingSelect]);
+  const selectFinding = useCallback(
+    (id: string) => {
+      if (data && displayedPeriod)
+        selectRef.current?.(id, displayedPeriod, data.feature, entityKey);
+    },
+    [data, displayedPeriod, entityKey],
+  );
   const initialLoading = response.loading && !displayed;
+  const chart = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    function resetHeight() {
+      chart.current?.style.removeProperty("min-height");
+    }
+    window.addEventListener("resize", resetHeight);
+    return () => window.removeEventListener("resize", resetHeight);
+  }, []);
   return (
-    <div className={styles.chart} aria-busy={initialLoading}>
+    <div ref={chart} className={styles.chart} aria-busy={initialLoading}>
+      {response.loading && displayed && (
+        <span role="status">Обновляем период. Показаны предыдущие оценки.</span>
+      )}
       {initialLoading && <Spin aria-label="Загрузка оценок детектора" />}
       {response.error !== undefined && (
         <AppRequestError
@@ -456,6 +685,7 @@ function WorkChart({
       {data && displayedPeriod && (
         <>
           <div className={styles.toolbar}>
+            <span>Признак</span>
             <Select
               aria-label="Признак на графике"
               value={data.feature}
@@ -464,8 +694,10 @@ function WorkChart({
                 label: featureCaption(name, index),
               }))}
               onChange={(key: string) => {
+                if (chart.current)
+                  chart.current.style.minHeight =
+                    chart.current.offsetHeight + "px";
                 onFeatureChange(key);
-                setPages([]);
               }}
             />
             <Checkbox
@@ -476,47 +708,23 @@ function WorkChart({
             </Checkbox>
             <FieldHelp
               name="Скрыть пустые окна"
-              text="Скрывает значения и метки окон с подтверждённым нулём событий до общего фильтра. На временной шкале остаются разрывы."
+              text="Скрывает значения и метки окон без событий или без точки выбранной сущности в рассчитанном окне, в том числе при остановке источника. Линия соединяет значения через пустые окна. Время сохраняется, на ошибках и недоступных участках остаётся разрыв."
             />
             <span>Время событий · {zone}</span>
           </div>
           {timeline && timeline.items.length > 0 ? (
             <Plot
-              key={`${data.feature}:${before ?? ""}:${hideEmpty}`}
+              key={data.feature}
               timeline={timeline}
               period={displayedPeriod}
               zone={zone}
-              focus={activeFocus}
-              onFindingSelect={
-                onFindingSelect &&
-                ((findingId) => onFindingSelect(findingId, displayedPeriod))
-              }
+              focus={focus}
+              onFindingSelect={onFindingSelect && selectFinding}
             />
           ) : data.items.length ? (
-            <p>На этой странице все сохранённые окна пустые.</p>
+            <p>В выбранном периоде все сохранённые окна пустые.</p>
           ) : (
             <p>За выбранный период сохранённых оценок и пропусков нет.</p>
-          )}
-          {(anchored || pages.length > 0 || data.next_before) && (
-            <div className={styles.toolbar}>
-              <Button
-                disabled={!pages.length && !anchored}
-                onClick={() =>
-                  setPages(pages.slice(0, -1), pages.length > 0 && anchored)
-                }
-              >
-                Более новые окна
-              </Button>
-              <Button
-                disabled={data.next_before === null}
-                onClick={() => {
-                  if (data.next_before !== null)
-                    setPages([...pages, data.next_before]);
-                }}
-              >
-                Более ранние окна
-              </Button>
-            </div>
           )}
         </>
       )}

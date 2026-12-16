@@ -84,9 +84,9 @@ def seed_migration_settings(engine, *, enabled=None, **choices):
     now = datetime.now(UTC).replace(microsecond=0)
     checkpoint = {"model_fixture": "unchanged", "exact": 2**60 + 1}
     metadata = MetaData()
-    metadata.reflect(engine, schema="logs", only=["detectors", "detector_commands"])
+    metadata.reflect(engine, schema="logs", only=["aggregate_schedules", "detectors", "detector_commands"])
     with engine.begin() as connection:
-        connection.execute(AggregateSchedule.__table__.insert(), {
+        connection.execute(metadata.tables["logs.aggregate_schedules"].insert(), {
             "id": schedule, "source_identity": source, "anchor_utc": now, "duration_seconds": 10,
             "next_index": 10, "semantic_basis": "event_time", "bootstrap_at": now,
             "online_start_index": 0,
@@ -191,6 +191,33 @@ def test_partial_downgrade_refuses_without_losing_saved_settings(legacy_database
     assert refused.returncode != 0 and f"downgrade would discard {reason}" in refused.stderr
     assert snapshot() == before
     migrate("check")
+
+
+def test_history_tail_migration_preserves_archive_and_rejects_lossy_downgrade(legacy_database):
+    engine, _, migrate = legacy_database
+    migrate("upgrade", "0053_aggregate_start")
+    _, identity, _ = seed_migration_settings(engine)
+
+    def save(index, kind, reason):
+        with engine.begin() as connection:
+            connection.execute(DetectorOutcome.__table__.insert(), {"id": uuid4(), "detector_id": identity,
+                "working_point_id": None, "window_index": index, "revision": index, "kind": kind,
+                "reason": reason, "data": {"first_index": index}})
+
+    save(1, "skipped", "intentional_archive")
+    migrate("upgrade", "head")
+    migrate("downgrade", "0053_aggregate_start")
+    migrate("upgrade", "head")
+    for kind, reason in (("skipped", "other"), ("skipped", None), ("evaluated", "empty_history_tail")):
+        with pytest.raises(IntegrityError, match="range_outcome_valid"):
+            save(2, kind, reason)
+    save(2, "skipped", "empty_history_tail")
+    rejected = migrate("downgrade", "0053_aggregate_start", check=False)
+    assert rejected.returncode and "confirmed empty detector history ranges exist" in rejected.stderr
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0054_detector_history_tail"
+        assert connection.scalars(select(DetectorOutcome.reason).order_by(DetectorOutcome.window_index)).all() == [
+            "intentional_archive", "empty_history_tail"]
 
 
 def test_cursor_distinguishes_cleared_closure_intentional_skip_and_unknown_gap(database, catalog, aggregate):

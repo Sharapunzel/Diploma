@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
+import pytest
 from event_time_fixtures import delete_aggregate, source_workspaces
 from sqlalchemy import delete, func, select
 from test_event_time_pipeline import context, migrated, turns, write_event
@@ -32,8 +33,89 @@ def create_entity(context, anchor, *, name="Grouped regression"):
         api = build_aggregate_service(session, catalog)
         digest = api.validate(body).rule_hash
         api.preview(body, actor=UUID(int=1))
-        return api.create(CreateAggregateRequest(**body.model_dump(), name=name,
+        card = api.create(CreateAggregateRequest(**body.model_dump(), name=name,
             rule_hash=digest), UUID(int=1), str(uuid4()))
+        api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
+        return api.card(card.id)
+
+
+@pytest.mark.parametrize("kind", ["general", "entity"])
+def test_explicit_start_survives_restart_and_pause(context, kind, monkeypatch):
+    database, catalog, source, _ = context
+    anchor = (datetime.now(UTC) - timedelta(minutes=3)).replace(microsecond=0)
+    actor = UUID(int=1)
+    for i in range(3):
+        write_event(context, (anchor + timedelta(seconds=i * 10 + 1)).isoformat(),
+                    offset=i, ecs={"user": {"name": "alice"}})
+    body = AggregatePreviewRequest(source_id=source, kind=kind,
+        entity_field="user.name" if kind == "entity" else None,
+        aggregate_rule={"features": [{"key": "n", "name": "Count", "op": "count"}]},
+        schedule={"boundary": anchor, "timezone": "UTC", "duration_seconds": 10},
+        window_start_utc=anchor, time_basis="event_time")
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        digest = api.validate(body).rule_hash
+        api.preview(body, actor=actor)
+        card = api.create(CreateAggregateRequest(**body.model_dump(), name="Start",
+            rule_hash=digest), actor, uuid4().hex)
+        assert not card.started and not card.paused and card.id not in api.due()
+        assert api.advance(card.id)["state"] == "not_started"
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        assert card.id not in api.due()
+        assert api.advance(card.id)["state"] == "not_started"
+        assert api.card(card.id).next_index == card.next_index
+        assert api.repository.closure_at(card.schedule_id, 0) is None
+        receipt = api.aggregate_command(card.id, actor, uuid4().hex, "cleanup", 0)
+        original = api.repository.schedule
+        reached = []
+
+        def barrier(identity, lock=False):
+            if lock and not reached:
+                reached.append(identity)
+                with database.session_factory() as other:
+                    concurrent = build_aggregate_service(other, catalog)
+                    assert concurrent.advance(card.id)["state"] == "succeeded"
+            return original(identity, lock)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(api.repository, "schedule", barrier)
+            assert api.advance(card.id)["state"] == "not_started"
+        assert reached == [card.schedule_id]
+        assert api.cleanup_operation(card.id, receipt.cleanup_operation_id).status == "succeeded"
+        from types import SimpleNamespace
+
+        from app.services.implementations.aggregate_attempts import AggregateAttemptService
+        from app.services.implementations.aggregate_execution import execution_allowed
+
+        blocked = api.card(card.id)
+        definition = api.repository.get(card.id)
+        schedule = original(card.schedule_id)
+        assert not execution_allowed(definition, schedule)
+        attempt = SimpleNamespace(hard_budget_seconds=blocked.execution_policy.hard_budget_seconds,
+            execution_generation=schedule.execution_generation, origin="online",
+            window_index=schedule.next_index)
+        assert not AggregateAttemptService(api.repository, api.uow, None).matches(
+            definition, schedule, attempt, None)
+        assert not blocked.started and blocked.current_attempt is None
+        assert blocked.next_index == card.next_index and card.id not in api.due()
+        assert api.repository.closure_at(card.schedule_id, 0) is None
+        key = uuid4().hex
+        receipt = api.aggregate_command(card.id, actor, key, "start")
+        assert api.aggregate_command(card.id, actor, key, "start") == receipt
+        assert card.id in api.due()
+        api.aggregate_command(card.id, actor, uuid4().hex, "pause")
+        assert card.id not in api.due()
+        # A paused schedule may scan for late records, but never publishes a window.
+        api.advance(card.id)
+        assert api.card(card.id).paused and api.card(card.id).next_index == card.next_index
+        assert api.repository.closure_at(card.schedule_id, 0) is None
+        api.aggregate_command(card.id, actor, uuid4().hex, "unpause")
+    turns(context, card.id, 24)
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+        closures = [api.repository.closure_at(card.schedule_id, i) for i in range(3)]
+        assert len({point.origin_point_id for point in closures}) == 3
 
 
 def value_key(context, aggregate_id, value):
@@ -196,6 +278,7 @@ def test_incomplete_empty_window_is_an_absent_group_with_quality(context):
             row = next(item for item in api.points(card.id, 10, 0, alice)["items"]
                 if item.window_index == 1)
             assert row.state == "absent" and row.completeness == "unknown"
+            assert row in api.points(card.id, 10, 0, alice, hide_absent=True)["items"]
             assert row.completeness_reason is not None
             assert api.point_at(card.id, 0, alice).event_count == 1
     finally:
@@ -244,4 +327,5 @@ def test_budget_expiry_closes_one_whole_uncomputed_entity_window(context, monkey
         row = next(item for item in api.points(card.id, 10, 0, "selected-key")["items"]
             if item.window_index == 0)
         assert row.state == "uncomputed" and row.point_id is None
+        assert row in api.points(card.id, 10, 0, "selected-key", hide_absent=True)["items"]
         assert row.calculation_reason == "execution_budget_exceeded"

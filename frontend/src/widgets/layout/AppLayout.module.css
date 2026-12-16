@@ -68,6 +68,9 @@
     opacity: 1;
   }
 }
+.pageActions:empty {
+  display: none;
+}
 
 .collapseButton {
   display: flex;

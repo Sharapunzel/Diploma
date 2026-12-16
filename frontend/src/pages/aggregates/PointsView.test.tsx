@@ -225,8 +225,9 @@ it("requests three history rows per server page and keeps exact values in the ta
   const details = await screen.findByRole("region", {
     name: "Подробности выбранной точки",
   });
-  expect(details.textContent).toContain("2026-01-01T00:03:00Z");
-  expect(details.textContent).toContain("2026-01-01T00:04:00Z");
+  expect(details.textContent).toContain("00:03:00");
+  expect(details.textContent).toContain("00:04:00");
+  expect(screen.getByRole("dialog", { name: "Точка d" })).toBeTruthy();
   expect(
     screen.getByRole("img", { name: "График n загруженной страницы" }),
   ).toBeTruthy();
@@ -337,8 +338,18 @@ it("keeps a null historical output explicit without replacing it with a zero-val
     await within(graph).findByRole("cell", { name: "Нет значения" }),
   ).toBeTruthy();
   expect(within(graph).queryByRole("img", { name: /^График n / })).toBeNull();
-  expect(graph.textContent).toContain(historical.start_utc);
-  expect(graph.textContent).toContain(historical.end_utc);
+  expect(
+    graph
+      .querySelector(`time[datetime="${historical.start_utc}"]`)
+      ?.getAttribute("title"),
+  ).toBe(historical.start_utc);
+  expect(graph.textContent).not.toContain(historical.start_utc);
+  expect(
+    graph
+      .querySelector(`time[datetime="${historical.end_utc}"]`)
+      ?.getAttribute("title"),
+  ).toBe(historical.end_utc);
+  expect(graph.textContent).not.toContain(historical.end_utc);
 });
 
 it("labels the half-second tick of a one-second window without repeating a whole-second label", async () => {
@@ -438,29 +449,37 @@ it("shows the returned historical window and clears it when its date or result i
   ).toBeTruthy();
   rerender({ selectionKey: historical.start_utc, historicalPoint: historical });
   await screen.findByRole("img", { name: "График n выбранного окна" });
-  expect(screen.getByLabelText("Границы временной оси").textContent).toContain(
-    historical.start_utc,
-  );
-  expect(screen.getByLabelText("Границы временной оси").textContent).toContain(
-    historical.end_utc,
-  );
+  expect(
+    screen
+      .getByLabelText("Границы временной оси")
+      .querySelector(`time[datetime="${historical.start_utc}"]`),
+  ).toBeTruthy();
+  expect(
+    screen
+      .getByLabelText("Границы временной оси")
+      .querySelector(`time[datetime="${historical.end_utc}"]`),
+  ).toBeTruthy();
   rerender({
     selectionKey: historical.start_utc,
     historicalPoint: historical,
     refresh: 1,
   });
   await screen.findByRole("img", { name: "График n выбранного окна" });
-  expect(screen.getByLabelText("Границы временной оси").textContent).toContain(
-    historical.start_utc,
-  );
+  expect(
+    screen
+      .getByLabelText("Границы временной оси")
+      .querySelector(`time[datetime="${historical.start_utc}"]`),
+  ).toBeTruthy();
   fireEvent.click(screen.getByTitle("2"));
   await screen.findByRole("button", { name: "Выбрать точку d" });
   expect(
     screen.getByRole("img", { name: "График n выбранного окна" }),
   ).toBeTruthy();
-  expect(screen.getByLabelText("Границы временной оси").textContent).toContain(
-    historical.start_utc,
-  );
+  expect(
+    screen
+      .getByLabelText("Границы временной оси")
+      .querySelector(`time[datetime="${historical.start_utc}"]`),
+  ).toBeTruthy();
   rerender({
     selectionKey: "2026-01-01T00:12:00Z",
     historicalPoint: historical,
@@ -486,12 +505,11 @@ it("shows the returned historical window and clears it when its date or result i
   ).toBeTruthy();
   rerender({ selectionKey: next.start_utc, historicalPoint: next });
   await screen.findByRole("img", { name: "График n выбранного окна" });
-  expect(screen.getByLabelText("Границы временной оси").textContent).toContain(
-    next.start_utc,
-  );
+  const axis = screen.getByLabelText("Границы временной оси");
+  expect(axis.querySelector(`time[datetime="${next.start_utc}"]`)).toBeTruthy();
   expect(
-    screen.getByLabelText("Границы временной оси").textContent,
-  ).not.toContain(historical.start_utc);
+    axis.querySelector(`time[datetime="${historical.start_utc}"]`),
+  ).toBeNull();
   rerender({ selectionKey: next.start_utc, historicalPoint: null });
   expect(
     screen.getByRole("img", { name: "График n загруженной страницы" }),

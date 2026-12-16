@@ -308,6 +308,7 @@ class AggregateCard(UTCResponse):
     execution_reason: str | None = None
     bootstrap_at: datetime | None
     online_start_index: int | None
+    started: bool = True
     paused: bool
     execution_generation: int
     active_cleanup_id: UUID | None

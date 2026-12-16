@@ -853,9 +853,19 @@ def test_frozen_bootstrap_keeps_520_history_windows_after_more_than_300_seconds_
         calls.append("create")
         index = online_start(body.schedule.anchor_utc, body.schedule.duration_seconds, repository.now())
         repository.add_retention_state(SimpleNamespace(created_at=repository.now()), repository.now())
-        return SimpleNamespace(online_start_index=index, model_dump=lambda **_: {"online_start_index": index})
+        card.id = UUID(int=3)
+        card.online_start_index = index
+        card.model_dump = lambda **_: {"online_start_index": index}
+        return card
 
-    service = SimpleNamespace(repository=repository, validate=validate, preview=preview, create=create)
+    def start(identity, actual_actor, key, action):
+        assert identity == card.id and actual_actor == actor.id and UUID(key)
+        assert action == "start"
+        calls.append(action)
+
+    card = SimpleNamespace()
+    service = SimpleNamespace(repository=repository, validate=validate, preview=preview, create=create,
+        aggregate_command=start, card=lambda identity: card if identity == card.id else None)
     monkeypatch.setattr("app.aggregate_composition.build_aggregate_service", lambda *_: service)
     monkeypatch.setattr("app.ecs.PackagedEcsCatalog.load", lambda: None)
     monkeypatch.setenv("AGGREGATE_LOAD_USER", actor.username)
@@ -863,7 +873,7 @@ def test_frozen_bootstrap_keeps_520_history_windows_after_more_than_300_seconds_
     payload = {"actor": str(actor.id), "source": str(UUID(int=2)), "rule": load_rule(0),
         "name": "Controlled", "anchor": anchor.isoformat(), "clock_at": bootstrap.isoformat(), "anchor_shift": shift}
     assert module.create(database, payload)["card"]["online_start_index"] == 520
-    assert calls == ["validate", "preview", "create"]
+    assert calls == ["validate", "preview", "create", "start"]
     assert policy_times == [physical[0]] and policy_times[0] != bootstrap
 
 

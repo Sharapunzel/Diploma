@@ -8,6 +8,33 @@ export function displayTime(iso: string | null, zone: string): string {
     return iso;
   }
 }
+export function scheduleTime(iso: string, zone: string) {
+  try {
+    const formatter = new Intl.DateTimeFormat("ru-RU", {
+      timeZone: zone,
+      dateStyle: "short",
+      timeStyle: "medium",
+    });
+    return formatter.format(instantMillis(iso)) + scheduleFraction(iso);
+  } catch (error) {
+    // The editable zone can be incomplete. The original offset is still exact.
+    if (error instanceof RangeError) return iso;
+    throw error;
+  }
+}
+export function scheduledBounds(
+  anchor: string,
+  index: string,
+  duration: number,
+) {
+  const precision = instantPrecision(anchor);
+  const start = exactIso(
+    exactInstant(anchor, precision) +
+      BigInt(index) * BigInt(duration) * 10n ** BigInt(precision),
+    precision,
+  );
+  return selectedWindow(start, anchor, duration);
+}
 export function historicalError(
   start: string,
   anchor: string,

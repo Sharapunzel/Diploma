@@ -1,6 +1,8 @@
 import type { ApiClient } from "./client";
 
+export type FindingKind = "general" | "entity";
 export type FindingFilters = {
+  kind?: FindingKind;
   timestamp_from: string;
   timestamp_to: string;
   detector_ids?: string[];
@@ -19,6 +21,11 @@ export type FindingDetector = {
   detector_name: string | null;
 };
 export type FindingRow = FindingDetector & {
+  kind?: FindingKind;
+  entity_key?: string | null;
+  entity_field?: string | null;
+  entity_value_json?: string | null;
+  entity_value_type?: string | null;
   id: string;
   source_name: string | null;
   window_start: string | null;
@@ -30,7 +37,21 @@ export type FindingRow = FindingDetector & {
   accelerated_used: boolean;
   top_contributions?: { key: string; name: string; share: number }[];
 };
+export type Track = FindingDetector & {
+  kind: FindingKind;
+  warmup_start: string | null;
+  warmup_end: string | null;
+  available: [string, string][];
+  cleared: [string, string][];
+};
+export type FindingOverview = {
+  windows: number;
+  events: number | null;
+  counts: number[];
+  tracks: Track[];
+};
 export type FindingPage = {
+  overview?: FindingOverview | null;
   items: FindingRow[];
   total: number;
   offset: number;
@@ -40,11 +61,37 @@ export type FindingLocation = { offset: number; anchorId?: string };
 export type FindingFeature = {
   key: string;
   name: string;
+  model_input?: string | null;
+  expected_origin?: string | null;
   actual: string | null;
   expected: string | null;
   attribution: number | null;
 };
+type Norm = {
+  median: string[];
+  mad: string[];
+  scale: string[];
+  period_start_utc: string;
+  period_end_utc: string;
+};
+export type FindingStatistics = {
+  status: "complete" | "partial" | "unavailable" | "empty";
+  deleted: boolean;
+  count: number | null;
+  per_minute: number | null;
+  counts: number[];
+  frequent: { field: string; value: string; count: number }[];
+};
 export type FindingCard = FindingRow & {
+  event_count?: number | null;
+  completeness?: string | null;
+  quality_reason?: string | null;
+  original_features?: FindingFeature[];
+  initial_norm?: Norm | null;
+  current_norm_before?: Norm | null;
+  timezone?: string | null;
+  midpoint_utc?: string | null;
+  zeroed_features?: string[];
   aggregate_name: string | null;
   source_id: string | null;
   event_range: Pick<FindingFilters, "timestamp_from" | "timestamp_to"> | null;
@@ -104,6 +151,12 @@ export class FindingsApi {
 
   detectors(signal: AbortSignal) {
     return this.api.request<FindingDetector[]>("/findings/detectors", {
+      signal,
+    });
+  }
+
+  statistics(id: string, signal: AbortSignal) {
+    return this.api.request<FindingStatistics>(`/findings/${id}/statistics`, {
       signal,
     });
   }

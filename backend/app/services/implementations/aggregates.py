@@ -377,7 +377,7 @@ class AggregateService:
         source = self._source(body.source_id)
         schedule = AggregateSchedule(id=uuid4(), source_identity=source.id,
             anchor_utc=body.schedule.anchor_utc, duration_seconds=body.schedule.duration_seconds,
-            semantic_basis="event_time", bootstrap_at=now, paused=False,
+            semantic_basis="event_time", bootstrap_at=now, started=False, paused=False,
             online_start_index=online_start(body.schedule.anchor_utc, body.schedule.duration_seconds, now),
             execution_generation=0, scan_cycle=0, turn=0)
         _, first_end = bounds(schedule.anchor_utc, schedule.duration_seconds, schedule.online_start_index)
@@ -445,12 +445,12 @@ class AggregateService:
             created_at=aggregate.created_at, created_by=aggregate.created_by, state=aggregate.state,
             archived_at=aggregate.archived_at, deleted_at=aggregate.deleted_at, deleted_by=aggregate.deleted_by,
             skipped_ranges=aggregate.skipped_ranges, next_index=schedule.next_index,
-            next_scheduled_at=next_at, lag_seconds=max(0, (self.repository.now() - deadline).total_seconds()) if deadline and aggregate.state == "active" else 0,
+            next_scheduled_at=next_at, lag_seconds=max(0, (self.repository.now() - deadline).total_seconds()) if deadline and schedule.started and aggregate.state == "active" else 0,
             last_error=last_error, last_error_at=last_error_at,
             semantic_basis=aggregate.semantic_basis, execution_mode=aggregate.execution_mode,
             execution_reason="aggregate_time_semantics_retired" if aggregate.execution_mode == "retired" else None,
             bootstrap_at=schedule.bootstrap_at, online_start_index=schedule.online_start_index,
-            paused=schedule.paused, execution_generation=schedule.execution_generation,
+            started=schedule.started, paused=schedule.paused, execution_generation=schedule.execution_generation,
             active_cleanup_id=schedule.active_cleanup_id, next_close_not_before_at=deadline,
             diagnostics=self.repository.diagnostics(aggregate.id),
             auto_cleanup=self.repository.retention_summary(aggregate.id))
@@ -462,7 +462,7 @@ class AggregateService:
         return self._card(aggregate, schedule, attempt=attempt)
 
     @guarded
-    def list(self, limit, offset, q=None, state=None, kind="general"):
+    def list(self, limit, offset, q=None, state=None, kind=None):
         items, total = self.repository.list(limit, offset, q.strip() if q else None, state, kind)
         return {"items": [self._card(a, self.repository.schedule(a.schedule_id)) for a in items], "total": total}
 
@@ -503,12 +503,12 @@ class AggregateService:
             snapshot_metadata=None if uncomputed else self.repository.snapshot_metadata(point.id))
 
     @guarded
-    def points(self, aggregate_id, limit, offset, entity_key=None):
+    def points(self, aggregate_id, limit, offset, entity_key=None, hide_absent=False):
         aggregate, _ = self._get(aggregate_id)
         if aggregate.kind == "entity":
             if entity_key is None:
                 raise DomainError("entity_key_required", "Выберите значение сущности", 422)
-            rows, total = self.repository.entity_windows(aggregate.id, entity_key, limit, offset)
+            rows, total = self.repository.entity_windows(aggregate.id, entity_key, limit, offset, hide_absent)
             items = []
             for closure, point in rows:
                 if closure.calculation_status == "uncomputed":
@@ -573,7 +573,8 @@ class AggregateService:
         if action == "archive" and aggregate.state == "active":
             aggregate.state, aggregate.archived_at = "archived", now
         elif action == "resume" and aggregate.state == "archived":
-            next_index = max(schedule.next_index, future_index(schedule, now))
+            next_index = (max(schedule.next_index, future_index(schedule, now))
+                          if schedule.started else schedule.next_index)
             if next_index > schedule.next_index:
                 spec = WindowSchedule(schedule.anchor_utc, schedule.duration_seconds)
                 aggregate.skipped_ranges = [*aggregate.skipped_ranges,

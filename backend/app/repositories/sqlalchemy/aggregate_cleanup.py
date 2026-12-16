@@ -6,6 +6,7 @@ from datetime import datetime
 from sqlalchemy import Text, func, select
 
 from ...aggregation.event_time import MAX_SNAPSHOT_BYTES, EventTimeBudgetError
+from ...detection.timing import next_detector_index, recovery_range
 from ...models import (
     AggregateCleanupOperation,
     AggregateClosure,
@@ -30,21 +31,31 @@ class SqlAlchemyAggregateCleanupQueries:
         warmup_payload_preflight(self.session, schedule_id, starts, before_read)
 
     def record_aggregate_resume(self, aggregate, schedule, detectors, budget):
-        from datetime import timedelta
         from uuid import uuid4
 
         from ...models import DetectorRecovery
         now = self.now()
-        last = (now - schedule.anchor_utc - timedelta(seconds=min(schedule.duration_seconds, 300))) // timedelta(seconds=schedule.duration_seconds) - 1
-        for detector in detectors:
-            if detector["execution_state"] not in {"requested", "starting", "running"}:
-                continue
-            first = (detector["consumed_index"] + (0 if detector.get("kind") == "entity"
-                and detector.get("consumed_entity_key") is not None else 1)
-                if detector["consumed_index"] is not None
-                else detector["evaluation_start_index"] if detector["evaluation_start_index"] is not None
-                else schedule.next_index)
-            if first is not None and last >= first:
+        pending = [(d, next_detector_index(d)) for d in detectors
+                   if d["execution_state"] in {"requested", "starting", "running"}]
+        if not pending:
+            return
+        indices = {first if first is not None else schedule.next_index for _, first in pending}
+        self.read_budget(budget.milliseconds())
+        saved = {row.window_index: row for row in self.session.execute(select(
+            AggregateClosure.window_index, AggregateClosure.close_not_before_at
+        ).where(AggregateClosure.schedule_id == schedule.id,
+                AggregateClosure.window_index.in_(indices))).mappings()}
+        grid = {"anchor_utc": schedule.anchor_utc, "duration_seconds": schedule.duration_seconds,
+                "online_start_index": schedule.online_start_index}
+        for detector, first in pending:
+            if first is None:
+                first = schedule.next_index
+            context = {"aggregate": {"execution_mode": aggregate.execution_mode},
+                       "detector": detector, "schedule": grid, "now": now}
+            closure = None if detector["evaluation_mode"] == "legacy" else saved.get(first)
+            due = recovery_range(context, first, closure)
+            if due:
+                first, last = due
                 self.read_budget(budget.milliseconds())
                 self.session.add(DetectorRecovery(id=uuid4(), detector_id=detector["id"],
                     first_index=first, last_index=last, reason="aggregate_resume", started_at=now,

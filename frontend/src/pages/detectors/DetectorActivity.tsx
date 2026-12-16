@@ -17,6 +17,7 @@ const stages = [
 function StatusActivity({ detector: d }: { detector: DetectorCard }) {
   const history = d.warmup;
   const state = d.execution_state;
+  const personal = d.entity_history;
   const paused =
     d.aggregate_paused &&
     d.aggregate_execution_mode === "current" &&
@@ -86,19 +87,52 @@ function StatusActivity({ detector: d }: { detector: DetectorCard }) {
           </li>
         )}
       </ol>
-      {(history || !modelReady) && required !== null && required > 0 && (
+      {d.kind === "entity" && personal && (
         <>
-          <progress
-            aria-label="Пригодные окна для прогрева"
-            className={styles.progress}
-            value={Math.min(eligible, required)}
-            max={required}
+          <FieldLabel
+            label="Личные нормы"
+            help="Сущности с подготовленной личной нормой среди наблюдавшихся при прогреве."
           />
-          <p>
-            Пригодных окон: {eligible} из {required}.
-          </p>
+          <progress
+            aria-label="Личные нормы"
+            className={styles.progress}
+            value={personal.prepared_entities}
+            max={Math.max(1, personal.observed_entities)}
+          />
+          <strong>
+            {personal.prepared_entities} из {personal.observed_entities}
+          </strong>
+          <FieldLabel
+            label="Входы общей RCF"
+            help="Число выбранных для прогрева отклонений и необходимый минимум."
+          />
+          <progress
+            aria-label="Входы общей RCF"
+            className={styles.progress}
+            value={Math.min(personal.selected_inputs, personal.required_inputs)}
+            max={Math.max(1, personal.required_inputs)}
+          />
+          <strong>
+            {personal.selected_inputs} из {personal.required_inputs}
+          </strong>
         </>
       )}
+      {d.kind !== "entity" &&
+        (history || !modelReady) &&
+        required !== null &&
+        required > 0 && (
+          <>
+            <progress
+              aria-label="Пригодные окна для прогрева"
+              className={styles.progress}
+              value={Math.min(eligible, required)}
+              max={required}
+            />
+            <p>
+              Пригодных окон: {eligible} из {required}.
+            </p>
+          </>
+        )}
       {d.reason && !d.aggregate_paused && <p>{reasonText(d.reason, state)}</p>}
       {state === "failed" && !d.reason && d.last_failure && (
         <p>{reasonText(d.last_failure.reason, state)}</p>
@@ -106,7 +140,7 @@ function StatusActivity({ detector: d }: { detector: DetectorCard }) {
       {history?.reason && history.reason !== d.reason && (
         <p>{reasonText(history.reason, "history")}</p>
       )}
-      {!history && !modelReady && (
+      {!history && !personal && !modelReady && (
         <p className={styles.muted}>История ещё не подготовлена.</p>
       )}
       {d.aggregate_execution_mode === "retired" ? (
@@ -181,6 +215,8 @@ export function DetectorActivity({
     detector.last_evaluated?.kind === "evaluated"
       ? detector.last_evaluated
       : null;
+  const skipped =
+    detector.last_consumed?.kind === "skipped" ? detector.last_consumed : null;
   const count = Number(exact(detector.backlog));
   const queue = queueSpan(detector, count);
   return (
@@ -212,13 +248,28 @@ export function DetectorActivity({
         ) : (
           <p className={styles.muted}>Модель ещё не оценила ни одного окна.</p>
         )}
+        {skipped && (
+          <div className={styles.caption}>
+            <strong>
+              {skipped.reason?.code === "personal_warmup"
+                ? "Прогрев отдельной сущности"
+                : "Последний пропуск"}
+            </strong>
+            <span>
+              <Time value={skipped.start_utc} zone={zone} /> —{" "}
+              <Time value={skipped.end_utc} zone={zone} />
+            </span>
+            <span className={styles.muted}>{reasonText(skipped.reason)}</span>
+          </div>
+        )}
       </section>
       <section className={styles.tile} aria-label="Очередь оценки">
         <h3>Очередь оценки</h3>
         <p className={styles.muted}>
           Сколько окон ожидает оценки по расписанию.
         </p>
-        {detector.backlog === null || !detector.next_scheduled_at ? (
+        {detector.backlog === null ||
+        (!detector.next_scheduled_at && count !== 0) ? (
           <p className={styles.muted}>
             Очередь станет видна после планирования первой оценки.
           </p>

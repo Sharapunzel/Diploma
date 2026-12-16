@@ -61,10 +61,12 @@ class AggregateCleanupService:
             aggregate, schedule = self._target(aggregate_id, budget, True)
             if schedule.active_cleanup_id and action not in {"cleanup_retry"}:
                 raise DomainError("cleanup_in_progress", "Очистка ещё не завершена", 409)
-            if action in {"pause", "unpause"} and aggregate.execution_mode == "retired":
+            if action in {"start", "pause", "unpause"} and aggregate.execution_mode == "retired":
                 raise DomainError("aggregate_time_semantics_retired", "Прежний расчёт остановлен; создайте копию", 409)
-            if action in {"pause", "unpause"} and aggregate.state != "active":
+            if action in {"start", "pause", "unpause"} and aggregate.state != "active":
                 raise DomainError("aggregate_inactive", "Для команды требуется активный агрегат", 409)
+            if action in {"pause", "unpause"} and not schedule.started:
+                raise DomainError("aggregate_not_started", "Сначала запустите агрегат", 409)
             detectors = self.repository.protection_detectors(aggregate_id, budget, lock=True)
             cleanup_id = None
             if action == "cleanup":
@@ -94,6 +96,10 @@ class AggregateCleanupService:
                     raise DomainError("cleanup_retry_unavailable", "Операция не ожидает повторного запуска", 409)
                 operation.status, operation.safe_error = "pending", None
                 cleanup_id = operation_id
+            elif action == "start":
+                if schedule.started:
+                    raise DomainError("aggregate_already_started", "Агрегат уже запускался", 409)
+                schedule.started = True
             elif action in {"pause", "unpause"}:
                 was_paused = schedule.paused
                 schedule.paused = action == "pause"

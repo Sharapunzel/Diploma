@@ -16,6 +16,7 @@ import type {
   DetectorWindow,
 } from "../../app/api/detectors";
 import { fixture, id } from "../../features/detectors/testData";
+import { DetectorWorkChart } from "../../features/detectors/DetectorWorkChart";
 import { DetectorCardPage } from "./DetectorCardPage";
 
 afterEach(() => {
@@ -98,9 +99,19 @@ function mockActivity(
     { key: "a", name: "Признак А" },
     { key: "b", name: "Признак Б" },
   ];
-  const older = "2026-11-24T06:52:00.000Z";
+  const older = "1";
   const queries: URLSearchParams[] = [];
   vi.spyOn(stores.api, "request").mockImplementation(async (path, options) => {
+    if (path.startsWith(`/detectors/${id}/entities?`))
+      return {
+        items: [
+          { entity_key: "a".repeat(64), value_json: '"first"' },
+          { entity_key: "b".repeat(64), value_json: '"second"' },
+        ],
+        total: 2,
+        limit: 50,
+        offset: 0,
+      };
     if (!path.startsWith(`/detectors/${id}/activity?`))
       return { ...fixture(), last_evaluated: lastEvaluated() };
     const query = new URLSearchParams(path.split("?")[1]);
@@ -149,7 +160,8 @@ function controlledActivity(
     (page, signal) =>
       new Promise((resolve, reject) => {
         pending.push({
-          finish: (transform) => resolve(transform ? transform(page) : page),
+          finish: (transform) =>
+            resolve({ ...(transform?.(page) ?? page), next_before: null }),
           fail: () => reject(new ApiError(503, "service_unavailable")),
           signal,
         });
@@ -179,7 +191,7 @@ function evaluatedWindow(index: number, minutes: number): DetectorWindow {
   };
 }
 
-it("keeps the selected feature on background GET and pins an older page until returning to the latest", async () => {
+it("loads older windows automatically and keeps the selected feature through polling", async () => {
   vi.useFakeTimers();
   const stores = sessionStores();
   let last = evaluatedWindow(1, 0);
@@ -203,10 +215,13 @@ it("keeps the selected feature on background GET and pins an older page until re
       new Date(Date.parse(last.start_utc) - 99 * 60_000).toISOString(),
     );
     expect(queries.at(-1)?.get("feature")).toBe("b");
-    const beforePaging = queries.at(-1);
-    await act(async () => {
-      fireEvent.click(panel.getByRole("button", { name: "Более ранние окна" }));
-    });
+    const beforePaging = queries.at(-2);
+    expect(
+      panel.queryByRole("button", { name: "Более ранние окна" }),
+    ).toBeNull();
+    expect(panel.getByRole("slider").getAttribute("aria-valuemax")).toBe("2");
+    expect(panel.queryByRole("img", { name: /Обычное окно/ })).toBeNull();
+    expect(queries.at(-1)?.get("limit")).toBe("250");
     expect(queries.at(-1)?.get("before")).toBe(older);
     expect(queries.at(-1)?.get("feature")).toBe("b");
     expect(queries.at(-1)?.get("timestamp_from")).toBe(
@@ -227,16 +242,14 @@ it("keeps the selected feature on background GET and pins an older page until re
       await vi.advanceTimersByTimeAsync(3000);
     });
     expect(stores.detectors.card(id).card?.last_evaluated?.index).toBe(3);
-    expect(queries).toHaveLength(numberOfReads);
+    expect(queries).toHaveLength(numberOfReads + 2);
     expect(screen.getByTitle("Признак Б", { exact: true })).toBeTruthy();
-    expect(displayedEnd.value).toBe(olderEnd);
+    expect(displayedEnd.value).not.toBe(olderEnd);
     expect(panel.getByRole("figure", { name: "Оценки окон детектора" })).toBe(
       olderPlot,
     );
-    await act(async () => {
-      fireEvent.click(panel.getByRole("button", { name: "Более новые окна" }));
-    });
-    expect(queries.at(-1)?.get("before")).toBeNull();
+
+    expect(queries.at(-2)?.get("before")).toBeNull();
     expect(queries.at(-1)?.get("timestamp_to")).toBe(last.end_utc);
     expect(queries.at(-1)?.get("feature")).toBe("b");
     expect(Date.parse(displayedEnd.value + "Z")).toBe(Date.parse(last.end_utc));
@@ -283,7 +296,8 @@ it("finishes slow activity reads during polling and keeps chart controls reachab
 
     const panel = workPanel();
     const plot = panel.getByRole("figure", { name: "Оценки окон детектора" });
-    const lastVisible = within(plot).getByRole("img", { name: /07:00:00/ });
+    const lastVisible = within(plot).getByRole("slider");
+    expect(lastVisible.getAttribute("aria-valuetext")).toMatch(/07:00:00/);
     expect(lastVisible.tabIndex).toBe(0);
     fireEvent.focus(lastVisible);
     const end = panel.getByLabelText<HTMLInputElement>("Конец периода оценок");
@@ -298,18 +312,15 @@ it("finishes slow activity reads during polling and keeps chart controls reachab
       plot,
     );
     expect(
-      panel.getByRole<HTMLButtonElement>("button", {
-        name: "Более ранние окна",
-      }).disabled,
-    ).toBe(false);
+      panel.queryByRole("button", { name: "Более ранние окна" }),
+    ).toBeNull();
 
     await act(async () => pending[1].finish());
-    expect(within(plot).getByRole("img", { name: /07:02:00/ }).tabIndex).toBe(
-      0,
-    );
+    expect(within(plot).getByRole("slider").tabIndex).toBe(0);
+    expect(lastVisible.getAttribute("aria-valuetext")).toMatch(/07:02:00/);
     expect(queries[2].get("timestamp_to")).toBe(last.end_utc);
     await act(async () => pending[2].finish());
-    expect(within(plot).getByRole("img", { name: /07:04:00/ })).toBeTruthy();
+    expect(lastVisible.getAttribute("aria-valuetext")).toMatch(/07:04:00/);
     expect(Date.parse(end.value + "Z")).toBe(Date.parse(last.end_utc));
   } finally {
     cleanup();
@@ -337,9 +348,9 @@ it("ignores a slow activity response after the user changes the feature", async 
     await act(async () => pending.at(-1)?.finish());
     await act(async () => backgroundRead.finish());
     expect(screen.getByTitle("Признак Б", { exact: true })).toBeTruthy();
-    expect(
-      screen.getByRole("img", { name: /Обычное окно · .*07:01:00/ }),
-    ).toBeTruthy();
+    expect(screen.getByRole("slider").getAttribute("aria-valuetext")).toMatch(
+      /Обычное окно · .*07:01:00/,
+    );
   } finally {
     cleanup();
     stores.dispose();
@@ -371,9 +382,9 @@ it("ignores a slow activity response after the user applies a period", async () 
     expect(queries.at(-1)?.get("feature")).toBe("b");
     await act(async () => pending.at(-1)?.finish());
     await act(async () => supersededRead.finish());
-    expect(
-      screen.getByRole("img", { name: /Обычное окно · .*07:06:00/ }),
-    ).toBeTruthy();
+    expect(screen.getByRole("slider").getAttribute("aria-valuetext")).toMatch(
+      /Обычное окно · .*07:06:00/,
+    );
   } finally {
     cleanup();
     stores.dispose();
@@ -431,9 +442,9 @@ it.each([false, true])(
       expect(panel.getByRole("alert")).toBeTruthy();
       await act(async () => pending.at(-1)?.finish());
       expect(panel.queryByRole("alert")).toBeNull();
-      expect(
-        panel.getByRole("img", { name: /Обычное окно · .*07:03:00/ }),
-      ).toBeTruthy();
+      expect(panel.getByRole("slider").getAttribute("aria-valuetext")).toMatch(
+        /Обычное окно · .*07:03:00/,
+      );
     } finally {
       cleanup();
       stores.dispose();
@@ -441,10 +452,10 @@ it.each([false, true])(
   },
 );
 
-it("opens the older page and its finding in the range of the visible chart during refresh", async () => {
+it("retries the entire range after an older page fails and opens a finding in that range", async () => {
   vi.useFakeTimers();
   const stores = sessionStores(true);
-  let last = evaluatedWindow(1, 0);
+  const last = evaluatedWindow(1, 0);
   const shownEnd = last.end_utc;
   const finding = "0ec07268-c666-483c-90d3-84589ece0dcd";
   let olderReads = 0;
@@ -476,30 +487,25 @@ it("opens the older page and its finding in the range of the visible chart durin
     });
     const panel = workPanel();
     const initialRange = queries[0].get("timestamp_from");
-    last = evaluatedWindow(2, 1);
-    await act(async () => vi.advanceTimersByTimeAsync(3000));
-    expect(queries[1].get("timestamp_to")).toBe(last.end_utc);
-    await act(async () => {
-      fireEvent.click(panel.getByRole("button", { name: "Более ранние окна" }));
-    });
+    expect(panel.queryByRole("figure")).toBeNull();
+    expect(panel.getByRole("alert")).toBeTruthy();
     expect(queries.at(-1)?.get("before")).toBe(older);
     expect(queries.at(-1)?.get("timestamp_from")).toBe(initialRange);
     expect(queries.at(-1)?.get("timestamp_to")).toBe(shownEnd);
 
-    last = evaluatedWindow(3, 2);
     await act(async () => vi.advanceTimersByTimeAsync(3000));
-    expect(queries).toHaveLength(3);
+    expect(queries).toHaveLength(2);
     await act(async () => {
       fireEvent.click(panel.getByRole("button", { name: "Повторить" }));
     });
     expect(queries).toHaveLength(4);
-    expect(queries[3].toString()).toBe(queries[2].toString());
+    expect(queries[3].toString()).toBe(queries[1].toString());
     expect(panel.queryByRole("alert")).toBeNull();
     await act(async () => {
       fireEvent.click(
-        panel.getByRole("button", {
+        panel.getAllByRole("button", {
           name: /Аномальное окно .*К строке таблицы/,
-        }),
+        })[0],
       );
     });
     const target = new URLSearchParams(
@@ -553,7 +559,7 @@ it("renders both applied and draft boundaries in the selected zone and reapplies
     await act(async () => {
       fireEvent.click(apply);
     });
-    expect(queries).toHaveLength(readCount + 1);
+    expect(queries).toHaveLength(readCount + 2);
     expect(queries.at(-1)?.toString()).toBe(appliedQuery);
 
     await act(async () => {
@@ -872,4 +878,43 @@ it("stops polling after a read error, resumes after explicit refresh, and pauses
     await vi.advanceTimersByTimeAsync(9000);
   });
   expect(reads).toBe(5);
+});
+
+it("discards the previous entity response when the graph selection changes during a read", async () => {
+  const stores = sessionStores();
+  const last = evaluatedWindow(1, 0);
+  const { pending, queries } = controlledActivity(stores, () => last);
+  try {
+    await act(async () => {
+      render(
+        <StoresProvider stores={stores}>
+          <DetectorWorkChart
+            detectorId={id}
+            entity
+            zone="UTC"
+            period={{
+              timestamp_from: last.start_utc,
+              timestamp_to: last.end_utc,
+            }}
+            hideEmptyByDefault
+          />
+        </StoresProvider>,
+      );
+    });
+    await selectOption("Сущность на графике", "first");
+    expect(queries[0].get("entity_key")).toBe("a".repeat(64));
+    await selectOption("Сущность на графике", "second");
+    expect(pending[0].signal.aborted).toBe(true);
+    expect(queries[1].get("entity_key")).toBe("b".repeat(64));
+    await act(async () => pending[1].finish());
+    await act(async () =>
+      pending[0].finish((page) => ({ ...page, items: [] })),
+    );
+    expect(
+      screen.getByRole("figure", { name: "Оценки окон детектора" }),
+    ).toBeTruthy();
+    expect(screen.queryByText(/нет сохранённых оценок/)).toBeNull();
+  } finally {
+    stores.dispose();
+  }
 });

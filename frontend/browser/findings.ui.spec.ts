@@ -91,13 +91,18 @@ test("findings dialog uses the available viewport, both themes and keyboard focu
       modal.getByRole("heading", { name: "Степень аномальности" }),
     ).toBeVisible();
     await expect(
-      modal.getByText("12345678901234567890,00001234", { exact: true }),
+      modal.getByText("12345678901234567890", { exact: true }),
     ).toBeVisible();
     await expect(
-      modal.getByText("12345678901234567889,123456", { exact: true }),
+      modal.getByText("12345678901234567889,12", { exact: true }),
     ).toBeVisible();
     const legend = modal.getByRole("list", { name: "Доли вкладов признаков" });
-    await expect(legend.getByText(/Нулевой вклад.*0/)).toBeAttached();
+    await expect(legend.getByText(/Нулевой вклад/)).toHaveCount(0);
+    await modal.getByRole("button", { name: "Подробнее" }).press("Enter");
+    const complete = page.getByRole("dialog", { name: "Все вклады признаков" });
+    await expect(complete.getByText("Нулевой вклад")).toBeVisible();
+    await complete.getByRole("button", { name: "Закрыть список" }).click();
+    await expect(complete).toBeHidden();
     await legend.focus();
     await expect(legend).toBeFocused();
     await expect(

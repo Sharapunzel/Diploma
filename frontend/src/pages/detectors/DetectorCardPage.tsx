@@ -5,13 +5,8 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { useStores } from "../../app/providers/StoresProvider";
 import { exact } from "../../app/api/aggregateJson";
 import type { DetectorCard } from "../../app/api/detectors";
-import {
-  aggregateStates,
-  executions,
-  models,
-  reasonText,
-} from "../../features/detectors/labels";
-import { featureCaption, measurement } from "../../shared/format/measurement";
+import { aggregateStates } from "../../features/detectors/labels";
+import { featureCaption } from "../../shared/format/measurement";
 import {
   adaptationModeLabels,
   adaptationSpeedLabels,
@@ -205,10 +200,7 @@ export const DetectorCardPage = observer(() => {
   const c = s.card;
   const [zone, setZone] = useState("UTC");
   const [visible, setVisible] = useState(!document.hidden);
-  const [knownKind, setKnownKind] = useState<"general" | "entity">("general");
-  useEffect(() => {
-    if (c?.kind) setKnownKind(c.kind);
-  }, [c?.kind]);
+
   useEffect(() => {
     const visibility = () => {
       s.pause();
@@ -247,127 +239,75 @@ export const DetectorCardPage = observer(() => {
   useEffect(() => {
     if (s.deleted) {
       detectors.list.showNotice(s.success);
-      void navigate(
-        knownKind === "entity" ? "/detectors?kind=entity" : "/detectors",
-        { replace: true },
-      );
+      void navigate("/detectors", { replace: true });
     }
-  }, [s.deleted, s.success, detectors, navigate, knownKind]);
+  }, [s.deleted, s.success, detectors, navigate]);
   return (
     <div className={styles.page}>
-      <Link
-        to={knownKind === "entity" ? "/detectors?kind=entity" : "/detectors"}
-      >
-        К списку детекторов
-      </Link>
+      <Link to={"/detectors"}>К списку детекторов</Link>
       <CommandFeedback store={s} />
-      <div className={styles.toolbar}>
-        <Button
-          loading={s.lifecycle.isPending("load")}
-          disabled={
-            s.busy ||
-            s.deleted ||
-            (s.outcome === "unknown" && s.intent?.action === "delete")
-          }
-          onClick={() => void s.load()}
-        >
-          Обновить состояние
-        </Button>
-        <div className={styles.zoneField}>
-          <FieldLabel
-            label="Часовой пояс"
-            help="Меняет только отображение абсолютных моментов. UTC-границы, длительность окон, прогрев и серверные запросы не изменяются."
-          />
-          <Select
-            aria-label="Часовой пояс"
-            value={zone}
-            options={[
-              ...new Set([
-                "UTC",
-                Intl.DateTimeFormat().resolvedOptions().timeZone,
-                "Asia/Yekaterinburg",
-                "Europe/Moscow",
-              ]),
-            ].map((value) => ({ value, label: value }))}
-            onChange={setZone}
-          />
+      <section aria-label="Действия детектора" className={management.tile}>
+        <div className={management.cardHeader}>
+          {c && (
+            <h2>
+              {c.name} <Flame used={c.accelerated_used} />
+            </h2>
+          )}
+          <div className={styles.toolbar}>
+            {c && <DetectorActions detector={c} store={s} />}
+            <Button
+              loading={s.lifecycle.isPending("load")}
+              disabled={
+                s.busy ||
+                s.deleted ||
+                (s.outcome === "unknown" && s.intent?.action === "delete")
+              }
+              onClick={() => void s.load()}
+            >
+              Обновить состояние
+            </Button>
+            <div className={styles.zoneField}>
+              <FieldLabel
+                label="Часовой пояс"
+                help="Меняет только отображение абсолютных моментов. UTC-границы, длительность окон, прогрев и серверные запросы не изменяются."
+              />
+              <Select
+                aria-label="Часовой пояс"
+                value={zone}
+                options={[
+                  ...new Set([
+                    "UTC",
+                    Intl.DateTimeFormat().resolvedOptions().timeZone,
+                    "Asia/Yekaterinburg",
+                    "Europe/Moscow",
+                  ]),
+                ].map((value) => ({ value, label: value }))}
+                onChange={setZone}
+              />
+            </div>
+          </div>
         </div>
-      </div>
+      </section>
       {!c ? (
         !s.deleted && s.readError === null && <LoadingOverlay />
       ) : (
         <>
-          <div className={management.cardHeader}>
-            <h2>
-              {c.name} <Flame used={c.accelerated_used} />
-            </h2>
-            <DetectorActions detector={c} store={s} />
-          </div>
-          {c.kind === "entity" ? (
-            <section
-              className={management.tile}
-              aria-label="Статус детектора сущностей"
-            >
-              <h3>Состояние детектора сущностей</h3>
-              <p>
-                Исполнение: {executions[c.execution_state]}. Модель:{" "}
-                {models[c.model_state]}.
-              </p>
-              {c.entity_history && (
-                <>
-                  <progress
-                    aria-label="Входы общей RCF"
-                    className={management.progress}
-                    value={Math.min(
-                      c.entity_history.selected_inputs,
-                      c.entity_history.required_inputs,
-                    )}
-                    max={Math.max(1, c.entity_history.required_inputs)}
-                  />
-                  <p>
-                    Первоначальное обучение:{" "}
-                    {c.entity_history.selected_inputs.toLocaleString("ru-RU")}{" "}
-                    из{" "}
-                    {c.entity_history.required_inputs.toLocaleString("ru-RU")}{" "}
-                    входов. Личных норм:{" "}
-                    {c.entity_history.prepared_entities.toLocaleString("ru-RU")}
-                    .
-                  </p>
-                </>
-              )}
-              {c.reason && <p>{reasonText(c.reason, c.execution_state)}</p>}
-              {c.last_evaluated && (
-                <p>
-                  Последнее оценённое окно:{" "}
-                  <Time value={c.last_evaluated.end_utc} zone={zone} />.
-                </p>
-              )}
-              <dl className={management.settings}>
-                <div>
-                  <dt>Окон в очереди по расписанию</dt>
-                  <dd>
-                    {c.backlog === null ? "Нет данных" : exact(c.backlog)}
-                  </dd>
-                </div>
-                <div>
-                  <dt>Отставание от срока закрытия</dt>
-                  <dd>
-                    {c.lag_seconds === null
-                      ? "Нет данных"
-                      : `${measurement(exact(c.lag_seconds))} с`}
-                  </dd>
-                </div>
-              </dl>
-            </section>
-          ) : (
-            <DetectorActivity detector={c} zone={zone} />
-          )}
-          {c.kind !== "entity" && session.has("detectors.read") && (
+          <DetectorActivity detector={c} zone={zone} />
+          {session.has("detectors.read") && (
             <DetectorWorkPanel
               key={c.id}
               card={c}
               zone={zone}
               canReadFindings={session.has("findings.read")}
+            />
+          )}
+          {c.kind === "entity" && (
+            <EntityCardPanel
+              key={c.id}
+              card={c}
+              workspace={detectors}
+              zone={zone}
+              refreshVersion={s.readVersion}
             />
           )}
           <div className={`${management.activity} ${management.configuration}`}>
@@ -430,34 +370,7 @@ export const DetectorCardPage = observer(() => {
               </dl>
             </section>
             <DetectorSettings card={c} zone={zone} />
-            {c.kind === "entity" && (
-              <section className={management.tile}>
-                <h3>Правила личной нормы</h3>
-                <dl className={management.settings}>
-                  <div>
-                    <dt>История K</dt>
-                    <dd>{c.history_k ?? "—"} пригодных точек на сущность</dd>
-                  </div>
-                  <div>
-                    <dt>Время суток</dt>
-                    <dd>
-                      {c.include_time_of_day
-                        ? "Синус и косинус середины окна включены"
-                        : "Не используется"}
-                    </dd>
-                  </div>
-                </dl>
-              </section>
-            )}
           </div>
-          {c.kind === "entity" && (
-            <EntityCardPanel
-              card={c}
-              workspace={detectors}
-              zone={zone}
-              refreshVersion={s.readVersion}
-            />
-          )}
         </>
       )}
     </div>

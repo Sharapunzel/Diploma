@@ -608,15 +608,17 @@ export const DetectorHistoryTimeline = observer(
       const current = !pending && !error ? history : null;
       const status = !draft.aggregateId
         ? "Выберите агрегат сущностей, чтобы проверить историю."
-        : !draft.historyKey
-          ? "Укажите K и допустимые параметры прогрева."
-          : pending
-            ? "Проверяем личные истории и общий набор входов…"
-            : error
-              ? "Не удалось проверить историю"
-              : current?.status === "suitable"
-                ? "История двух фаз пригодна для первоначального обучения"
-                : "История двух фаз пока непригодна";
+        : draft.selected?.started === false
+          ? "Проверка истории станет доступна после запуска агрегата."
+          : !draft.historyKey
+            ? "Укажите K и допустимые параметры прогрева."
+            : pending
+              ? "Проверяем личные истории и общий набор входов…"
+              : error
+                ? "Не удалось проверить историю"
+                : current?.status === "suitable"
+                  ? "История двух фаз пригодна для первоначального обучения"
+                  : "История двух фаз пока непригодна";
       return (
         <>
           <div className={styles.historyToolbar}>
@@ -774,18 +776,20 @@ export const DetectorHistoryTimeline = observer(
       historyWaiting[history.reason.code];
     const status = !draft.aggregateId
       ? "Выберите агрегат, чтобы проверить историю."
-      : !draft.historyKey
-        ? "Укажите допустимый период и параметры прогрева."
-        : pending
-          ? "Проверяем сохранённые окна…"
-          : error
-            ? "Не удалось проверить"
-            : history?.status === "suitable"
-              ? "История технически пригодна"
-              : waiting ||
-                (history?.status === "unsuitable"
-                  ? "История технически непригодна"
-                  : "Проверка истории не завершена.");
+      : draft.selected?.started === false
+        ? "Проверка истории станет доступна после запуска агрегата."
+        : !draft.historyKey
+          ? "Укажите допустимый период и параметры прогрева."
+          : pending
+            ? "Проверяем сохранённые окна…"
+            : error
+              ? "Не удалось проверить"
+              : history?.status === "suitable"
+                ? "История технически пригодна"
+                : waiting ||
+                  (history?.status === "unsuitable"
+                    ? "История технически непригодна"
+                    : "Проверка истории не завершена.");
     return (
       <>
         <div className={styles.historyToolbar}>

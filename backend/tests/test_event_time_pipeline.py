@@ -110,7 +110,9 @@ def create(context, anchor, duration=300, *, auto_cleanup_enabled=False, where=N
         request = CreateAggregateRequest(**body.model_dump(), name="Event time", rule_hash=checked.rule_hash,
                                          auto_cleanup_enabled=auto_cleanup_enabled)
         api.preview(body, actor=UUID(int=1))
-        return api.create(request, UUID(int=1), str(uuid4())), request
+        card = api.create(request, UUID(int=1), str(uuid4()))
+        api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
+        return api.card(card.id), request
 
 
 def turns(context, aggregate_id, count=15):
@@ -170,6 +172,7 @@ def test_entity_preview_and_closed_group_points_share_typed_membership(context):
             rule_hash=checked.rule_hash)
         api.preview(body, actor=UUID(int=1))
         card = api.create(create_body, UUID(int=1), str(uuid4()))
+        api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
     turns(context, card.id, 12)
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)
@@ -209,6 +212,7 @@ def test_entity_cleanup_counts_windows_and_clears_all_groups_together(context):
         api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Cleanup groups",
             rule_hash=digest), UUID(int=1), str(uuid4()))
+        api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
     turns(context, card.id, 20)
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)
@@ -226,6 +230,8 @@ def test_entity_cleanup_counts_windows_and_clears_all_groups_together(context):
         assert charlie_series["items"][0].state == "computed"
         charlie_tail = api.points(card.id, 1, 1, charlie)["items"][0]
         assert charlie_tail.window_index == 0 and charlie_tail.state == "absent"
+        assert charlie_tail.cleared_at and charlie_tail in api.points(
+            card.id, 50, 0, charlie, hide_absent=True)["items"]
         with pytest.raises(DomainError) as absent:
             api.point_at(card.id, 0, charlie)
         assert absent.value.code == "entity_absent_in_window" and absent.value.status_code == 404
@@ -275,6 +281,7 @@ def test_entity_http_routes_filter_before_pagination_and_require_exact_key(conte
         api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="HTTP entity",
             rule_hash=digest), UUID(int=1), str(uuid4()))
+        api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
         with pytest.raises(DetectionError, match="detector_kind_mismatch"):
             build_detector_service(session, catalog).create(card.id, UUID(int=1), "Wrong kind")
     from app.services.implementations.aggregate_worker import AggregateWorker
@@ -299,7 +306,8 @@ def test_entity_http_routes_filter_before_pagination_and_require_exact_key(conte
         assert client.post("/api/v1/auth/local/login", json={"username": username,
             "password": "synthetic-password"}).status_code == 200
         csrf = {"X-CSRF-Token": client.get("/api/v1/auth/session").json()["csrf_token"]}
-        assert client.get("/api/v1/aggregates?limit=1").json()["total"] == 0
+        assert client.get("/api/v1/aggregates?limit=1").json()["total"] == 1
+        assert client.get("/api/v1/aggregates?kind=general&limit=1").json()["total"] == 0
         listing = client.get("/api/v1/aggregates?kind=entity&limit=1").json()
         assert listing["total"] == 1 and listing["items"][0]["id"] == str(card.id)
         value_page = client.get(base + "/entities?limit=1").json()
@@ -355,6 +363,7 @@ def test_entity_publish_failure_rolls_back_whole_group_set(context, monkeypatch)
         api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Atomic groups",
             rule_hash=digest), UUID(int=1), str(uuid4()))
+        api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)
         original = api.repository.add_entity_points
@@ -406,6 +415,8 @@ def test_entity_scalar_types_and_two_aggregates_keep_distinct_points(context):
         api.preview(body, actor=UUID(int=1))
         cards = [api.create(CreateAggregateRequest(**body.model_dump(), name=name,
             rule_hash=digest), UUID(int=1), str(uuid4())) for name in ("First", "Second")]
+        for card in cards:
+            api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
     for card in cards:
         turns(context, card.id, 12)
     with database.session_factory() as session:
@@ -441,6 +452,7 @@ def test_entity_long_values_close_without_btree_limit_or_truncation(context):
         api.preview(body, actor=UUID(int=1))
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Long values",
             rule_hash=digest), UUID(int=1), str(uuid4()))
+        api.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
     turns(context, card.id, 12)
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)
@@ -1255,6 +1267,7 @@ def test_overlap_retains_its_own_input_limits(context, monkeypatch, factor, enti
                                          rule_hash=service.validate(body).rule_hash)
         service.preview(body, actor=UUID(int=1))
         card = service.create(request, UUID(int=1), str(uuid4()))
+        service.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
     turns(context, card.id, 10)
     write_event(context, start.isoformat(), offset=2, ecs={"user": {"name": "late"}})
     assert aggregate_overlap.MAX_EVENTS == 100_000

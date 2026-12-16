@@ -200,6 +200,7 @@ export type Aggregate = {
   execution_reason: string | null;
   bootstrap_at: string | null;
   online_start_index: Json;
+  started?: boolean;
   paused: boolean;
   execution_generation: Json;
   active_cleanup_id: string | null;
@@ -344,7 +345,12 @@ export type EntitySeriesWindow = {
   clear_reason: string | null;
   point: ComputedPoint | null;
 };
-export type AggregateAction = "pause" | "unpause" | "cleanup" | "cleanup_retry";
+export type AggregateAction =
+  | "start"
+  | "pause"
+  | "unpause"
+  | "cleanup"
+  | "cleanup_retry";
 export type AggregateCommandReceipt = {
   operation_id: string;
   aggregate_id: string;
@@ -652,6 +658,7 @@ function card(value: unknown): Aggregate {
     !["current", "retired"].includes(String(v.execution_mode)) ||
     !nullableString(v.execution_reason) ||
     !nullableString(v.last_error) ||
+    (v.started !== undefined && typeof v.started !== "boolean") ||
     typeof v.paused !== "boolean" ||
     !count(v.next_index) ||
     !integer(v.online_start_index, true) ||
@@ -1066,7 +1073,9 @@ function commandReceipt(value: unknown): AggregateCommandReceipt {
     !uuid(v.cleanup_operation_id, true) ||
     !instant(v.recorded_at) ||
     !count(v.execution_generation) ||
-    !["pause", "unpause", "cleanup", "cleanup_retry"].includes(String(v.action))
+    !["start", "pause", "unpause", "cleanup", "cleanup_retry"].includes(
+      String(v.action),
+    )
   )
     invalid();
   if (
@@ -1169,7 +1178,7 @@ export class AggregatesApi {
     filters: {
       limit?: number;
       q?: string;
-      state?: "active" | "archived";
+      state?: "active" | "archived" | "not_started" | "paused" | "running";
       kind?: "general" | "entity";
     } = {},
   ) {
@@ -1222,11 +1231,13 @@ export class AggregatesApi {
     offset = 0,
     signal?: AbortSignal,
     limit = 50,
+    hideAbsent = false,
   ) {
     const query = new URLSearchParams({
       limit: String(limit),
       offset: String(offset),
       entity_key: entityKey,
+      ...(hideAbsent ? { hide_absent: "true" } : {}),
     });
     return this.request(
       `/${encodeURIComponent(id)}/points?${query}`,
@@ -1599,7 +1610,7 @@ export class AggregatesApi {
   }
   command(
     id: string,
-    action: "pause" | "unpause",
+    action: "start" | "pause" | "unpause",
     key: string,
     signal?: AbortSignal,
   ) {

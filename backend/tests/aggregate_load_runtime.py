@@ -94,6 +94,8 @@ def create(database, payload):
         service.preview(preview, actor=actor.id)
         card = service.create(CreateAggregateRequest(**preview.model_dump(), name=payload["name"],
             rule_hash=checked.rule_hash), actor.id, str(uuid4()))
+        service.aggregate_command(card.id, actor.id, str(uuid4()), "start")
+        card = service.card(card.id)
         assert card.online_start_index == 520
         return {"card": card.model_dump(mode="json"), "seconds": monotonic() - started}
 

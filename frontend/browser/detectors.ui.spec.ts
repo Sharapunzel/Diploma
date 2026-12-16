@@ -42,6 +42,7 @@ function card() {
     aggregate_semantic_basis: "event_time",
     aggregate_execution_mode: "current",
     aggregate_paused: false,
+    aggregate_started: true,
     source_id: config.source,
     source_name: "Источник",
     created_at: config.anchor,
@@ -305,7 +306,12 @@ test("history checks distinguish coverage, suitability, request failure and manu
     name: "Настройки прогрева и модели",
   });
   await expect(settings).toHaveAttribute("tabindex", "0");
-  await page.getByText("Дополнительные настройки RCF", { exact: true }).click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Дополнительные настройки RCF",
+      exact: true,
+    }),
+  ).toBeVisible();
   await page.getByLabel("Размер выборки", { exact: true }).fill("2");
   await page.getByLabel("Порог начала оценки", { exact: true }).fill("2");
   const help = page.getByRole("button", { name: "Справка: Размер выборки" });
@@ -615,7 +621,12 @@ test("mock creation retains frozen exact payload/key across navigation and waits
     .check();
   await expect(includeEmpty).not.toBeChecked();
   await includeEmpty.check();
-  await page.getByText("Дополнительные настройки RCF", { exact: true }).click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Дополнительные настройки RCF",
+      exact: true,
+    }),
+  ).toBeVisible();
   await page
     .getByLabel("Начальное значение генератора", { exact: true })
     .fill("-9223372036854775808");
@@ -644,6 +655,7 @@ test("mock creation retains frozen exact payload/key across navigation and waits
   await page
     .getByRole("button", { name: "Создать детектор", exact: true })
     .click();
+  await page.getByRole("link", { name: "Обычный", exact: true }).click();
   await expect(page.getByLabel("Имя детектора", { exact: true })).toHaveValue(
     "Точный черновик",
   );
@@ -1139,7 +1151,12 @@ test("mock single aggregate combobox searches beyond fifty and keeps selection, 
   await page
     .getByRole("checkbox", { name: "Ускоренный прогрев", exact: true })
     .check();
-  await page.getByText("Дополнительные настройки RCF", { exact: true }).click();
+  await expect(
+    page.getByRole("heading", {
+      name: "Дополнительные настройки RCF",
+      exact: true,
+    }),
+  ).toBeVisible();
   await page
     .getByLabel("Начальное значение генератора", { exact: true })
     .fill("9223372036854775807");

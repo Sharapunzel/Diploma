@@ -11,10 +11,26 @@ export function activityTimeline(
       { start: Date.parse(window.start_utc), end: Date.parse(window.end_utc) },
     ]),
   );
+  const bridges = new Map<number, number>();
+  // Resolve long runs once, even when several series share the same gaps.
+  for (let i = windows.length - 1; hideEmpty && i >= 0; i--) {
+    const window = windows[i];
+    if (
+      window.empty_window &&
+      !window.anomalous &&
+      window.kind !== "unavailable" &&
+      !(keep && window.finding_id === keep)
+    ) {
+      const range = bounds.get(window.index)!;
+      bridges.set(range.start, bridges.get(range.end) ?? range.end);
+    }
+  }
   const items = windows.filter(
     (window) =>
       !hideEmpty ||
       !window.empty_window ||
+      window.anomalous ||
+      window.kind === "unavailable" ||
       (!!keep && window.finding_id === keep),
   );
   return {
@@ -23,9 +39,9 @@ export function activityTimeline(
     first: windows[0],
     last: windows.at(-1),
     follows(previous: DetectorActivityWindow, current: DetectorActivityWindow) {
-      return (
-        bounds.get(previous.index)?.end === bounds.get(current.index)?.start
-      );
+      const end = bounds.get(previous.index)!.end;
+      const start = bounds.get(current.index)!.start;
+      return end === start || bridges.get(end) === start;
     },
   };
 }
@@ -51,18 +67,30 @@ export function activityValueScale(values: (string | null)[], height: number) {
     return label !== null && value ? [{ ...value, label }] : [];
   });
   if (!parts.length) return null;
-  const exponent = Math.min(...parts.map((value) => value.exponent));
+  const exponent = parts.reduce(
+    (min, value) => Math.min(min, value.exponent),
+    parts[0].exponent,
+  );
   const coordinates = new Map(
     parts.map(({ label, coefficient, exponent: own }) => [
       label,
       coefficient * 10n ** BigInt(own - exponent),
     ]),
   );
-  const ordered = [...coordinates.entries()].sort((a, b) =>
-    a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0,
-  );
-  const [lowLabel, low] = ordered[0];
-  const [highLabel, high] = ordered[ordered.length - 1];
+  let lowLabel = parts[0].label,
+    highLabel = lowLabel;
+  let low = coordinates.get(lowLabel)!,
+    high = low;
+  for (const [label, value] of coordinates) {
+    if (value < low) {
+      lowLabel = label;
+      low = value;
+    }
+    if (value >= high) {
+      highLabel = label;
+      high = value;
+    }
+  }
   return {
     low: lowLabel,
     high: highLabel,

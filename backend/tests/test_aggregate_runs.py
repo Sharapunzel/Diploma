@@ -72,6 +72,7 @@ def test_early_creation_and_atomic_publication(context, monkeypatch, entity):
                        actor, key)
         monkeypatch.setattr(api, "_preview", lambda *_: pytest.fail("unexpected recalculation"))
         card = api.create(request, actor, key)
+        api.aggregate_command(card.id, actor, str(uuid4()), "start")
         assert api.create(request, actor, key).id == card.id
         assert session.scalar(select(AggregateClosure).where(AggregateClosure.aggregate_id == card.id)) is None
         with pytest.raises(DomainError, match="недоступна"):
@@ -275,6 +276,7 @@ def test_staged_window_uses_active_time_after_long_queue(context, monkeypatch):
         digest = api.preview(body, actor=actor).rule_hash
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Budget", rule_hash=digest),
                           actor, uuid4().hex)
+        api.aggregate_command(card.id, actor, str(uuid4()), "start")
         for _ in range(10):
             if api.advance(card.id)["state"] == "preparing":
                 break
@@ -342,6 +344,7 @@ def staged_online(context, monkeypatch):
         api.repository.now = lambda: start + timedelta(seconds=1)
         card = api.create(CreateAggregateRequest(**body.model_dump(), name="Online", rule_hash=digest),
                           actor, uuid4().hex)
+        api.aggregate_command(card.id, actor, str(uuid4()), "start")
         assert card.next_index == 1
     with database.session_factory() as session:
         api = build_aggregate_service(session, catalog)

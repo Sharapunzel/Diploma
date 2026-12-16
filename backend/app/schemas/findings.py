@@ -8,7 +8,11 @@ UnitValue = Annotated[float, Field(ge=0, le=1)]
 TimeBasis = Literal["event_time", "availability_at", "backend_processed_at_historical"]
 
 
+FindingKind = Literal["general", "entity"]
+
+
 class FindingFilters(BaseModel):
+    kind: FindingKind | None = None
     timestamp_from: AwareDatetime
     timestamp_to: AwareDatetime
     detector_id: UUID | None = None
@@ -54,6 +58,11 @@ class FindingContribution(BaseModel):
 
 
 class FindingRow(BaseModel):
+    kind: FindingKind = "general"
+    entity_key: str | None = None
+    entity_field: str | None = None
+    entity_value_json: str | None = None
+    entity_value_type: str | None = None
     id: UUID
     detector_id: UUID
     detector_name: str | None
@@ -73,7 +82,25 @@ class FindingRow(BaseModel):
         return value.astimezone(UTC) if value is not None else None
 
 
+class HistoryTrack(BaseModel):
+    detector_id: UUID
+    detector_name: str | None
+    kind: FindingKind
+    warmup_start: datetime | None
+    warmup_end: datetime | None
+    available: list[tuple[datetime, datetime]]
+    cleared: list[tuple[datetime, datetime]]
+
+
+class FindingOverview(BaseModel):
+    windows: int
+    events: int | None
+    counts: list[int]
+    tracks: list[HistoryTrack]
+
+
 class FindingPage(BaseModel):
+    overview: FindingOverview | None = None
     items: list[FindingRow]
     total: int
     limit: int
@@ -85,7 +112,17 @@ class FindingDetector(BaseModel):
     detector_name: str | None
 
 
+class PersonalNorm(BaseModel):
+    median: list[str]
+    mad: list[str]
+    scale: list[str]
+    period_start_utc: datetime
+    period_end_utc: datetime
+
+
 class FindingFeature(BaseModel):
+    model_input: str | None = None
+    expected_origin: Literal["aws_rcf", "preceding_median"] | None = None
     key: str
     name: str
     actual: str | None
@@ -98,7 +135,31 @@ class FindingEventRange(BaseModel):
     timestamp_to: datetime
 
 
+class FrequentValue(BaseModel):
+    field: str
+    value: str
+    count: int
+
+
+class FindingStatistics(BaseModel):
+    status: Literal["complete", "partial", "unavailable", "empty"]
+    deleted: bool = False
+    count: int | None = None
+    per_minute: float | None = None
+    counts: list[int] = Field(default_factory=list)
+    frequent: list[FrequentValue] = Field(default_factory=list)
+
+
 class FindingCard(FindingRow):
+    event_count: int | None = None
+    completeness: str | None = None
+    quality_reason: str | None = None
+    original_features: list[FindingFeature] = Field(default_factory=list)
+    initial_norm: PersonalNorm | None = None
+    current_norm_before: PersonalNorm | None = None
+    timezone: str | None = None
+    midpoint_utc: datetime | None = None
+    zeroed_features: list[str] = Field(default_factory=list)
     aggregate_name: str | None
     source_id: UUID | None
     event_range: FindingEventRange | None

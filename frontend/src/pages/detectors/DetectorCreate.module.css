@@ -17,11 +17,8 @@
   display: grid;
   align-content: start;
   gap: 12px;
-  max-height: clamp(11rem, 38dvh, 27rem);
   min-width: 0;
   padding: 4px 8px 4px 4px;
-  overflow: auto;
-  scrollbar-gutter: stable;
 }
 
 .settingsTiles {

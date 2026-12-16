@@ -123,7 +123,20 @@ def build_detector_service(session, catalog):
         models=BoundedModelFactory(transport=RUNTIME))
 
 
-def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup):
+def takeover_after_skip(setup, coordinator, identity):
+    global OWNER
+    previous = OWNER
+    pid = coordinator.acquire()
+    assert pid and pid != previous.backend_pid
+    with setup.database.session_factory.begin() as session:
+        OWNER = SqlAlchemyDetectorRepository(session).acquire_owner(uuid4(), pid)
+    assert OWNER.generation > previous.generation
+    with setup.database.session_factory() as session:
+        build_detector_service(session, setup.catalog).recover(identity)
+
+
+@pytest.mark.parametrize("gap", [0, 3])
+def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup, gap, coordinator):
     """Saved entity points -> one RCF -> mid-window resume -> finding snapshot."""
     from app.aggregation.entities import entity_key
     from app.models import Aggregate, AggregateEntity, AggregateSchedule, EntityAggregatePoint
@@ -131,6 +144,7 @@ def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup):
 
     database, catalog = setup.database, setup.catalog
     anchor, duration = setup.anchor, 10
+    working = 18 + gap
     schedule_id, aggregate_id = uuid4(), uuid4()
     rule = {"features": [
         {"key": "fraction", "name": "Fraction", "op": "sum", "field": "network.bytes"},
@@ -142,8 +156,9 @@ def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup):
         values[name] = entity_key(setup.source_id, "user.name", "string", encoded)
     with database.session_factory.begin() as session:
         session.add(AggregateSchedule(id=schedule_id, source_identity=setup.source_id,
-            anchor_utc=anchor, duration_seconds=duration, next_index=19,
-            semantic_basis="event_time", bootstrap_at=anchor, online_start_index=0))
+            anchor_utc=anchor, duration_seconds=duration, next_index=working + 1,
+            semantic_basis="event_time", bootstrap_at=anchor, online_start_index=working if gap else 0,
+            scan_cycle=1))
         session.flush()
         aggregate = Aggregate(id=aggregate_id, schedule_id=schedule_id,
             name="Two personal histories", source_identity=setup.source_id,
@@ -160,7 +175,7 @@ def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup):
         session.flush()
         build_aggregate_service(session, catalog).repository.add_retention_state(
             aggregate, anchor, enabled=False)
-        for index in range(19):
+        for index in (*range(18), working):
             start = anchor + timedelta(seconds=index * duration)
             end = start + timedelta(seconds=duration)
             closure_id = uuid4()
@@ -182,7 +197,7 @@ def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup):
                 if name == "alice":
                     fraction = 0.001 if index % 2 == 0 else 0.00102
                     signed = -10 + index % 3
-                    if index == 18:
+                    if index == working:
                         fraction, signed = 0.02, -80
                 else:
                     fraction = 1000 + (index * 7) % 17
@@ -221,10 +236,31 @@ def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup):
         card = service.public_card(identity)
         assert card.entity_history.selected_inputs == 32
         assert card.first_evaluation_start_utc == anchor + timedelta(seconds=180)
+        if gap:
+            from app.models import DetectorEntityState
+
+            def norms():
+                return session.execute(select(DetectorEntityState.entity_key, DetectorEntityState.state)
+                    .where(DetectorEntityState.detector_id == identity)
+                    .order_by(DetectorEntityState.entity_key)).all()
+
+            checkpoint = service.state(identity)["detector"]["checkpoint"]
+            before = norms()
+            skip = service.advance_one(identity)
+            assert skip["reason"] == "empty_history_tail", skip
+            skipped = service.state(identity)["detector"]
+            assert skipped["checkpoint"] == checkpoint and norms() == before
+            assert skipped["consumed_index"] == working - 1 and skipped["evaluated_index"] is None
+            assert service.public_card(identity).last_consumed.reason.code == "empty_history_tail"
+
+    if gap:
+        takeover_after_skip(setup, coordinator, identity)
+    with database.session_factory() as session:
+        service = build_detector_service(session, catalog)
         first = service.advance_one(identity)
         assert first["state"] == "evaluated", first
         mid = service.state(identity)["detector"]
-        assert mid["consumed_index"] == 18 and mid["consumed_entity_key"] is not None
+        assert mid["consumed_index"] == working and mid["consumed_entity_key"] is not None
         service.stop(identity)
         service.start(identity)
         service.begin_start(identity)
@@ -235,9 +271,14 @@ def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup):
         second = service.advance_one(identity)
         assert second["state"] == "evaluated", second
         final = service.state(identity)["detector"]
-        assert final["consumed_index"] == 18 and final["consumed_entity_key"] is None
+        assert final["consumed_index"] == working and final["consumed_entity_key"] is None
+        assert any(row["first_index"] == working and row["reason"] == "manual_resume"
+                   for row in service.repository.recovery(identity))
         outcomes = list(session.scalars(select(DetectorOutcome).where(
             DetectorOutcome.detector_id == identity).order_by(DetectorOutcome.revision)))
+        if gap:
+            assert outcomes[0].reason == "empty_history_tail" and outcomes[0].data["first_index"] == 18
+            outcomes = outcomes[1:]
         assert len(outcomes) == 2
         assert {row.entity_point_id for row in outcomes} == {first["point_id"], second["point_id"]}
         assert service.advance_one(identity)["state"] == "waiting"
@@ -311,6 +352,7 @@ def setup(database, catalog, request):
         aggregate.preview(body, actor=UUID(int=1))
         card = aggregate.create(CreateAggregateRequest(**body.model_dump(), name="Synthetic count",
             rule_hash=checked.rule_hash), UUID(int=1), str(uuid4()))
+        aggregate.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
     return SimpleNamespace(card=card, anchor=anchor, cutoff=now - timedelta(seconds=120),
                            database=database, catalog=catalog, source_id=source_id,
                            connection_id=connection_id, kind=kind, duration=duration)
@@ -412,6 +454,46 @@ def test_warmup_and_first_working_finding(setup, accelerated):
     checkpoint = stored(setup, identity)["checkpoint"]
     assert advance(setup, identity)["reason"] == "working_point_pending"
     assert stored(setup, identity)["checkpoint"] == checkpoint
+
+
+def test_confirmed_history_tail_resumes_saved_rcf_on_the_first_online_point(setup, coordinator):
+    from app.models import AggregateSchedule
+
+    online = setup.card.online_start_index
+    for index in range(online - 34, online - 1):
+        point(setup, index, 1 + index % 3, observed=2)
+    first = point(setup, online, 80, observed=2)
+    with setup.database.session_factory() as session:
+        service = build_detector_service(session, setup.catalog)
+        identity = service.command("create", UUID(int=1), str(uuid4()), payload={
+            "aggregate_id": str(setup.card.id), "name": "Empty suffix",
+            "config": {"sample_size": 16, "output_after": 16, "trees": 20},
+            "history_mode": "manual",
+            "history_start_utc": (setup.anchor + timedelta(seconds=online - 34)).isoformat(),
+            "history_end_utc": (setup.anchor + timedelta(seconds=online - 2)).isoformat(),
+            "evaluation_mode": "after_warmup"})["detector_id"]
+        plan = prepare(service, identity)
+        assert plan["state"] == "prepared", plan
+        assert plan["plan"]["evaluation_start_index"] == online - 2
+        assert service.warmup(identity) == {"state": "ready"}
+        assert service.advance_one(identity)["state"] == "evaluated"
+        assert service.advance_one(identity)["reason"] == "history_tail_pending"
+    before = stored(setup, identity)
+    with setup.database.session_factory.begin() as session:
+        schedule = session.get(AggregateSchedule, setup.card.schedule_id)
+        schedule.scan_cycle = 1
+        schedule.next_index = online + 1
+    assert advance(setup, identity)["reason"] == "empty_history_tail"
+    skipped = stored(setup, identity)
+    assert skipped["consumed_index"] == online - 1
+    assert skipped["evaluated_index"] == before["evaluated_index"] == online - 2
+    assert skipped["checkpoint"] == before["checkpoint"]
+    takeover_after_skip(setup, coordinator, identity)
+    assert stored(setup, identity)["checkpoint"] == before["checkpoint"]
+    result = advance(setup, identity)
+    assert result["state"] == "evaluated" and result["point_id"] == first
+    assert stored(setup, identity)["evaluated_index"] == online
+    assert advance(setup, identity)["state"] == "waiting"
 
 
 def test_fixed_model_keeps_warmup_snapshot_across_new_inputs_and_restart(setup):

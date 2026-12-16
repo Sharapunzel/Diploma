@@ -134,6 +134,7 @@ def create(context, catalog, start, size):
         service.repository.now = lambda: start + timedelta(seconds=1)
         card = service.create(CreateAggregateRequest(**body.model_dump(), name="Throughput",
             rule_hash=checked.rule_hash), actor, uuid4().hex)
+        service.aggregate_command(card.id, actor, str(uuid4()), "start")
         assert card.next_index == 1
         return card
 

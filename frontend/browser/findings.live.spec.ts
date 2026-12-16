@@ -127,7 +127,7 @@ for (const role of ["admin", "guest"] as const) {
       ).toBeVisible();
       await expect(
         page.getByRole("button", { name: "Работа детектора" }),
-      ).toHaveCount(0);
+      ).toBeVisible();
     }
     await expect(primary).toContainText("Запоздалая оценка");
     await expect(
@@ -138,6 +138,9 @@ for (const role of ["admin", "guest"] as const) {
       await expect(
         timeline.getByRole("heading", { name: "Детекторы" }),
       ).toHaveCount(0);
+      await expect(
+        timeline.getByText("Исходные события", { exact: false }),
+      ).toContainText("2");
       await page.screenshot({
         path: test.info().outputPath("findings-page.png"),
         animations: "disabled",
@@ -170,8 +173,10 @@ for (const role of ["admin", "guest"] as const) {
     await expect(
       details.getByText("1152921504606846976,75", { exact: true }),
     ).toBeVisible();
-    await expect(details.getByText("0,003", { exact: true })).toBeVisible();
-    await expect(details.getByText("0,004", { exact: true })).toBeVisible();
+    await expect(details.getByText("0", { exact: true }).first()).toBeVisible();
+    await expect(
+      details.getByText("Состав подтверждён полностью · 2"),
+    ).toBeAttached();
     await expect(
       details.getByRole("list", { name: "Доли вкладов признаков" }),
     ).toContainText("75");
@@ -273,6 +278,7 @@ for (const role of ["admin", "guest"] as const) {
       const response = await searched;
       expect(response.ok()).toBeTruthy();
       expect(response.request().postDataJSON()).toMatchObject({
+        finding_id: fixture.findings.primary,
         timestamp_from: fixture.from,
         timestamp_to: fixture.to,
       });
@@ -281,6 +287,7 @@ for (const role of ["admin", "guest"] as const) {
         items: { fields: { message: string } }[];
       };
       expect(body.items.map(({ fields }) => fields.message).sort()).toEqual([
+        "findings-filtered",
         "findings-late",
         "findings-max",
         "findings-min",
@@ -289,6 +296,39 @@ for (const role of ["admin", "guest"] as const) {
     await expect(
       page.getByText(fixture.source_name, { exact: true }),
     ).toBeVisible();
+    await expect(page.getByText("В расчёте", { exact: true })).toHaveCount(2);
+    await expect(page.getByText("Отсеяно правилом")).toBeVisible();
+    await expect(page.getByText("Опоздало")).toBeVisible();
+    await expect(
+      page.getByText(/Состав подтверждён полностью · 2/),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Фильтры и поля" }).click();
+    const refreshed = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname ===
+        "/api/v1/findings/" + fixture.findings.primary + "/statistics",
+    );
+    const repeated = eventSearch(page, fixture.source);
+    await page
+      .getByRole("dialog", { name: "Фильтры и поля" })
+      .getByRole("button", { name: "Искать", exact: true })
+      .click();
+    expect((await repeated).ok()).toBeTruthy();
+    expect(await (await refreshed).json()).toMatchObject({
+      status: "complete",
+      count: 2,
+    });
+    await expect(
+      page.getByText(/Состав подтверждён полностью · 2/),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("dialog", { name: "Фильтры и поля" }),
+    ).toBeHidden();
+    if (capture)
+      await page.screenshot({
+        path: test.info().outputPath("four-events.png"),
+        animations: "disabled",
+      });
     await page.getByRole("link", { name: "Обычный поиск" }).click();
     await expect(
       page.getByText("Выберите источник для просмотра событий."),
@@ -467,9 +507,11 @@ test("the same archived activity is shown on the detector card and in findings",
   const card = page.getByRole("region", { name: "Работа детектора" });
   const hideInCard = card.getByRole("checkbox", { name: "Скрыть пустые окна" });
   await expect(hideInCard).toBeChecked();
-  await expect(figure.getByRole("img", { name: /подставлен 0/ })).toHaveCount(
-    0,
-  );
+  const cursor = figure.getByRole("slider", { name: "Окно графика" });
+  await expect(cursor).toHaveAttribute("aria-valuemax", "6");
+  await expect(
+    figure.locator("[data-window-mark]:not([data-anomaly])"),
+  ).toHaveCount(0);
   await figure
     .getByRole("button", { name: /Аномальное окно/ })
     .first()
@@ -482,7 +524,7 @@ test("the same archived activity is shown on the detector card and in findings",
     animations: "disabled",
   });
   await hideInCard.focus();
-  const hiddenPath = await figure
+  let hiddenPath = await figure
     .locator("[data-series=actual] path")
     .getAttribute("d");
   await card.screenshot({
@@ -490,10 +532,14 @@ test("the same archived activity is shown on the detector card and in findings",
     animations: "disabled",
   });
   await hideInCard.uncheck();
-  await expect(figure.getByRole("img", { name: /подставлен 0/ })).toHaveCount(
-    1,
-  );
-  const original = await figure
+  await expect(cursor).toHaveAttribute("aria-valuemax", "7");
+  await cursor.press("End");
+  await cursor.press("ArrowLeft");
+  await expect(cursor).toHaveAttribute("aria-valuetext", /недоступно/);
+  await cursor.press("ArrowLeft");
+  await expect(cursor).toHaveAttribute("aria-valuetext", /подставлен 0/);
+  await cursor.press("Escape");
+  let original = await figure
     .locator("[data-series=actual] path")
     .getAttribute("d");
   expect(
@@ -506,9 +552,20 @@ test("the same archived activity is shown on the detector card and in findings",
     .fill(saved.start.slice(0, 16));
   await card.getByRole("button", { name: "Показать период" }).click();
   await expect(hideInCard).not.toBeChecked();
-  await expect(figure.getByRole("img", { name: /подставлен 0/ })).toHaveCount(
-    1,
-  );
+  const actual = figure.locator("[data-series=actual] path");
+  await expect(actual).not.toHaveAttribute("d", original!);
+  original = await actual.getAttribute("d");
+  await hideInCard.check();
+  await expect(actual).not.toHaveAttribute("d", hiddenPath!);
+  hiddenPath = await actual.getAttribute("d");
+  await hideInCard.uncheck();
+  await expect(cursor).toHaveAttribute("aria-valuemax", "7");
+  await cursor.press("End");
+  await cursor.press("ArrowLeft");
+  await expect(cursor).toHaveAttribute("aria-valuetext", /недоступно/);
+  await cursor.press("ArrowLeft");
+  await expect(cursor).toHaveAttribute("aria-valuetext", /подставлен 0/);
+  await cursor.press("Escape");
   await expect(
     page.getByRole("heading", { name: "Настройки процесса детектора" }),
   ).toBeVisible();
@@ -526,10 +583,13 @@ test("the same archived activity is shown on the detector card and in findings",
     path: test.info().outputPath("detector-work-card.png"),
     animations: "disabled",
   });
-  await page.getByRole("region", { name: "Статус" }).screenshot({
-    path: test.info().outputPath("detector-status-card.png"),
-    animations: "disabled",
-  });
+  await page
+    .getByRole("region", { name: "Статус" })
+    .locator("..")
+    .screenshot({
+      path: test.info().outputPath("detector-status-card.png"),
+      animations: "disabled",
+    });
   await page
     .getByRole("heading", { name: "Агрегат и признаки" })
     .locator("xpath=../..")
@@ -601,21 +661,23 @@ test("the same archived activity is shown on the detector card and in findings",
     page.getByText("Находок по выбранным фильтрам нет"),
   ).toBeVisible();
   expect(reads.at(-1)!.searchParams.has("confidence_min")).toBe(false);
-  await figure.getByRole("img", { name: /Пропущенное окно/ }).focus();
+  await cursor.press("Home");
+  for (let i = 0; i < 3; i++) await cursor.press("ArrowRight");
+  await expect(cursor).toHaveAttribute("aria-valuetext", /Пропущенное окно/);
   await expect(
     page.getByRole("tooltip").filter({ hasText: "деление на ноль" }),
   ).toBeVisible();
-  await figure.getByRole("img", { name: /подставлен 0/ }).focus();
+  await cursor.press("ArrowRight");
   await expect(
     page.getByRole("tooltip").filter({ hasText: "подставлен 0" }),
   ).toBeVisible();
   await hide.check();
-  await expect(figure.getByRole("img", { name: /подставлен 0/ })).toHaveCount(
-    0,
-  );
-  await expect(
-    figure.getByRole("img", { name: /Пропущенное окно/ }),
-  ).toHaveCount(1);
+  await expect(cursor).toHaveAttribute("aria-valuemax", "6");
+  await cursor.press("End");
+  await cursor.press("ArrowLeft");
+  await cursor.press("ArrowLeft");
+  await expect(cursor).toHaveAttribute("aria-valuetext", /Пропущенное окно/);
+  await cursor.press("Escape");
   await expect(figure.locator("[data-series=actual] path")).toHaveAttribute(
     "d",
     hiddenPath!,
@@ -663,7 +725,7 @@ test("the same archived activity is shown on the detector card and in findings",
     .getByRole("button", { name: "На графике детектора", exact: true })
     .click();
   await expect(figure.locator('button[data-highlighted="true"]')).toBeFocused();
-  expect(reads.at(-1)?.searchParams.has("focus_at")).toBe(true);
+  expect(reads.at(-1)?.searchParams.has("focus_at")).toBe(false);
 
   await page.setViewportSize({ width: 1400, height: 550 });
   await results.evaluate((element) =>
@@ -696,7 +758,7 @@ test("the same archived activity is shown on the detector card and in findings",
   expect(
     new URL((await multiple).url()).searchParams.getAll("detector_ids"),
   ).toEqual([saved.detector, saved.regular_only]);
-  await expect(switcher).toHaveCount(0);
+  await expect(switcher).toBeVisible();
 
   await page.getByRole("button", { name: "Фильтры", exact: true }).click();
   await dialog
@@ -706,16 +768,273 @@ test("the same archived activity is shown on the detector card and in findings",
     .click();
   await dialog.getByRole("button", { name: "Применить", exact: true }).click();
   await switcher.getByRole("button", { name: "Работа детектора" }).click();
-  await expect(figure.getByRole("img", { name: /Обычное окно/ })).toHaveCount(
-    1,
-  );
+  await expect(cursor).toHaveAttribute("aria-valuemax", "1");
+  await expect(cursor).toHaveAttribute("aria-valuetext", /Обычное окно/);
   await page.getByRole("button", { name: "Фильтры", exact: true }).click();
-  await dialog.locator(".ant-select").hover();
+  await dialog.locator('.ant-select[aria-label="Детектор"]').hover();
   await dialog.locator(".ant-select-clear").click();
   await dialog.getByRole("button", { name: "Применить", exact: true }).click();
   await expect(figure).toHaveCount(0);
-  await expect(switcher).toHaveCount(0);
+  await expect(switcher).toBeVisible();
   await expect(
     page.getByRole("region", { name: "Таймлайн находок" }),
   ).toBeVisible();
+});
+
+test("all entity windows and findings across page boundaries, typed path and personal norms", async ({
+  page,
+}) => {
+  test.setTimeout(150000);
+  await page.setViewportSize({ width: 1400, height: 1000 });
+  await loginFindings(page, config.username);
+  const series = fixture.series;
+  const shot = (name: string) =>
+    page.screenshot({
+      path: test.info().outputPath(name + ".png"),
+      animations: "disabled",
+    });
+  await page.goto("/detectors/" + series.detector);
+  const status = page.getByRole("region", { name: "Статус" });
+  await expect(status).toBeVisible();
+  await status.locator("..").screenshot({
+    path: test.info().outputPath("entity-status.png"),
+    animations: "disabled",
+  });
+  const label = await page
+    .getByRole("button", { name: "C:\\Logs\\daily" })
+    .innerText();
+  const panel = page.getByRole("region", { name: "Работа детектора" });
+  await panel
+    .getByLabel("Начало периода оценок", { exact: true })
+    .fill(series.start.slice(0, 16));
+  await panel.getByRole("button", { name: "Показать период" }).click();
+  const choose = page.getByRole("combobox", { name: "Сущность на графике" });
+  await choose.fill(label);
+  await page
+    .locator(".ant-select-dropdown:visible")
+    .getByText(label, { exact: true })
+    .click();
+  const graph = page.getByRole("figure", { name: "Оценки окон детектора" });
+  const marks = graph.locator("[data-window-mark]");
+  const cursor = graph.getByRole("slider");
+  await expect(cursor).toHaveAttribute("aria-valuemax", "316");
+  await expect(marks).toHaveCount(102);
+  await expect(
+    graph.locator("[data-window-mark]:not([data-anomaly])"),
+  ).toHaveCount(0);
+  const line = graph.locator("[data-series=actual] path");
+  expect((await line.getAttribute("d"))!.split("M").length).toBe(2);
+  const hide = panel.getByRole("checkbox", { name: "Скрыть пустые окна" });
+  await hide.uncheck();
+  await expect(cursor).toHaveAttribute("aria-valuemax", "320");
+  await expect(marks).toHaveCount(102);
+  expect((await line.getAttribute("d"))!.split("M").length).toBe(3);
+  await hide.check();
+  await panel
+    .getByRole("combobox", { name: "Признак на графике" })
+    .press("ArrowDown");
+  await page
+    .locator(".ant-select-dropdown:visible")
+    .getByText("Входы · начальная", { exact: true })
+    .click();
+  await expect(cursor).toHaveAttribute("aria-valuemax", "316");
+  await expect(marks).toHaveCount(102);
+  await expect(
+    panel.getByTitle("Входы · начальная", { exact: true }),
+  ).toBeVisible();
+  await expect(panel.locator('[aria-busy="true"]')).toHaveCount(0);
+  await panel.screenshot({
+    path: test.info().outputPath("entity-period-320.png"),
+    animations: "disabled",
+  });
+  await marks.first().press("Enter");
+  await expect(page).toHaveURL(/findings\?.*feature=entity%3Ainitial%3Acount/);
+  const active = page.locator('tr[data-highlighted="true"]');
+  await expect(active).toContainText("daily");
+  await expect(graph.locator('[data-highlighted="true"]')).toHaveCount(1);
+  const focused = graph.locator('[data-highlighted="true"]');
+  const finding = await focused.getAttribute("data-finding-id");
+  await choose.press("ArrowDown");
+  await page
+    .locator(".ant-select-dropdown:visible")
+    .getByText("C:\\Logs\\rare", { exact: true })
+    .click();
+  await expect(cursor).toHaveAttribute("aria-valuemax", "6");
+  await expect(focused).toHaveCount(0);
+  await active
+    .getByRole("button", { name: "На графике детектора", exact: true })
+    .click();
+  await expect(focused).toHaveAttribute("data-finding-id", finding!);
+  await expect(focused).toBeFocused();
+  await expect(cursor).toHaveAttribute("aria-valuemax", "316");
+  const restoredPanel = page.getByRole("region", { name: "Работа детектора" });
+  await expect(restoredPanel.getByTitle(label, { exact: true })).toBeVisible();
+  await restoredPanel.screenshot({
+    path: test.info().outputPath("same-finding-return.png"),
+    animations: "disabled",
+  });
+  const empty = page.getByRole("checkbox", { name: "Скрыть пустые окна" });
+  await empty.uncheck();
+  await expect(cursor).toHaveAttribute("aria-valuemax", "320");
+  const nav = page.getByRole("navigation", { name: "Основное меню" });
+  await nav.getByRole("link", { name: "Агрегаты", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Создать агрегат" }),
+  ).toBeVisible();
+  await nav.getByRole("link", { name: "Находки", exact: true }).click();
+  await expect(active).toContainText("daily");
+  await expect(empty).not.toBeChecked();
+  await expect(cursor).toHaveAttribute("aria-valuemax", "320");
+  await expect(graph.locator('[data-highlighted="true"]')).toHaveCount(1);
+  await expect(
+    page.getByTitle("Входы · начальная", { exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("navigation", { name: "График в находках" })
+    .getByRole("button", { name: "Находки", exact: true })
+    .click();
+  const windows = page.locator('[id^="finding-window-"]');
+  await expect(windows).toHaveCount(series.total);
+  await expect(page.locator('[data-lane="1"]').first()).toBeVisible();
+  await page
+    .getByTestId("workspace-content")
+    .evaluate((el) => el.scrollTo(0, 0));
+  await shot("dense-tracks");
+  await windows.last().press("Enter");
+  await expect(active).toHaveAttribute(
+    "id",
+    (await windows.last().getAttribute("id"))!.replace(
+      "finding-window-",
+      "finding-row-",
+    ),
+  );
+  await active.getByRole("button", { name: "Активность файлов" }).click();
+  const dialog = page.getByRole("dialog", { name: "Подробности находки" });
+  const header = dialog.getByRole("columnheader", { name: /Факт/ }).first();
+  await header.click();
+  const more = dialog.getByRole("button", {
+    name: "Ожидаемое по начальной норме · Входы",
+  });
+  await more.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await more.press("Enter");
+  const popover = page
+    .locator(".ant-popover:visible")
+    .filter({ hasText: "MAD" });
+  await expect(popover).toContainText("Медиана · 12");
+  await expect(popover).toContainText("MAD · 0");
+  await expect(popover).toContainText("Масштаб · 3");
+  await expect(popover).toHaveCSS("opacity", "1");
+  await expect(popover).not.toHaveClass(/-enter|-appear/);
+  await shot("norm-details");
+  await more.click();
+  const norms = dialog.getByRole("columnheader", {
+    name: "Текущая норма до оценки",
+  });
+  await norms.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await shot("paired-inputs");
+  await dialog.getByRole("button", { name: "Подробнее" }).press("Enter");
+  const legend = page.getByRole("dialog", { name: "Все вклады признаков" });
+  await expect(legend.getByRole("listitem")).toHaveCount(4);
+  await expect(
+    legend.getByText("Входы · текущая", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    legend.getByText("Ошибки · начальная", { exact: true }),
+  ).toBeVisible();
+  await expect(legend).not.toHaveClass(/-enter|-appear/);
+  await shot("all-contributions");
+  await legend.getByRole("button", { name: "Закрыть список" }).click();
+  await expect(dialog).toBeVisible();
+});
+
+test("rare entity history is filtered before pagination and the selected point opens", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1400, height: 1000 });
+  await loginFindings(page, config.username);
+  const series = fixture.series;
+  await page.goto("/aggregates/entities");
+  const catalog = page.getByRole("region", { name: "Список агрегатов" });
+  await catalog.getByRole("button", { name: "Фильтры", exact: true }).click();
+  await page.getByLabel("Поиск агрегатов по имени").fill("Активность по пути");
+  const filtered = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return (
+      url.pathname === "/api/v1/aggregates" &&
+      url.searchParams.get("q") === "Активность по пути"
+    );
+  });
+  await page.getByRole("button", { name: "Применить фильтры" }).click();
+  expect(await (await filtered).json()).toMatchObject({
+    total: 1,
+    items: [{ id: series.aggregate }],
+  });
+  await catalog.getByRole("link", { name: "Активность по пути" }).click();
+  const path = "C:\\Logs\\rare";
+  const searched = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return (
+      url.pathname === "/api/v1/aggregates/" + series.aggregate + "/entities" &&
+      url.searchParams.get("q") === path
+    );
+  });
+  await page.getByRole("combobox", { name: "Значение сущности" }).fill(path);
+  expect(await (await searched).json()).toMatchObject({
+    total: 1,
+    items: [{ value_json: JSON.stringify(path) }],
+  });
+  await expect(
+    page.locator(".ant-select-dropdown:visible").getByText(/rare/),
+  ).toBeVisible();
+  await page.screenshot({
+    path: test.info().outputPath("aggregate-path-search.png"),
+    animations: "disabled",
+  });
+  await page.locator(".ant-select-dropdown:visible").getByText(/rare/).click();
+  const history = page.getByRole("region", { name: "Сохранённые точки" });
+  const checkbox = history.getByRole("checkbox", {
+    name: "Скрыть пустые окна",
+  });
+  await expect(checkbox).toBeChecked();
+  await expect(history).toContainText("Окна 1–3 из 6");
+  await history.getByTitle("2", { exact: true }).click();
+  await expect(history).toContainText("Окна 4–6 из 6");
+  const point = history.getByRole("button", { name: "Выбрать окно 120" });
+  await point.evaluate((el) => el.scrollIntoView({ block: "center" }));
+  await page.screenshot({
+    path: test.info().outputPath("rare-history.png"),
+    animations: "disabled",
+  });
+  const pointId = await point
+    .locator("xpath=ancestor::tr")
+    .locator("code")
+    .first()
+    .innerText();
+  await point.click();
+  const details = page.getByRole("dialog", { name: "Точка " + pointId });
+  await expect(details).toBeVisible();
+  await expect
+    .poll(() =>
+      details.evaluate((dialog) => dialog.contains(document.activeElement)),
+    )
+    .toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(details).toBeHidden();
+  await expect(point).toBeFocused();
+  const before = await checkbox.evaluate(
+    (el) =>
+      el.getBoundingClientRect().top +
+      document.querySelector("#main")!.scrollTop,
+  );
+  await checkbox.press("Space");
+  await expect(history).toContainText("Окна 1–3 из 320");
+  await expect(checkbox).toBeFocused();
+  const after = await checkbox.evaluate(
+    (el) =>
+      el.getBoundingClientRect().top +
+      document.querySelector("#main")!.scrollTop,
+  );
+  expect(Math.abs(after - before)).toBeLessThan(2);
+  await expect(checkbox).not.toBeChecked();
+  await expect(history).toContainText("Сущность отсутствовала");
 });

@@ -262,6 +262,7 @@ def test_entity_source_to_saved_finding(context, request):
                                             rule_hash=service.validate(body).rule_hash)
         service.preview(body, actor=UUID(int=1))
         card = service.create(definition, UUID(int=1), uuid4().hex)
+        service.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
     turns(context, card.id, 80)
     runtime = ModelRuntime()
     request.addfinalizer(runtime.close)

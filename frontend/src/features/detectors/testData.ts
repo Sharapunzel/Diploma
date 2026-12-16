@@ -11,6 +11,7 @@ export function fixture() {
     aggregate_semantic_basis: "event_time",
     aggregate_execution_mode: "current",
     aggregate_paused: false,
+    aggregate_started: true,
     source_id: id,
     source_name: "Источник",
     created_at: at,

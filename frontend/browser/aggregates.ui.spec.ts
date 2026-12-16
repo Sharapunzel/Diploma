@@ -323,33 +323,13 @@ test("shows measured budget diagnostics and a terminal uncomputed lookup without
     return route.fulfill({ json: aggregate });
   });
   await page.goto(`/aggregates/${MOCK}`);
-  const current = page.getByText(/Ожидание процесса/);
-  await expect(
-    page.getByText(/Обработано событий 8192 из 16384/),
-  ).toBeVisible();
+  const current = page.getByText("Текущее окно", { exact: true });
   await expect(current).toBeVisible();
-  await diagnosticViewport(page, current, "task64-current-process", {
-    count: 0,
-    limit: 1,
-  });
-  const budget = page
-    .getByRole("region", { name: "Оценка ресурсов", exact: true })
-    .first();
+  await expect(page.getByText("Часовой пояс", { exact: true })).toBeVisible();
   await expect(
-    budget.getByRole("heading", { name: "Пороги", exact: true }),
-  ).toBeVisible();
-  await expect(
-    budget.getByRole("heading", {
-      name: "Последний фактический расчёт",
-      exact: true,
-    }),
-  ).toBeVisible();
-  await expect(budget.getByText("Рассчитано", { exact: true })).toBeVisible();
-  await expect(
-    budget.getByText(/Полная online-задержка.*Ещё не измерено/),
-  ).toBeVisible();
-  await expect(budget.getByText(/Обработано событий: 2/)).toBeVisible();
-  await expect(budget.getByText(/RSS.*104857600.*125829120/)).toBeVisible();
+    page.getByRole("region", { name: "Оценка ресурсов" }),
+  ).toHaveCount(0);
+  await expect(page.getByText("Пороги", { exact: true })).toHaveCount(0);
   const graph = page.getByRole("region", {
     name: "График сохранённых точек",
     exact: true,
@@ -392,6 +372,7 @@ test("shows measured budget diagnostics and a terminal uncomputed lookup without
     ),
   ).toBeVisible();
   await expect(detail.getByText(/Диапазон ECS @timestamp/)).toHaveCount(0);
+  await page.keyboard.press("Escape");
   for (const theme of ["light", "dark"]) {
     await page.getByRole("button", { name: /^Аккаунт:/ }).click();
     for (
@@ -414,50 +395,14 @@ test("shows measured budget diagnostics and a terminal uncomputed lookup without
         document.documentElement.style.zoom = zoom;
       }, frame.zoom);
       const shots = { count: 0, limit: 10 };
-      const stem = `diagnostics-budget-${theme}-${frame.width}-${frame.height}-zoom${frame.zoom}`;
-      await diagnosticViewport(
-        page,
-        budget.getByRole("heading", {
-          name: "Оценка ресурсов",
-          level: 4,
+      const stem = `process-${theme}-${frame.width}-${frame.height}-zoom${frame.zoom}`;
+      await diagnosticViewport(page, current, stem, shots);
+      await page
+        .getByRole("button", {
+          name: `Выбрать точку ${terminal.id}`,
           exact: true,
-        }),
-        stem,
-        shots,
-      );
-      await diagnosticParts(
-        page,
-        budget
-          .getByRole("region", {
-            name: "Пороги расчёта",
-            exact: true,
-          })
-          .locator(":scope > h5, :scope > p"),
-        stem,
-        "thresholds",
-        shots,
-      );
-      await diagnosticParts(
-        page,
-        budget
-          .getByRole("region", {
-            name: "Последний фактический расчёт",
-            exact: true,
-          })
-          .locator(":scope > h5, :scope > p"),
-        stem,
-        "lastactual",
-        shots,
-      );
-      await diagnosticParts(
-        page,
-        budget
-          .getByRole("group", { name: "Ресурсы процесса" })
-          .locator(":scope > p"),
-        stem,
-        "process",
-        shots,
-      );
+        })
+        .click();
       await diagnosticParts(
         page,
         detail.getByRole("status").locator(":scope > p"),
@@ -466,6 +411,7 @@ test("shows measured budget diagnostics and a terminal uncomputed lookup without
         shots,
         true,
       );
+      await page.keyboard.press("Escape");
       expect(
         await page.evaluate(
           () => document.documentElement.scrollWidth <= innerWidth,
@@ -749,7 +695,7 @@ test("entity list, field editor and one selected series stay usable at both widt
   });
   await page.goto("/aggregates/entities");
   await expect(
-    page.getByRole("button", { name: "Создать агрегат сущностей" }),
+    page.getByRole("button", { name: "Создать агрегат", exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("link", { name: entityCard.name })).toBeVisible();
   for (const theme of ["light", "dark"] as const) {
@@ -894,10 +840,12 @@ test("entity list, field editor and one selected series stay usable at both widt
                     point,
                   },
                   window(1, "cleared"),
-                  window(2, "absent"),
+                  new URL(url).searchParams.has("hide_absent")
+                    ? window(3, "uncomputed")
+                    : window(2, "absent"),
                 ]
               : [window(3, "uncomputed")],
-          total: 4,
+          total: new URL(url).searchParams.has("hide_absent") ? 3 : 4,
         },
       });
     }
@@ -905,7 +853,7 @@ test("entity list, field editor and one selected series stay usable at both widt
   });
   await page.goto(`/aggregates/${MOCK}`);
   await page.getByRole("combobox", { name: "Значение сущности" }).click();
-  await page.getByText('"alice" · string').click();
+  await page.getByText("alice · string").click();
   await expect(
     page.getByRole("button", { name: "Выбрать окно 0" }),
   ).toBeVisible();
@@ -913,6 +861,10 @@ test("entity list, field editor and one selected series stay usable at both widt
     page.getByRole("region", { name: "Сохранённые точки" }),
   ).toContainText("выбранной сущности");
   await expect(page.getByText("Точка этой сущности очищена")).toBeVisible();
+  const hideEmpty = page.getByRole("checkbox", { name: "Скрыть пустые окна" });
+  await expect(hideEmpty).toBeChecked();
+  await expect(page.getByText("Окно не рассчитано")).toBeVisible();
+  await hideEmpty.uncheck();
   await expect(
     page.getByText("Сущность отсутствовала в закрытом окне"),
   ).toBeVisible();
@@ -946,11 +898,15 @@ test("entity list, field editor and one selected series stay usable at both widt
     animations: "disabled",
   });
   await page.getByRole("button", { name: "Выбрать окно 1" }).click();
-  await expect(page.getByText("UUID очищенной точки:")).toBeVisible();
+  await expect(page.getByRole("dialog")).toContainText(
+    "Точка этой сущности очищена",
+  );
+  await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Выбрать окно 2" }).click();
-  await expect(
-    page.getByText("Нуль не подставляется", { exact: false }),
-  ).toBeVisible();
+  await expect(page.getByRole("dialog")).toContainText(
+    "Сущность отсутствовала в закрытом окне",
+  );
+  await page.keyboard.press("Escape");
   await page.getByTitle("2", { exact: true }).click();
   await expect(
     page.getByRole("button", { name: "Выбрать окно 3" }),
@@ -1191,12 +1147,11 @@ test("responsive unified initial-history/online points, pagination, not-ready lo
   await expect(
     page.getByRole("region", { name: "Подробности выбранной точки" }),
   ).toBeVisible();
+  await page.keyboard.press("Escape");
   await expect(
     page.getByRole("img", { name: /^График .* загруженной страницы$/ }),
   ).toBeVisible();
-  await page
-    .getByLabel("Пояс отображения", { exact: true })
-    .fill("Europe/Berlin");
+  await expect(page.getByText("Часовой пояс", { exact: true })).toBeVisible();
   await page
     .getByTestId("workspace-content")
     .getByRole("button", { name: "Архивировать", exact: true })
@@ -1216,7 +1171,6 @@ test("responsive unified initial-history/online points, pagination, not-ready lo
     .getByRole("button", { name: "Отмена", exact: true })
     .click();
   expect(mutations).toBe(0);
-  await page.getByLabel("Пояс отображения", { exact: true }).fill("UTC");
   await page
     .getByLabel("Начало сохранённого окна", { exact: true })
     .fill(
@@ -1233,9 +1187,6 @@ test("responsive unified initial-history/online points, pagination, not-ready lo
       { exact: true },
     ),
   ).toBeVisible();
-  await page
-    .getByLabel("Пояс отображения", { exact: true })
-    .fill("Europe/Berlin");
   await page.getByTitle("Вперед", { exact: true }).click();
   expect(offsets).toContain("3");
   await expect(
@@ -1389,7 +1340,7 @@ test("responsive unified initial-history/online points, pagination, not-ready lo
     .toBe(true);
   await expect(
     page.getByLabel("Границы временной оси", { exact: true }),
-  ).toContainText("Europe/Berlin");
+  ).toContainText("UTC");
   await page.screenshot({
     path: test.info().outputPath("points-zoom-200.png"),
     fullPage: true,
@@ -1501,6 +1452,7 @@ test("resource errors retain JSON, clipboard fallback, invalid JSON stays editab
   await page
     .getByRole("button", { name: "Создать агрегат", exact: true })
     .click();
+  await page.getByRole("link", { name: "Обычный", exact: true }).click();
   const vectorBlock = page.locator(
     'fieldset[aria-label="Выходной вектор и полное правило"]',
   );
@@ -1621,19 +1573,13 @@ test("resource errors retain JSON, clipboard fallback, invalid JSON stays editab
   await expect(
     page.getByRole("region", { name: "Предварительный результат" }),
   ).toBeVisible();
-  const resourceBudget = page.getByRole("region", {
-    name: "Оценка ресурсов",
-    exact: true,
+  const result = page.getByRole("region", {
+    name: "Предварительный результат",
   });
-  const resourceItems = resourceBudget
-    .getByRole("list", { name: "Ресурсы расчёта", exact: true })
-    .getByRole("listitem");
-  await expect(resourceItems).toHaveCount(13);
-  for (const value of await resourceItems.locator("strong").all())
-    await expect(value).not.toBeEmpty();
   await expect(
-    resourceBudget.getByText(/предварительный расчёт завершён/),
-  ).toBeVisible();
+    page.getByRole("region", { name: "Оценка ресурсов" }),
+  ).toHaveCount(0);
+  await expect(page.getByText("Пороги", { exact: true })).toHaveCount(0);
   const editorViewport = page.viewportSize()!;
   try {
     for (const theme of ["light", "dark"]) {
@@ -1662,42 +1608,10 @@ test("resource errors retain JSON, clipboard fallback, invalid JSON stays editab
         }, frame.zoom);
         const shots = { count: 0, limit: 16 };
         const stem = `diagnostics-resources-${theme}-${frame.width}-${frame.height}-zoom${frame.zoom}`;
-        await expect(resourceItems).toHaveCount(13);
-        for (const value of await resourceItems.locator("strong").all())
-          await expect(value).not.toBeEmpty();
         await diagnosticViewport(
           page,
-          resourceBudget.getByRole("heading", {
-            name: "Оценка ресурсов",
-            level: 4,
-            exact: true,
-          }),
+          result.getByRole("heading").first(),
           stem,
-          shots,
-        );
-        await diagnosticParts(
-          page,
-          resourceBudget
-            .getByRole("region", {
-              name: "Пороги расчёта",
-              exact: true,
-            })
-            .locator(":scope > h5, :scope > p"),
-          stem,
-          "thresholds",
-          shots,
-        );
-        await diagnosticParts(page, resourceItems, stem, "resources", shots);
-        await diagnosticParts(
-          page,
-          resourceBudget
-            .getByRole("region", {
-              name: "Последний фактический расчёт",
-              exact: true,
-            })
-            .locator(":scope > h5, :scope > p"),
-          stem,
-          "lastactual",
           shots,
         );
         expect(
@@ -2061,6 +1975,8 @@ for (const kind of ["general", "entity"]) {
       await page
         .getByRole("button", { name: "Создать агрегат", exact: true })
         .click();
+    if (kind !== "entity")
+      await page.getByRole("link", { name: "Обычный", exact: true }).click();
     await page
       .getByLabel("Имя агрегата", { exact: true })
       .fill("События за окно");

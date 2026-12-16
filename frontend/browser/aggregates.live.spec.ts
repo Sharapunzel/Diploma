@@ -134,7 +134,7 @@ export async function checkPreview(page: Page) {
   ).toBeVisible();
   await expect(
     page.getByRole("region", { name: "Оценка ресурсов", exact: true }),
-  ).toHaveCount(1);
+  ).toHaveCount(0);
 }
 test("automatic cleanup can be enabled when creating an aggregate and changed on its card", async ({
   page,
@@ -144,6 +144,7 @@ test("automatic cleanup can be enabled when creating an aggregate and changed on
   await page
     .getByRole("button", { name: "Создать агрегат", exact: true })
     .click();
+  await page.getByRole("link", { name: "Обычный", exact: true }).click();
   const toggle = page.getByRole("switch", { name: "Автоматическая очистка" });
   await expect(toggle).not.toBeChecked();
   await page.screenshot({
@@ -166,6 +167,10 @@ test("automatic cleanup can be enabled when creating an aggregate and changed on
   expect(response.request().postDataJSON().auto_cleanup_enabled).toBe(true);
   const aggregate = await response.json();
   await expect(page).toHaveURL(new RegExp(`/aggregates/${aggregate.id}$`));
+  await page.getByRole("button", { name: "Запустить", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Пауза", exact: true }),
+  ).toBeVisible();
   const section = page.getByRole("region", {
     name: "Автоматическое хранение истории",
   });
@@ -204,6 +209,7 @@ test("real UI creates on two sources, previews, preserves exact values and origi
     await page
       .getByRole("button", { name: "Создать агрегат", exact: true })
       .click();
+    await page.getByRole("link", { name: "Обычный", exact: true }).click();
     await fillBase(page, `UI ${index}`, index, fixture);
     // The modal keeps the exact numeric draft isolated until Apply.
     if (!index) {
@@ -285,6 +291,10 @@ test("real UI creates on two sources, previews, preserves exact values and origi
     );
     owned.push(original.id);
     writeFileSync(config!.result, JSON.stringify(owned));
+    await page.getByRole("button", { name: "Запустить", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "Пауза", exact: true }),
+    ).toBeVisible();
     await expect(page).toHaveURL(new RegExp(`/aggregates/${original.id}$`));
     await page
       .getByRole("button", { name: "Обновить точки", exact: true })
@@ -326,6 +336,7 @@ test("real UI creates on two sources, previews, preserves exact values and origi
     await expect(
       page.getByRole("region", { name: "Подробности выбранной точки" }),
     ).toContainText("9007199254740993");
+    await page.keyboard.press("Escape");
     await expect(
       page.getByRole("img", { name: /^График .* загруженной страницы$/ }),
     ).toBeVisible();
@@ -333,7 +344,7 @@ test("real UI creates on two sources, previews, preserves exact values and origi
       path: test.info().outputPath(`card-${index}.png`),
       fullPage: true,
     });
-    await page.getByLabel("Пояс отображения", { exact: true }).fill("UTC");
+    await expect(page.getByText("Часовой пояс", { exact: true })).toBeVisible();
     await page
       .getByLabel("Начало сохранённого окна", { exact: true })
       .fill(calendarInputValue(fixture.anchor));
@@ -472,7 +483,7 @@ test("real UI creates on two sources, previews, preserves exact values and origi
         r.request().method() === "POST",
     );
     await page
-      .getByRole("button", { name: "Возобновить", exact: true })
+      .getByRole("button", { name: "Вернуть из архива", exact: true })
       .click();
     expect((await resumed).ok()).toBe(true);
     await expect(
@@ -520,6 +531,7 @@ test("extended vector, separate catalog/prompt, lossless file exchange and produ
   await page
     .getByRole("button", { name: "Создать агрегат", exact: true })
     .click();
+  await page.getByRole("link", { name: "Обычный", exact: true }).click();
   await fillBase(
     page,
     "Расширенный агрегат — " + crypto.randomUUID() + " длинное имя ".repeat(7),

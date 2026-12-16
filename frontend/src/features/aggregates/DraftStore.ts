@@ -350,10 +350,10 @@ export class DraftStore {
       }
     });
   }
-  invalidate() {
+  invalidate(keepValidation = false) {
     this.forgetTrial();
     this.dirty = true;
-    this.validation = null;
+    if (!keepValidation) this.validation = null;
     this.preview = null;
     this.lastExecution = null;
     this.error = null;
@@ -376,7 +376,7 @@ export class DraftStore {
     if (!this.editable || this.lifecycle.isPending("create")) return;
     if (this[key] === value) return;
     if (key === "timeBasis" && value !== "event_time") return;
-    if (key !== "name") this.invalidate();
+    if (key !== "name") this.invalidate(key === "window");
     else this.dirty = true;
     this[key] = value;
     if (key === "source") this.entityField = "";
@@ -546,6 +546,29 @@ export class DraftStore {
       }
     });
   }
+  async nextWindow() {
+    if (!this.validation || this.busy || this.activeTrial || !this.editable)
+      return;
+    try {
+      const anchor = this.validation.anchor_utc || this.boundary;
+      const next = selectedWindow(
+        this.window,
+        anchor,
+        Number(this.duration),
+      ).end;
+      if (!selectedWindow(next, anchor, Number(this.duration)).completed) {
+        this.localError =
+          "Следующее окно ещё не завершено. Дождитесь его окончания.";
+        return;
+      }
+      this.setField("window", next);
+    } catch (error) {
+      this.localError =
+        error instanceof Error ? error.message : "Проверьте начало окна.";
+      return;
+    }
+    return this.runPreview();
+  }
   async runPreview() {
     if (!this.validation || this.busy || this.activeTrial) return;
     this.forgetTrial();
@@ -569,6 +592,7 @@ export class DraftStore {
         error instanceof Error ? error.message : "Проверьте выбранное окно.";
       return;
     }
+    this.localError = "";
     const context = this.context;
     const body = {
       ...this.input(),

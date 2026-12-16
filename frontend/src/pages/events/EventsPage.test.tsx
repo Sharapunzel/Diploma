@@ -1,5 +1,7 @@
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -713,4 +715,227 @@ it("lets a reader inspect a disabled local source without delete actions", async
     ),
   );
   stores.dispose();
+});
+
+function renderPinnedSearch(
+  statistics: (signal?: AbortSignal | null) => Promise<unknown>,
+  search: () => Promise<unknown>,
+  canRead = true,
+) {
+  const stores = new AppStores();
+  stores.session.accept(
+    {
+      authenticated: true,
+      user: {
+        id: "reader",
+        username: "reader",
+        email: null,
+        display_name: "Reader",
+      },
+      role: "reader",
+      permissions: [
+        "events.read",
+        "sources.read",
+        ...(canRead ? ["findings.read"] : []),
+      ],
+      authentication_method: "local",
+      csrf_token: "synthetic",
+    },
+    0,
+  );
+  const sourceId = "00000000-0000-4000-8000-000000000022";
+  const findingId = "00000000-0000-4000-8000-000000000023";
+  const finding = {
+    sourceId,
+    findingId,
+    from: "2026-01-01T00:00:00Z",
+    to: "2026-01-01T00:01:00Z",
+  };
+  const request = vi
+    .spyOn(stores.api, "request")
+    .mockImplementation(async (path, options) => {
+      if (path === "/sources/" + sourceId)
+        return {
+          id: sourceId,
+          source_type: "kafka",
+          name: "Synthetic",
+        } as never;
+      if (path.includes("/fields")) return { items: [], total: 0 } as never;
+      if (path === "/findings/" + findingId)
+        return {
+          kind: "entity",
+          entity_field: "user.name",
+          entity_value_type: "string",
+          entity_value_json: '"42"',
+          event_count: 2,
+        } as never;
+      if (path === "/findings/" + findingId + "/statistics")
+        return statistics(options?.signal);
+      if (path.endsWith("/search")) return search();
+      throw new Error("Unexpected request " + path);
+    });
+  const result = render(
+    <StoresProvider stores={stores}>
+      <MemoryRouter>
+        <EventsPage finding={finding} />
+      </MemoryRouter>
+    </StoresProvider>,
+  );
+
+  return { stores, request, result };
+}
+
+it.each([
+  ["complete", "Состав подтверждён полностью · 2"],
+  ["partial", "Подтверждена часть событий · 1 из 2"],
+  ["unavailable", "Состав недоступен или его нельзя подтвердить."],
+  ["error", "Не удалось загрузить события"],
+] as const)(
+  "distinguishes %s from a source range deletion in a pinned entity search",
+  async (status, description) => {
+    const { stores, request, result } = renderPinnedSearch(
+      async () => ({
+        status,
+        count: status === "complete" ? 2 : status === "partial" ? 1 : null,
+        deleted: true,
+      }),
+      async () => {
+        if (status === "error") throw new ApiError(503, "service_unavailable");
+        return {
+          items: [],
+          history_deleted: true,
+          has_more: false,
+          next_cursor: null,
+        };
+      },
+    );
+    try {
+      expect(await screen.findByText(/user.name = 42 \(string\)/)).toBeTruthy();
+      await waitFor(() =>
+        expect(result.container.textContent).toContain(description),
+      );
+      expect(
+        result.container.textContent?.includes(
+          "В диапазоне источника удалялись события",
+        ),
+      ).toBe(status !== "error");
+      expect(
+        request.mock.calls.some(([path]) => path.endsWith("/statistics")),
+      ).toBe(status !== "error");
+    } finally {
+      result.unmount();
+      stores.dispose();
+    }
+  },
+);
+
+async function repeatSearch(narrow = false) {
+  fireEvent.click(screen.getByRole("button", { name: "Фильтры и поля" }));
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Фильтры и поля" }),
+  );
+  if (narrow)
+    fireEvent.change(dialog.getByLabelText(/^До \(исключительно/), {
+      target: {
+        value: new Date("2026-01-01T00:00:30Z")
+          .toLocaleString("sv-SE")
+          .replace(" ", "T"),
+      },
+    });
+  fireEvent.click(dialog.getByRole("button", { name: "Искать" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+}
+
+const complete = { status: "complete", count: 2 };
+const partial = { status: "partial", count: 1, deleted: true };
+const emptyResults = { items: [], has_more: false, next_cursor: null };
+
+it("checks the whole finding after narrowing, a neighbour deletion and a participant deletion", async () => {
+  const stats = vi
+    .fn()
+    .mockResolvedValueOnce(complete)
+    .mockResolvedValueOnce(complete)
+    .mockResolvedValue(partial);
+  const search = vi
+    .fn()
+    .mockResolvedValueOnce(emptyResults)
+    .mockResolvedValue({ ...emptyResults, history_deleted: true });
+  const { stores, request } = renderPinnedSearch(stats, search);
+  try {
+    expect(
+      await screen.findByText(/Состав подтверждён полностью · 2/),
+    ).toBeTruthy();
+    await repeatSearch(true);
+    expect(stats).toHaveBeenCalledTimes(2);
+    expect(
+      screen.getByText(/В диапазоне источника удалялись события/),
+    ).toBeTruthy();
+    expect(screen.getByText(/Состав подтверждён полностью · 2/)).toBeTruthy();
+    await repeatSearch();
+    expect(
+      await screen.findByText(/Подтверждена часть событий · 1 из 2/),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Состав подтверждён полностью/)).toBeNull();
+    expect(stats).toHaveBeenCalledTimes(3);
+    const searches = request.mock.calls.filter(([path]) =>
+      path.endsWith("/search"),
+    );
+    expect(searches).toHaveLength(3);
+    expect(searches[1][1]?.body).not.toEqual(searches[0][1]?.body);
+    expect(searches[2][1]?.body).toEqual(searches[1][1]?.body);
+  } finally {
+    stores.dispose();
+  }
+});
+
+it("discards late membership, hides stale totals on loading and error and retries only statistics", async () => {
+  let finish!: () => void;
+  const late = new Promise((resolve) => {
+    finish = () => resolve(complete);
+  });
+  const stats = vi
+    .fn()
+    .mockResolvedValueOnce(complete)
+    .mockReturnValueOnce(late)
+    .mockRejectedValueOnce(new ApiError(503, "service_unavailable"))
+    .mockResolvedValueOnce(partial);
+  const search = vi.fn().mockImplementation(async () => ({ ...emptyResults }));
+  const { stores } = renderPinnedSearch(stats, search);
+  try {
+    await screen.findByText(/Состав подтверждён полностью/);
+    await repeatSearch();
+    expect(screen.getByText("Проверяем состав находки…")).toBeTruthy();
+    expect(screen.queryByText(/Состав подтверждён полностью/)).toBeNull();
+    await repeatSearch();
+    expect(stats.mock.calls[1][0].aborted).toBe(true);
+    expect(screen.queryByText(/Состав подтверждён полностью/)).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Повторить" }));
+    await screen.findByText(/Подтверждена часть событий · 1 из 2/);
+    await act(async () => finish());
+    expect(stats).toHaveBeenCalledTimes(4);
+    expect(search).toHaveBeenCalledTimes(3);
+    expect(
+      screen.getByText(/Подтверждена часть событий · 1 из 2/),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Состав подтверждён полностью/)).toBeNull();
+  } finally {
+    stores.dispose();
+  }
+});
+
+it("never loads finding details or membership without findings.read", async () => {
+  const stats = vi.fn();
+  const search = vi.fn().mockResolvedValue(emptyResults);
+  const { stores, request } = renderPinnedSearch(stats, search, false);
+  try {
+    await waitFor(() => expect(search).toHaveBeenCalledTimes(1));
+    await repeatSearch();
+    expect(search).toHaveBeenCalledTimes(2);
+    expect(stats).not.toHaveBeenCalled();
+    expect(
+      request.mock.calls.some(([path]) => path.startsWith("/findings/")),
+    ).toBe(false);
+  } finally {
+    stores.dispose();
+  }
 });

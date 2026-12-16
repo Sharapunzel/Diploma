@@ -167,47 +167,7 @@ export const AutoCleanupPanel = observer(
             />
           </div>
         )}
-        <details>
-          <summary>Технические сведения хранения</summary>
-          <dl>
-            <dt>Политика</dt>
-            <dd>{summary.policy_version ?? "неизвестно"}</dd>
-            <dt>Ревизия истории</dt>
-            <dd>{known(summary.history_revision)}</dd>
-            <dt>Системный резерв прогрева, окон</dt>
-            <dd>{known(summary.reserve_windows)}</dd>
-            <dt>Сохранять начиная с индекса</dt>
-            <dd>{known(summary.keep_from_index)}</dd>
-            <dt>Защищённая история начиная с индекса</dt>
-            <dd>{known(summary.protected_from_index)}</dd>
-            <dt>Сохранённые индексы</dt>
-            <dd>
-              {known(summary.retained_from_index)} —{" "}
-              {known(summary.retained_to_index)}
-            </dd>
-            <dt>Проверено</dt>
-            <dd>
-              <Time value={summary.checked_at} zone={zone} />
-            </dd>
-            <dt>Следующая проверка</dt>
-            <dd>
-              <Time value={summary.next_check_at} zone={zone} />
-            </dd>
-            <dt>Код причины</dt>
-            <dd>{summary.reason ?? "—"}</dd>
-          </dl>
-          {summary.protected_by.length > 0 && (
-            <ul>
-              {summary.protected_by.map((model) => (
-                <li key={model.detector_id}>
-                  {model.name}: {model.reason}; защищать с индекса{" "}
-                  {known(model.protected_from_index)}, подтверждённый конец
-                  диапазона {known(model.protected_to_index)}
-                </li>
-              ))}
-            </ul>
-          )}
-        </details>
+
         {summary.status === "error" && (
           <Button loading={store.cardLoading} onClick={() => void store.load()}>
             Обновить состояние хранения

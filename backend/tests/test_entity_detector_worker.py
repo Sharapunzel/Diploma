@@ -62,10 +62,10 @@ class FixedModels:
 
 
 def add_window(session, aggregate_id, schedule_id, anchor, keys, index, names,
-               *, completeness="complete"):
+               *, completeness="complete", duration=10, online=7, general=False):
     """Write a saved canonical window; no live event reaggregation is involved."""
-    start = anchor + timedelta(seconds=index * 10)
-    end = start + timedelta(seconds=10)
+    start = anchor + timedelta(seconds=index * duration)
+    end = start + timedelta(seconds=duration)
     closure_id = uuid4()
     count = len(names)
     session.add(WorkingWindowPoint(id=closure_id, schedule_id=schedule_id,
@@ -75,15 +75,18 @@ def add_window(session, aggregate_id, schedule_id, anchor, keys, index, names,
         event_time_max=start + timedelta(seconds=2) if count else None,
         completeness=completeness, completeness_reason=f"synthetic_{completeness}",
         evidence_refs={"membership_count": count, "origin": "test"},
-        time_basis="event_time", features=[]))
+        time_basis="event_time", features=[{"key": "bytes", "value": index % 7 + 1,
+            "reason": None, "valid_count": 1, "invalid_count": 0}] if general else []))
     session.add(AggregateClosure(origin_point_id=closure_id,
         aggregate_id=aggregate_id, schedule_id=schedule_id,
         source_identity=keys["source_id"], window_index=index,
         start_utc=start, end_utc=end, time_basis="event_time",
-        origin="initial_history" if index < 7 else "online",
+        origin="initial_history" if index < online else "online",
         snapshot_reference_at=end, closed_at=end, close_not_before_at=end,
-        payload_state="present", point_kind="entity_window"))
+        payload_state="present", point_kind="working" if general else "entity_window"))
     points = {}
+    if general:
+        return closure_id, points
     for position, name in enumerate(names):
         point_id = uuid4()
         points[name] = point_id
@@ -92,7 +95,8 @@ def add_window(session, aggregate_id, schedule_id, anchor, keys, index, names,
             value_type="string", value_json=f'"{name}"', event_count=1,
             event_time_min=start + timedelta(seconds=1),
             event_time_max=start + timedelta(seconds=2),
-            features=[{"key": "bytes", "value": (position + 1) * 10 + index}]))
+            features=[{"key": "bytes", "value": (position + 1) * 10 + index,
+                       "reason": None, "valid_count": 1, "invalid_count": 0}]))
     return closure_id, points
 
 
@@ -181,6 +185,24 @@ def test_automatic_entity_worker_restart_gap_and_finding_survives_clear(context)
             page = service.public_entities(detector_id)
             assert {row.entity_key: row.status for row in page.items}[keys["dana"]] == "learning"
 
+        with database.session_factory.begin() as session:
+            for index in range(25):
+                value = r'"00-test-C:\\Users\\Example"' if index == 0 else f'"00-test-{index}"'
+                session.add(AggregateEntity(aggregate_id=aggregate_id, entity_key=entity_key(
+                    context[2], "user.name", "string", value), value_type="string", value_json=value))
+        with database.session_factory() as session:
+            service = build_detector_service(session, catalog, owner, models=models)
+            top = service.public_entities(detector_id, limit=2)
+            assert top.total == 29 and all(item.share > 0 for item in top.items)
+            for column in ("n", "candidates", "selected", "share"):
+                high = service.public_entities(detector_id, limit=2, sort=column)
+                low = service.public_entities(detector_id, limit=2, sort=column, direction="asc")
+                assert getattr(high.items[0], column) > getattr(low.items[0], column)
+                assert service.public_entities(detector_id, limit=1, offset=1,
+                    sort=column).items[0].entity_key == high.items[1].entity_key
+            assert service.public_entities(detector_id, search="00-test-").total == 25
+            assert service.public_entities(detector_id, search=r"C:\Users\Example").total == 1
+
         # A second detector has its own checkpoint and cursor over the same
         # immutable canonical entity points.
         with database.session_factory() as session:
@@ -228,7 +250,7 @@ def test_automatic_entity_worker_restart_gap_and_finding_survives_clear(context)
             assert {other_first["point_id"], other_second["point_id"]} == set(points7.values())
             other_cursor = service.state(other_id)["detector"]
             assert other_cursor["consumed_index"] == 7 and other_cursor["consumed_entity_key"] is None
-            entity_page = service.public_entities(detector_id)
+            entity_page = service.public_entities(detector_id, search=keys["dana"])
             status = {row.entity_key: row.status for row in entity_page.items}
             assert status[keys["dana"]] == "ready"
             dana = next(row for row in entity_page.items if row.entity_key == keys["dana"])
@@ -244,6 +266,16 @@ def test_automatic_entity_worker_restart_gap_and_finding_survives_clear(context)
             pending = service.advance_one(detector_id)
             assert pending == {"state": "waiting", "reason": "working_point_pending"}
             assert service.state(detector_id)["detector"]["consumed_index"] == 9
+            for name, expected in (("bob", [8]), ("alice", [7, 8])):
+                activity = service.public_activity(detector_id, anchor + timedelta(seconds=70),
+                    anchor + timedelta(seconds=100), None, None, 10, entity_key=keys[name])
+                assert [item.index for item in activity.items if item.empty_window] == expected
+            history = build_aggregate_service(session, catalog)
+            visible = history.points(aggregate_id, 1, 0, keys["bob"], hide_absent=True)
+            assert visible["items"][0].window_index == 9
+            assert visible["total"] < history.points(aggregate_id, 1, 0, keys["bob"])["total"]
+            second_page = history.points(aggregate_id, 1, 1, keys["bob"], hide_absent=True)
+            assert second_page["items"][0].point_id == points7["bob"]
 
         with database.session_factory.begin() as session:
             session.get(AggregateSchedule, schedule_id).next_index = 11
@@ -251,7 +283,7 @@ def test_automatic_entity_worker_restart_gap_and_finding_survives_clear(context)
             service = build_detector_service(session, catalog, owner, models=models)
             assert service.advance_one(detector_id) == {
                 "state": "waiting", "reason": "working_point_gap"}
-            page = service.public_entities(detector_id)
+            page = service.public_entities(detector_id, search=keys["charlie"])
             charlie = next(row for row in page.items if row.entity_key == keys["charlie"])
             assert charlie.status == "learning" and charlie.n == 1
 
@@ -301,6 +333,37 @@ def test_automatic_entity_worker_restart_gap_and_finding_survives_clear(context)
             assert durable.data == before
             assert durable.entity_point_id == points7["bob"]
             assert durable.working_point_id == window7
+            from app.dependencies import get_finding_service
+            from app.schemas.findings import FindingListQuery
+
+            findings_service = get_finding_service(session)
+            card = findings_service.card(finding_id)
+            scope = FindingListQuery(timestamp_from=anchor, timestamp_to=anchor + timedelta(seconds=80),
+                detector_id=detector_id, kind="entity", limit=1)
+            timeline = findings_service.page(scope, include_contributions=False, include_live=True)
+            assert timeline.total == sum(timeline.overview.counts) == 1
+            assert timeline.overview.windows == 1
+            track, = timeline.overview.tracks
+            assert track.warmup_start < track.warmup_end <= card.window_start
+            assert (card.window_start, card.window_end) in track.cleared
+            assert findings_service.page(scope, include_contributions=False).overview.tracks == []
+            assert card.kind == "entity" and card.entity_key == keys["bob"]
+            assert card.time_basis == "event_time"
+            assert card.original_features[0].actual == str(before["original_feature_values"][0])
+            assert card.current_norm_before.median == before["current_norm_before"]["median"]
+            assert card.initial_norm.median == before["initial_norm"]["median"]
+            assert [item.actual for item in card.features] == before["prepared_input"]
+            assert all(item.expected_origin == "preceding_median" and float(item.expected) == 0
+                       and item.attribution > 0 for item in card.features)
+
+        with database.session_factory() as session:
+            activity = build_detector_service(session, catalog, owner, models=models).public_activity(
+                detector_id, anchor + timedelta(seconds=70), anchor + timedelta(seconds=80),
+                None, None, 10, entity_key=keys["bob"], include_finding_ids=True)
+            assert len(activity.items) == 1
+            assert activity.items[0].finding_id == finding_id
+            assert activity.items[0].actual == card.features[0].actual
+            assert activity.items[0].original == card.original_features[0].actual
     finally:
         lock.close()
 

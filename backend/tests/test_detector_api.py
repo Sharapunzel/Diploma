@@ -61,13 +61,14 @@ def catalog():
     return PackagedEcsCatalog.load()
 
 
-def _create_aggregate(database, *, kind="general"):
+def _create_aggregate(database, *, kind="general", started=True, duration=10, online=0, elapsed=600):
     identity, schedule_id, source_id = uuid4(), uuid4(), uuid4()
     now = datetime.now(UTC)
     with database.session_factory.begin() as session:
         session.add(AggregateSchedule(id=schedule_id, source_identity=source_id,
-            anchor_utc=now - timedelta(seconds=600), duration_seconds=10, next_index=60,
-            semantic_basis="event_time", bootstrap_at=now - timedelta(seconds=600), online_start_index=0))
+            anchor_utc=now - timedelta(seconds=elapsed), duration_seconds=duration, next_index=max(online, elapsed // duration),
+            semantic_basis="event_time", bootstrap_at=now - timedelta(seconds=elapsed), online_start_index=online,
+            started=started))
         session.flush()
         session.add(Aggregate(id=identity, schedule_id=schedule_id, name="Aggregate", source_identity=source_id,
             source_name="Synthetic source", source_type="kafka", rule={"features": [{"key": "n", "name": "Count", "op": "count"}]},
@@ -105,6 +106,109 @@ def body(aggregate, **changes):
 def command(database, catalog, actor, action, key, target=None, payload=None):
     with database.session_factory() as session:
         return build_detector_service(session, catalog).command(action, actor, key, target, payload)
+
+
+@pytest.mark.parametrize("kind", ["general", "entity"])
+def test_create_without_start_requires_explicit_aggregate_start(database, catalog, client, kind):
+    aggregate = _create_aggregate(database, kind=kind, started=False)
+    try:
+        actor, headers = login(database, client)
+        url = "/api/v1/detectors"
+        request = {"aggregate_id": str(aggregate), "kind": kind, "history_k": 2 if kind == "entity" else None}
+        preview = client.post(url + "/history-check", json=request, headers={"X-CSRF-Token": headers["X-CSRF-Token"]})
+        assert preview.status_code == 409 and preview.json()["code"] == "aggregate_not_started"
+        created = client.post(url, json={**request, "name": "Detector"}, headers=headers)
+        assert created.status_code == 201, created.text
+        target = url + "/" + created.json()["detector_id"]
+        for _ in range(2):
+            refused = client.post(target + "/start", headers=headers)
+            assert refused.status_code == 409 and refused.json()["code"] == "aggregate_not_started"
+            card = client.get(target).json()
+            assert card["reason"]["code"] == "aggregate_not_started"
+            assert not card["aggregate_started"] and card["execution_state"] == "created"
+            assert card["start_request_id"] is None and card["last_failure"] is None
+        with database.session_factory() as session:
+            build_aggregate_service(session, catalog).aggregate_command(aggregate, actor, uuid4().hex, "start")
+        assert client.get(target).json()["aggregate_started"]
+        preview = client.post(url + "/history-check", json=request, headers={"X-CSRF-Token": headers["X-CSRF-Token"]})
+        assert preview.status_code == 200 and preview.json()["status"] == "unsuitable"
+        started = client.post(target + "/start", headers=headers)
+        assert started.status_code == 202, started.text
+        assert client.post(target + "/start", headers=headers).json() == started.json()
+    finally:
+        with database.session_factory.begin() as session:
+            delete_aggregate(session, aggregate)
+
+
+@pytest.mark.parametrize(("index", "delay"), [(1, 0), (2, 300)])
+def test_queue_agrees_at_exact_history_and_online_deadlines(database, catalog, index, delay):
+    aggregate = _create_aggregate(database, duration=300, online=2, elapsed=660)
+    lock = DetectorSessionLock(os.environ["TEST_DATABASE_URL"])
+    try:
+        pid = lock.acquire()
+        assert pid is not None
+        with database.session_factory() as session:
+            api = build_detector_service(session, catalog)
+            api.owner = api.acquire_owner(uuid4(), pid)
+            identity = api.create(aggregate, uuid4(), "Queue", evaluation_mode="after_warmup")
+            schedule = session.get(AggregateSchedule, session.get(Aggregate, aggregate).schedule_id)
+            nominal = schedule.anchor_utc + timedelta(seconds=300 * (index + 1))
+            detector = session.get(Detector, identity)
+            detector.state, detector.execution_state = "ready", "running"
+            detector.revision += 1
+            detector.evaluation_start_index = index
+            session.commit()
+            for name in ("read_context", "public_context", "worker_context", "lock_context"):
+                read = getattr(api.repository, name)
+
+                def fixed(key, read=read):
+                    return {**read(key), "now": now}
+
+                setattr(api.repository, name, fixed)
+
+            def assert_recovery(count):
+                previous = len(api.repository.recovery(identity))
+                api.recover(identity)
+                ranges = api.repository.recovery(identity)
+                assert len(ranges) == previous + int(count > 0)
+                if count:
+                    assert any(row["first_index"] == index and row["last_index"] == index + count - 1
+                               and row["started_at"] == now and row["reason"] == "crash_recovery"
+                               for row in ranges)
+                session.rollback()
+
+            deadline = nominal + timedelta(seconds=delay)
+            for delta in (-0.000001, 0, 60, 300):
+                now = deadline + timedelta(seconds=delta)
+                expected = 0 if delta < 0 else 2 if delta == 300 and index == 2 else 1
+                card = api.public_card(identity)
+                summary = api.public_list(aggregate_id=aggregate).items[0]
+                diag = api.state(identity)["diagnostics"]
+                assert card.next_close_not_before_at == diag["next_close_not_before_at"] == deadline
+                assert card.backlog == summary.backlog == diag["backlog"] == expected
+                assert api.worker_state(identity)["diagnostics"]["backlog"] == expected
+                assert card.lag_seconds == summary.lag_seconds == diag["lag_seconds"] == max(0, delta)
+                assert (card.reason.code == "waiting_close_deadline") == (delta < 0)
+                assert_recovery(expected)
+            saved = nominal + timedelta(seconds=42)
+            session.add(AggregateClosure(origin_point_id=uuid4(), aggregate_id=aggregate, schedule_id=schedule.id,
+                source_identity=schedule.source_identity, window_index=index, start_utc=nominal - timedelta(seconds=300),
+                end_utc=nominal, time_basis="event_time", origin="online" if index == 2 else "initial_history",
+                snapshot_reference_at=saved, closed_at=saved, close_not_before_at=saved,
+                payload_state="cleared", point_kind="working"))
+            session.commit()
+            for delta in (-1, 0, 1):
+                now = saved + timedelta(microseconds=delta)
+                expected = int(delta >= 0)
+                card = api.public_card(identity)
+                diag = api.state(identity)["diagnostics"]
+                assert card.next_close_not_before_at == diag["next_close_not_before_at"] == saved
+                assert card.backlog == diag["backlog"] == api.worker_state(identity)["diagnostics"]["backlog"] == expected
+                assert_recovery(expected)
+    finally:
+        lock.close()
+        with database.session_factory.begin() as session:
+            delete_aggregate(session, aggregate)
 
 
 def test_replay_survives_opposite_commands_and_new_service(database, catalog, aggregate):
@@ -300,6 +404,23 @@ def test_real_http_auth_csrf_permissions_and_openapi(database, catalog, aggregat
     assert client.post("/api/v1/auth/logout", headers=headers).status_code == 200
     login(database, client, GUEST)
     assert client.get(url).status_code == 403
+
+
+def test_mixed_detector_kinds_are_filtered_before_paging(database, catalog, aggregate, entity_aggregate):
+    actor = uuid4()
+    prefix = uuid4().hex
+    for index in range(12):
+        extra = {"kind": "entity", "history_k": 2} if index % 2 else {}
+        payload = body(entity_aggregate if extra else aggregate, name=f"{prefix}-{index}", **extra)
+        command(database, catalog, actor, "create", uuid4().hex, payload=payload)
+    with database.session_factory() as session:
+        api = build_detector_service(session, catalog)
+        assert api.public_list(5, 0, name=prefix).total == 12
+        for kind in ("general", "entity"):
+            first = api.public_list(5, 0, name=prefix, kind=kind)
+            second = api.public_list(5, 5, name=prefix, kind=kind)
+            assert first.total == second.total == 6 and len(second.items) == 1
+            assert len({item.id for item in first.items + second.items if item.kind == kind}) == 6
 
 
 def test_entity_http_create_kind_filter_and_paged_status(database, entity_aggregate, client):

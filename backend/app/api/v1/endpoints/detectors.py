@@ -1,5 +1,5 @@
 """Authenticated detector HTTP operations; calculation belongs to the worker."""
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Header, Query, Response
@@ -49,17 +49,20 @@ def list_detectors(service: Service, _: Read, limit: int = Query(50, ge=1, le=10
 @router.get("/{detector_id}/entities", response_model=EntityStatusPage)
 def entities(detector_id: UUID, service: Service, _: Read,
              search: str | None = Query(None, max_length=200),
+             sort: Literal["n", "candidates", "selected", "share"] = "share",
+             direction: Literal["asc", "desc"] = "desc",
              limit: int = Query(20, ge=1, le=50), offset: int = Query(0, ge=0, le=100000)):
-    return service.public_entities(detector_id, search, limit, offset)
+    return service.public_entities(detector_id, search, limit, offset, sort, direction)
 
 
 @router.get("/{detector_id}/activity", response_model=DetectorActivityPage)
 def activity(detector_id: UUID, service: Service, principal: Read, timestamp_from: UtcDateTime,
              timestamp_to: UtcDateTime, feature: str | None = Query(None, max_length=200),
+             entity_key: str | None = Query(None, pattern=r"^[a-f0-9]{64}$"),
              before: str | None = Query(None, pattern=r"^[0-9]{1,18}$"),
              limit: int = Query(160, ge=1, le=250), focus_at: UtcDateTime | None = None):
     return service.public_activity(detector_id, timestamp_from, timestamp_to, feature, before, limit,
-        focus_at=focus_at, include_finding_ids="findings.read" in principal[2].permissions)
+        entity_key=entity_key, focus_at=focus_at, include_finding_ids="findings.read" in principal[2].permissions)
 
 
 @router.get("/{detector_id}", response_model=DetectorCard)

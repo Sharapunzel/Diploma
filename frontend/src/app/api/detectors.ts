@@ -43,7 +43,12 @@ export type DetectorWindow = {
     | "event_time"
     | "availability_at"
     | "backend_processed_at_historical";
-  origin: "initial_history" | "online" | "legacy" | "intentional_archive";
+  origin:
+    | "initial_history"
+    | "online"
+    | "legacy"
+    | "intentional_archive"
+    | "empty_history_tail";
   close_not_before_at: string | null;
   completeness_reason?: string | null;
   zeroed_features?: string[];
@@ -58,6 +63,7 @@ export type DetectorSummary = {
   aggregate_semantic_basis: "event_time" | "availability_v1";
   aggregate_execution_mode: "current" | "retired";
   aggregate_paused: boolean;
+  aggregate_started: boolean;
   source_id: string;
   source_name: string;
   created_at: string;
@@ -161,6 +167,7 @@ export type DetectorActivityPeriod = {
   timestamp_to: string;
 };
 export type DetectorActivityWindow = {
+  original?: string | null;
   index: number;
   start_utc: string;
   end_utc: string;
@@ -568,6 +575,7 @@ function windowDto(v: unknown) {
     "online",
     "legacy",
     "intentional_archive",
+    "empty_history_tail",
   ]);
   nullable(r.close_not_before_at, date);
   if (r.completeness_reason !== undefined) nullable(r.completeness_reason, str);
@@ -604,6 +612,7 @@ function summary(v: unknown) {
   member(r.aggregate_semantic_basis, ["event_time", "availability_v1"]);
   member(r.aggregate_execution_mode, ["current", "retired"]);
   bool(r.aggregate_paused);
+  bool(r.aggregate_started);
   bool(r.accelerated);
   bool(r.accelerated_used);
   nullable(r.reason, reason);
@@ -945,13 +954,21 @@ export class DetectorsApi {
   }
   entities(
     id: string,
-    params: { search?: string; limit: number; offset: number },
+    params: {
+      search?: string;
+      limit: number;
+      offset: number;
+      sort?: string;
+      direction?: "asc" | "desc";
+    },
     signal?: AbortSignal,
   ) {
     const query = new URLSearchParams({
       limit: String(params.limit),
       offset: String(params.offset),
     });
+    if (params.sort) query.set("sort", params.sort);
+    if (params.direction) query.set("direction", params.direction);
     if (params.search?.trim()) query.set("search", params.search.trim());
     return this.client.request<EntityPage>(
       `/detectors/${encodeURIComponent(id)}/entities?${query}`,
@@ -974,8 +991,11 @@ export class DetectorsApi {
     before: string | null,
     signal: AbortSignal,
     focusAt?: string,
+    entityKey?: string,
   ) {
     const query = new URLSearchParams(period);
+    query.set("limit", "250");
+    if (entityKey) query.set("entity_key", entityKey);
     if (feature !== null) query.set("feature", feature);
     if (before !== null) query.set("before", before);
     if (focusAt !== undefined) query.set("focus_at", focusAt);

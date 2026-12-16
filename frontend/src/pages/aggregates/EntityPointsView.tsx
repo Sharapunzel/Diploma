@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Pagination, Select, Spin } from "antd";
+import { Button, Checkbox, Pagination, Select, Spin } from "antd";
 import { observer } from "mobx-react-lite";
 import type {
   Aggregate,
@@ -19,7 +19,7 @@ import { displayTime } from "../../features/aggregates/time";
 import { reasonText } from "../../features/aggregates/labels";
 import { AggregateError } from "./AggregateError";
 import { FeatureTable, Time, UncomputedNotice, quality } from "./ResultView";
-import { SnapshotSummary } from "./SnapshotSummary";
+import { PointDialog } from "./PointDialog";
 import styles from "./PointsView.module.css";
 
 const pageSize = 3;
@@ -29,6 +29,14 @@ const states: Record<EntitySeriesWindow["state"], string> = {
   absent: "Сущность отсутствовала в закрытом окне",
   uncomputed: "Окно не рассчитано",
 };
+
+function stateLabel(row: EntitySeriesWindow) {
+  if (row.state === "absent" && row.completeness !== "complete")
+    return row.cleared_at
+      ? "Окно очищено, участие неизвестно"
+      : "Нет точки, отсутствие сущности не подтверждено";
+  return states[row.state];
+}
 
 export const EntityPointsView = observer(
   ({
@@ -48,16 +56,32 @@ export const EntityPointsView = observer(
     clearVersion?: number;
     historicalPoint: Point | null;
   }) => {
+    const [hideAbsent, setHideAbsent] = useState(true);
+    const filter = useRef(true);
     const { store } = useAggregateScope(
       (api: AggregatesApi) =>
         new CollectionStore((offset, signal) =>
-          api.entitySeries(aggregate.id, entityKey, offset, signal, pageSize),
+          api.entitySeries(
+            aggregate.id,
+            entityKey,
+            offset,
+            signal,
+            pageSize,
+            filter.current,
+          ),
         ),
       `${aggregate.id}|${entityKey}`,
     );
     const [selected, setSelected] = useState<EntitySeriesWindow | null>(null);
     const [feature, setFeature] = useState("");
     const requestedOffset = useRef(0);
+    function toggleAbsent(checked: boolean) {
+      filter.current = checked;
+      setHideAbsent(checked);
+      setSelected(null);
+      requestedOffset.current = 0;
+      void store.load(0);
+    }
     const previousCleared = useRef(clearedVersion);
     const previousClearOnly = useRef(clearVersion);
     useEffect(() => {
@@ -121,7 +145,10 @@ export const EntityPointsView = observer(
           />
         )}
         {store.loaded && (store.loading || store.error !== null) && (
-          <p role="status">
+          <p
+            role="status"
+            className={store.loading ? styles.pending : undefined}
+          >
             Показана ранее загруженная страница.{" "}
             {store.loading
               ? "Запрошенная страница загружается."
@@ -130,12 +157,10 @@ export const EntityPointsView = observer(
         )}
         {!store.loaded && store.error !== null ? null : !store.loaded ? (
           <Spin />
-        ) : !rows.length ? (
-          <p role="status">Закрытых окон на этой странице нет.</p>
         ) : (
           <>
             <section
-              className={styles.tile}
+              className={`${styles.tile} ${styles.entityChart}`}
               aria-label="График сохранённых точек"
             >
               <h3>График выбранной сущности</h3>
@@ -191,6 +216,28 @@ export const EntityPointsView = observer(
                         item.value !== null && (
                           <circle
                             key={item.point.id}
+                            role="button"
+                            tabIndex={0}
+                            style={{ cursor: "pointer" }}
+                            aria-label={"Точка на графике " + item.point.id}
+                            onClick={(e) => {
+                              e.currentTarget.focus();
+                              setSelected(
+                                rows.find(
+                                  (row) => row.point?.id === item.point.id,
+                                ) ?? null,
+                              );
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                setSelected(
+                                  rows.find(
+                                    (row) => row.point?.id === item.point.id,
+                                  ) ?? null,
+                                );
+                              }
+                            }}
                             cx={x(item.point)}
                             cy={y(item.value)}
                             r="5"
@@ -213,75 +260,92 @@ export const EntityPointsView = observer(
               aria-label="Таблица сохранённых точек"
             >
               <h3>История окон</h3>
-              <p>
-                Окна {store.offset + 1}–{store.offset + rows.length} из{" "}
-                {store.total}.
-              </p>
-              <div
-                className={styles.scroll}
-                tabIndex={0}
-                role="region"
-                aria-label="Таблица точек"
+              <Checkbox
+                checked={hideAbsent}
+                onChange={(e) => toggleAbsent(e.target.checked)}
               >
-                <table className={styles.table}>
-                  <thead>
-                    <tr>
-                      <th>Окно</th>
-                      <th>Время</th>
-                      <th>Состояние сущности</th>
-                      <th>Качество</th>
-                      <th>Значения</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map((row) => (
-                      <tr key={row.closure_id}>
-                        <td>
-                          <Button
-                            onClick={() => setSelected(row)}
-                            aria-label={`Выбрать окно ${String(row.window_index)}`}
-                          >
-                            {exact(row.window_index)}
-                          </Button>
-                        </td>
-                        <td>
-                          [<Time value={row.start_utc} zone={zone} />,{" "}
-                          <Time value={row.end_utc} zone={zone} />)
-                        </td>
-                        <td>
-                          {states[row.state]}
-                          {row.point_id && (
-                            <p>
-                              <code>{row.point_id}</code>
-                            </p>
-                          )}
-                        </td>
-                        <td>
-                          {row.completeness
-                            ? (quality[row.completeness] ?? row.completeness)
-                            : "Неизвестно"}
-                          {row.completeness_reason && (
-                            <p>{reasonText(row.completeness_reason)}</p>
-                          )}
-                        </td>
-                        <td>
-                          {row.point?.features?.map((value) => (
-                            <p key={value.key}>
-                              <code>{value.key}</code>: {exact(value.value)}
-                            </p>
-                          )) ?? "—"}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                Скрыть пустые окна
+              </Checkbox>
+              {!rows.length ? (
+                <p role="status">Закрытых окон на этой странице нет.</p>
+              ) : (
+                <>
+                  <p>
+                    Окна {store.offset + 1}–{store.offset + rows.length} из{" "}
+                    {store.total}.
+                  </p>
+                  <div
+                    className={styles.scroll}
+                    tabIndex={0}
+                    role="region"
+                    aria-label="Таблица точек"
+                  >
+                    <table
+                      className={`${styles.table} ${styles.history}`}
+                      aria-busy={store.loading}
+                    >
+                      <thead>
+                        <tr>
+                          <th>Окно</th>
+                          <th>Время</th>
+                          <th>Состояние сущности</th>
+                          <th>Качество</th>
+                          <th>Значения</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((row) => (
+                          <tr key={row.closure_id}>
+                            <td>
+                              <Button
+                                onClick={() => setSelected(row)}
+                                aria-label={`Выбрать окно ${String(row.window_index)}`}
+                              >
+                                {exact(row.window_index)}
+                              </Button>
+                            </td>
+                            <td>
+                              [<Time value={row.start_utc} zone={zone} />,{" "}
+                              <Time value={row.end_utc} zone={zone} />)
+                            </td>
+                            <td>
+                              {stateLabel(row)}
+                              {row.point_id && (
+                                <p>
+                                  <code>{row.point_id}</code>
+                                </p>
+                              )}
+                            </td>
+                            <td>
+                              {row.completeness
+                                ? (quality[row.completeness] ??
+                                  row.completeness)
+                                : "Неизвестно"}
+                              {row.completeness_reason && (
+                                <p>{reasonText(row.completeness_reason)}</p>
+                              )}
+                            </td>
+                            <td>
+                              {row.point?.features?.map((value) => (
+                                <p key={value.key}>
+                                  <code>{value.key}</code>: {exact(value.value)}
+                                </p>
+                              )) ?? "—"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
             </section>
           </>
         )}
         <div className={styles.pagination}>
           <Pagination
             pageSize={pageSize}
+            disabled={store.loading}
             current={store.offset / pageSize + 1}
             total={store.total}
             showSizeChanger={false}
@@ -293,53 +357,17 @@ export const EntityPointsView = observer(
           />
         </div>
         {selected && (
-          <section
-            className={styles.tile}
-            aria-label="Подробности выбранной точки"
-          >
-            <h3>
-              Окно {exact(selected.window_index)}: {states[selected.state]}
-            </h3>
-            <p>
-              Границы: <Time value={selected.start_utc} zone={zone} /> —{" "}
-              <Time value={selected.end_utc} zone={zone} />.
-            </p>
-            {selected.state === "cleared" && (
-              <p>
-                UUID очищенной точки: <code>{selected.point_id}</code>. Данные
-                очищены
-                {selected.cleared_at && (
-                  <>
-                    {" "}
-                    <Time value={selected.cleared_at} zone={zone} />
-                  </>
-                )}
-                .
-              </p>
-            )}
-            {selected.state === "absent" && (
-              <p>
-                У выбранной сущности не было точки в этом закрытом окне. Нуль не
-                подставляется.
-              </p>
-            )}
-            {selected.state === "uncomputed" && <UncomputedNotice />}
-            {selected.point && (
-              <>
-                <p>
-                  Событий: {exact(selected.point.event_count)}. Качество:{" "}
-                  {quality[selected.point.completeness] ??
-                    selected.point.completeness}
-                  .
-                </p>
-                <SnapshotSummary
-                  metadata={selected.point.snapshot_metadata ?? {}}
-                  zone={zone}
-                />
-                <FeatureTable features={selected.point.features} />
-              </>
-            )}
-          </section>
+          <PointDialog
+            point={selected.point}
+            start={selected.start_utc}
+            end={selected.end_utc}
+            id={selected.point_id}
+            zone={zone}
+            message={
+              selected.state !== "computed" ? stateLabel(selected) : undefined
+            }
+            onClose={() => setSelected(null)}
+          />
         )}
         {historicalPoint && (
           <section

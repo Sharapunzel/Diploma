@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from sqlalchemy.exc import DBAPIError
 
-from ...aggregation.event_time import EventTimeBudgetError, OperationBudget, close_deadline
+from ...aggregation.event_time import EventTimeBudgetError, OperationBudget
 from ...aggregation.rules import RuleError
 from ...core.errors import DomainError
 from ...detection.activity import activity_window
@@ -33,6 +33,7 @@ from ...detection.execution import (
 from ...detection.history import WARMUP_WAITING_REASONS, evaluation_start_index, warmup_summary
 from ...detection.numeric import NumericQualityError
 from ...detection.protection import prepared_boundary
+from ...detection.timing import historical_index, next_detector_index, queue_timing, window_start
 from ...repositories.protocols import UnitOfWork
 from ...repositories.protocols.detectors import DetectorRepository
 from ...schemas.detectors import (
@@ -59,7 +60,7 @@ def transaction(method):
     return run
 
 
-def active(context):
+def active(context, *, creating=False):
     if context["aggregate"].get("execution_mode") == "retired":
         raise DetectionError("aggregate_time_semantics_retired")
     if context["schedule"].get("active_cleanup_id"):
@@ -68,6 +69,8 @@ def active(context):
         raise StaleCandidate("aggregate_paused")
     if context["aggregate"]["state"] != "active":
         raise DetectionError("aggregate_inactive")
+    if not creating and context["schedule"].get("started") is False:
+        raise DetectionError("aggregate_not_started")
 
 
 def public_transaction(method):
@@ -80,7 +83,7 @@ def public_transaction(method):
             code = str(error)
             if code == "detector_context_not_found":
                 raise DomainError("detector_not_found", "Детектор или агрегат не найден.", 404) from None
-            if code in {"aggregate_inactive", "aggregate_deleted", "aggregate_time_semantics_retired", "cleanup_in_progress", "detector_kind_mismatch"}:
+            if code in {"aggregate_not_started", "aggregate_inactive", "aggregate_deleted", "aggregate_time_semantics_retired", "cleanup_in_progress", "detector_kind_mismatch"}:
                 raise DomainError(code, REASONS[code], 409) from None
             if isinstance(error, StaleCandidate):
                 raise DomainError("detector_conflict", "Состояние детектора изменилось. Прочитайте карточку перед новым действием.", 409) from None
@@ -118,15 +121,12 @@ def unarchived_start(context, index):
     return left
 
 
-def window_start(schedule, index):
-    return schedule["anchor_utc"] + timedelta(seconds=index * schedule["duration_seconds"])
-
-
-def next_detector_index(detector):
-    consumed = detector["consumed_index"]
-    if detector.get("kind") == "entity" and detector.get("consumed_entity_key") is not None:
-        return consumed
-    return consumed + 1 if consumed is not None else detector["evaluation_start_index"]
+def missing_reason(context, index):
+    if historical_index(context, index):
+        return "history_tail_pending"
+    if context["detector"]["evaluation_mode"] != "legacy" and context["schedule"]["next_index"] > index:
+        return "working_point_gap"
+    return "working_point_pending"
 
 
 def entity_keys(features, include_time_of_day):
@@ -288,23 +288,28 @@ class DetectorService:
             return DetectorCard.model_validate(result)
 
     @public_transaction
-    def public_entities(self, detector_id, search=None, limit=20, offset=0):
+    def public_entities(self, detector_id, search=None, limit=20, offset=0, sort="share", direction="desc"):
         with self.uow.read_snapshot():
             context = self.repository.public_context(detector_id)
             if context["detector"].get("kind") != "entity":
                 raise DetectionError("detector_kind_mismatch")
             return EntityStatusPage.model_validate(
-                self._entity_public_summary(context, search, limit, offset)["page"])
+                self._entity_public_summary(context, search, limit, offset, sort, direction)["page"])
 
-    def _entity_public_summary(self, context, search, limit, offset):
+    def _entity_public_summary(self, context, search, limit, offset, sort="share", direction="desc"):
         detector, aggregate, schedule = context["detector"], context["aggregate"], context["schedule"]
-        rows, total = self.repository.entity_states_page(detector["id"], search, limit, offset)
         attempt = (self.repository.public_warmup(detector["active_attempt_id"])
                    if detector["active_attempt_id"] else None)
         plan = attempt["plan"] if attempt else {}
         initial_statuses = {item["entity_key"]: item for item in plan.get("entity_statuses", [])}
         selections = {item["entity_key"]: item for item in plan.get("entity_selection", [])}
         summary = plan.get("entity_summary") or {}
+        # The denominator of the training share is common to the entire detector.
+        field = "selected" if sort == "share" else sort
+        order = {key: int(entry.get(field, 0)) for key, entry in
+                 (initial_statuses if field == "n" else {**initial_statuses, **selections}).items()}
+        rows, total = self.repository.entity_states_page(detector["id"], search, limit, offset,
+            order=order, history=field == "n", descending=direction == "desc")
 
         def phase_spans(selection, details, field, indices_field):
             if field in details:
@@ -428,6 +433,8 @@ class DetectorService:
                     raise DetectionError("aggregate_inactive")
                 if schedule["active_cleanup_id"]:
                     raise DomainError("detector_unavailable", REASONS["cleanup_in_progress"], 503)
+                if schedule.get("started") is False:
+                    raise DetectionError("aggregate_not_started")
                 if body.kind == "entity":
                     model, keys, names, step = entity_settings(context, body.config.model_dump(),
                         body.accelerated, body.step_seconds, body.history_k, body.include_time_of_day)
@@ -478,13 +485,13 @@ class DetectorService:
 
     @public_transaction
     def public_activity(self, detector_id, start, end, feature, before, limit, *,
-                        focus_at=None, include_finding_ids=False):
+                        entity_key=None, focus_at=None, include_finding_ids=False):
         if start >= end:
             raise DomainError("invalid_activity_period", "Начало периода должно быть раньше конца.", 422)
         with self.uow.read_snapshot():
-            if self.repository.public_context(detector_id)["detector"].get("kind") == "entity":
-                raise DetectionError("detector_kind_mismatch")
             context = self.repository.activity_context(detector_id)
+            if (context["kind"] == "entity") != bool(entity_key):
+                raise DomainError("invalid_activity_entity", "Проверьте выбор сущности детектора.", 422)
             keys, names = context["feature_keys"], context["feature_names"]
             feature = feature if feature is not None else keys[0]
             if feature not in keys:
@@ -497,7 +504,7 @@ class DetectorService:
             if cursor is None and focus_at is not None and start <= focus_at < end:
                 cursor = (focus_at - anchor) // unit + 1
             rows = self.repository.activity_rows(detector_id, keys.index(feature), first, last,
-                cursor, limit) if first <= last else []
+                cursor, limit, entity_key) if first <= last else []
         rule_names = {item["key"]: item["name"] for item in context["aggregate_features"] or []}
         options = [{"key": key, "name": name if name and name != key else rule_names.get(key, name) or key}
                    for key, name in zip(keys, names, strict=True)]
@@ -509,30 +516,25 @@ class DetectorService:
     def _public_projection(self, context, summary=False):
         d, a, s = context["detector"], context["aggregate"], context["schedule"]
         index = next_detector_index(d)
-        scheduled = (context["next_start"] + timedelta(seconds=s["duration_seconds"])) if index is not None else None
-        nominal = scheduled
-        if scheduled is not None and a["execution_mode"] == "current":
-            scheduled = close_deadline(scheduled, s["duration_seconds"])
         point = None
+        legacy = d["evaluation_mode"] == "legacy"
         if index is not None:
-            if d["evaluation_mode"] == "legacy":
-                point = self.repository.public_next_point(s["id"], index)
-            else:
-                point = self.repository.working_closure(s["id"], index)
-                if point is not None:
-                    scheduled = point["close_not_before_at"] or nominal
+            point = (self.repository.public_next_point(s["id"], index) if legacy
+                     else self.repository.working_closure(s["id"], index))
+        nominal, scheduled, backlog, lag = queue_timing(context, index, context["next_start"],
+                                                       None if legacy else point)
         code = (d["failure_code"] if d["execution_state"] == "failed" else
             "manual_stop" if d["execution_state"] == "stopped" else
             "aggregate_time_semantics_retired" if a["execution_mode"] == "retired" else
             "aggregate_deleted" if d["execution_state"] == "terminated" else
+            "aggregate_not_started" if not s["started"] else
             "warmup_required" if d["execution_state"] == "created" else
             "aggregate_inactive" if a["state"] != "active" else
             "cleanup_in_progress" if s["active_cleanup_id"] else
             "aggregate_paused" if s["paused"] else None)
         if code is None and d["execution_state"] == "running":
             code = ("waiting_close_deadline" if scheduled is not None and context["now"] < scheduled else
-                "working_point_gap" if d["evaluation_mode"] != "legacy" and point is None
-                    and index is not None and s["next_index"] > index else
+                missing_reason(context, index) if point is None and index is not None else
                 "working_point_pending" if point is None else
                 "working_point_gap" if context["next_start"] < point["start_utc"] else
                 "working_point_not_completed" if point["end_utc"] > context["now"] else None)
@@ -558,7 +560,7 @@ class DetectorService:
             "name": d["name"][:200], "aggregate_id": d["aggregate_id"],
             "aggregate_name": a["name"][:200], "aggregate_state": a["state"],
             "aggregate_semantic_basis": a["semantic_basis"], "aggregate_execution_mode": a["execution_mode"],
-            "aggregate_paused": s["paused"],
+            "aggregate_paused": s["paused"], "aggregate_started": s["started"],
             "source_id": a["source_identity"], "source_name": a["source_name"][:200],
             "created_at": d["created_at"], "execution_state": d["execution_state"], "model_state": d["state"],
             "accelerated": d["accelerated"], "accelerated_used": d["accelerated_used"],
@@ -566,9 +568,7 @@ class DetectorService:
                 if d["execution_state"] == "failed" else None),
             "last_consumed": window(self.repository.public_result(d["id"], d["consumed_index"])),
             "last_evaluated": window(self.repository.public_result(d["id"], d["evaluated_index"], evaluated=True)),
-            "backlog": (max(0, (context["now"] - scheduled) // timedelta(seconds=s["duration_seconds"]) + 1)
-                if scheduled is not None else None),
-            "lag_seconds": max(0, (context["now"] - scheduled).total_seconds()) if scheduled is not None else None}
+            "backlog": backlog, "lag_seconds": lag}
         if summary:
             return result
         model = validate_persisted_config(d["config"])
@@ -804,7 +804,7 @@ class DetectorService:
                 allow_empty_incomplete=False, allow_warmup_gaps=False, kind="general",
                 history_k=None, include_time_of_day=False):
         context = self.repository.aggregate_context(aggregate_id, True)
-        active(context)
+        active(context, creating=True)
         aggregate = context["aggregate"]
         if kind != aggregate.get("kind", "general"):
             raise DetectionError("detector_kind_mismatch")
@@ -844,18 +844,13 @@ class DetectorService:
         # its own checkpoint or warmup inputs under the existing fences.
         with self.uow.read_snapshot():
             context = self.repository.worker_context(detector_id)
-        detector, schedule = context["detector"], context["schedule"]
-        index = next_detector_index(detector)
-        backlog = 0
-        if index is not None:
-            legacy = detector["evaluation_mode"] == "legacy"
-            start = unarchived_start(context, index) if legacy else window_start(schedule, index)
-            duration = schedule["duration_seconds"]
-            end = start + timedelta(seconds=duration)
-            if context["aggregate"]["execution_mode"] == "current" and (legacy or index >= schedule["online_start_index"]):
-                end = close_deadline(end, duration)
-            backlog = max(0, (context["now"] - end) // timedelta(seconds=duration) + 1)
-        return {**context, "diagnostics": {"backlog": backlog}}
+            detector, schedule = context["detector"], context["schedule"]
+            index = next_detector_index(detector)
+            exact = detector["evaluation_mode"] != "legacy"
+            start = (window_start(schedule, index) if exact else unarchived_start(context, index)) if index is not None else None
+            closure = self.repository.working_closure(schedule["id"], index) if exact and index is not None else None
+            _, _, backlog, _ = queue_timing(context, index, start, closure)
+        return {**context, "diagnostics": {"backlog": backlog or 0}}
 
     @transaction
     def state(self, detector_id):
@@ -870,10 +865,8 @@ class DetectorService:
             index = next_detector_index(detector)
             exact = detector["evaluation_mode"] != "legacy"
             start = (window_start(schedule, index) if exact else unarchived_start(context, index)) if index is not None else None
-            scheduled = start + timedelta(seconds=schedule["duration_seconds"]) if start is not None else None
-            nominal = scheduled
-            if scheduled is not None and context["aggregate"]["execution_mode"] == "current":
-                scheduled = close_deadline(scheduled, schedule["duration_seconds"])
+            closure = self.repository.working_closure(schedule["id"], index) if exact and index is not None else None
+            nominal, scheduled, backlog, lag = queue_timing(context, index, start, closure)
             code = detector["failure_code"] or ("manual_stop" if detector["execution_state"] == "stopped" else
                 "aggregate_deleted" if detector["execution_state"] == "terminated" else
                 "warmup_required" if detector["execution_state"] == "created" else None)
@@ -882,25 +875,23 @@ class DetectorService:
                      self.repository.next_working_point(schedule["id"], detector["consumed_index"],
                          detector["evaluation_start_index"], exact=exact)
                      if index is not None else None)
-            if exact and index is not None:
-                closure = self.repository.working_closure(schedule["id"], index)
-                if closure is not None:
-                    scheduled = closure["close_not_before_at"] or nominal
+            if not schedule["started"] and detector["execution_state"] == "created":
+                code = "aggregate_not_started"
             if code is None and context["aggregate"]["state"] != "active":
                 code = "aggregate_inactive"
-            if code is None and detector["execution_state"] == "running" and point is None:
-                code = "working_point_gap" if exact and index is not None and schedule["next_index"] > index else "working_point_pending"
-            if code is None and detector["execution_state"] == "running" and point is not None:
-                if start < point["start_utc"]:
+            if code is None and detector["execution_state"] == "running":
+                if scheduled is not None and context["now"] < scheduled:
+                    code = "waiting_close_deadline"
+                elif point is None:
+                    code = missing_reason(context, index) if index is not None else "working_point_pending"
+                elif start < point["start_utc"]:
                     code = "working_point_gap"
                 elif point["end_utc"] > context["now"]:
                     code = "working_point_not_completed"
             context["diagnostics"] = {"code": code, "message": REASONS.get(code),
                 "last_failure": detector["last_failure"],
                 "next_scheduled_at": nominal, "next_close_not_before_at": scheduled,
-                "backlog": max(0, int((context["now"] - scheduled).total_seconds()) // schedule["duration_seconds"] + 1)
-                           if scheduled is not None and context["now"] >= scheduled else 0,
-                "lag_seconds": max(0, (context["now"] - scheduled).total_seconds()) if scheduled else None,
+                "backlog": backlog or 0, "lag_seconds": lag,
                 "waiting_for_point": index is not None and point is None,
                 "next_point": point,
                 "last_consumed": self.repository.last_result(detector_id, detector["consumed_index"]),
@@ -1146,6 +1137,54 @@ class DetectorService:
         self._commit_candidate()
         return {"state": "ready"}
 
+    def _missing_window(self, context, index):
+        """Both worker paths may advance only across a durable range outcome."""
+        schedule = context["schedule"]
+        if context["detector"].get("consumed_entity_key") is not None:
+            return {"state": "waiting", "reason": "working_point_gap"}
+        start = window_start(schedule, index)
+        end = unarchived_start(context, index)
+        if end > start:
+            reason = "intentional_archive"
+            last = index + (end - start) // timedelta(seconds=schedule["duration_seconds"]) - 1
+            current = self._lock(context)
+        elif historical_index(context, index):
+            # The scan cursor by itself is not a watermark. Read a consistent
+            # candidate, then repeat under the publication and lifecycle fences.
+            last = schedule["online_start_index"] - 1
+            end = window_start(schedule, last + 1)
+            budget = OperationBudget(5)
+            waiting = {"state": "waiting", "reason": "history_tail_pending"}
+
+            def empty(state, confirm):
+                return self.history.aggregates.empty_history_tail(
+                    state["aggregate"], state["schedule"], index, start, end, state["now"], budget,
+                    confirm=confirm)
+
+            try:
+                with self.uow.read_snapshot():
+                    if not empty(context, False):
+                        return waiting
+                current = self._lock(context)
+                if (current["detector"]["state"] != "ready"
+                        or current["detector"]["execution_state"] != "running"
+                        or current["schedule"]["online_start_index"] != last + 1
+                        or not empty(current, True)):
+                    self.uow.rollback()
+                    return waiting
+                budget.check()
+            except (EventTimeBudgetError, DBAPIError) as error:
+                self.uow.rollback()
+                if isinstance(error, DBAPIError) and getattr(error.orig, "sqlstate", "") not in {"55P03", "57014"}:
+                    raise
+                return waiting
+            reason = "empty_history_tail"
+        else:
+            return {"state": "waiting", "reason": missing_reason(context, index)}
+        self.repository.save_range_skip(current, index, last, start, end, reason)
+        self._commit_candidate()
+        return {"state": "skipped", "reason": reason, "point_id": None, "finding": None}
+
     @transaction
     def advance_one(self, detector_id):
         if self.repository.read_context(detector_id)["detector"].get("kind") == "entity":
@@ -1175,15 +1214,8 @@ class DetectorService:
                      "actual_completed_at": closure["closed_at"], "features": None}
         if point is None:
             if exact and closure is None:
-                start = window_start(schedule, expected)
-                end = unarchived_start(context, expected)
-                if end > start:
-                    last = expected + (end - start) // timedelta(seconds=schedule["duration_seconds"]) - 1
-                    current = self._lock(context)
-                    self.repository.save_archive_skip(current, expected, last, start, end)
-                    self._commit_candidate()
-                    return {"state": "skipped", "reason": "intentional_archive", "point_id": None, "finding": None}
-            if exact and (closure is not None or schedule["next_index"] > expected):
+                return self._missing_window(context, expected)
+            if exact:
                 return {"state": "waiting", "reason": "working_point_gap"}
             return {"state": "waiting", "reason": "working_point_pending"}
         if point["end_utc"] > context["now"]:
@@ -1296,18 +1328,7 @@ class DetectorService:
             points = (self.repository.entity_points(aggregate["id"], index, after_key, 2)
                       if window is not None and window["payload_state"] == "present" else [])
         if window is None:
-            start = window_start(schedule, index)
-            end = unarchived_start(context, index)
-            if end > start:
-                last = index + (end - start) // timedelta(seconds=schedule["duration_seconds"]) - 1
-                current = self._lock(context)
-                self.repository.save_archive_skip(current, index, last, start, end)
-                self._commit_candidate()
-                return {"state": "skipped", "reason": "intentional_archive",
-                    "point_id": None, "finding": None}
-            if schedule["next_index"] <= index:
-                return {"state": "waiting", "reason": "working_point_pending"}
-            return {"state": "waiting", "reason": "working_point_gap"}
+            return self._missing_window(context, index)
         if window["end_utc"] > context["now"]:
             return {"state": "waiting", "reason": "working_point_not_completed"}
         if window["payload_state"] != "present":
