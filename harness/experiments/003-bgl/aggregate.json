@@ -1,0 +1,11 @@
+{
+  "where": {"op": "eq", "field": "event.dataset", "value": "loghub.bgl"},
+  "features": [
+    {"key": "events", "name": "События", "op": "count"},
+    {"key": "nodes", "name": "Разные узлы", "op": "distinct_count", "field": "host.id", "where": {"op": "neq", "field": "host.id", "value": "UNKNOWN"}},
+    {"key": "components", "name": "Разные компоненты", "op": "distinct_count", "field": "service.name", "where": {"op": "neq", "field": "service.name", "value": "UNKNOWN"}},
+    {"key": "kernel", "name": "События KERNEL", "op": "count", "where": {"op": "eq", "field": "service.name", "value": "KERNEL"}},
+    {"key": "app", "name": "События APP", "op": "count", "where": {"op": "eq", "field": "service.name", "value": "APP"}},
+    {"key": "mmcs", "name": "События MMCS", "op": "count", "where": {"op": "eq", "field": "service.name", "value": "MMCS"}}
+  ]
+}

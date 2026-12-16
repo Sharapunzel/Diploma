@@ -1,0 +1,23 @@
+{
+  "where": {"op": "eq", "field": "event.dataset", "value": "loghub.bgl"},
+  "features": [
+    {"key": "events", "name": "События", "op": "count"},
+    {"key": "nodes", "name": "Разные узлы", "op": "distinct_count", "field": "host.id", "where": {"op": "neq", "field": "host.id", "value": "UNKNOWN"}},
+    {"key": "components", "name": "Разные компоненты", "op": "distinct_count", "field": "service.name", "where": {"op": "neq", "field": "service.name", "value": "UNKNOWN"}},
+    {"key": "kernel", "name": "События KERNEL", "op": "count", "where": {"op": "eq", "field": "service.name", "value": "KERNEL"}},
+    {"key": "app", "name": "События APP", "op": "count", "where": {"op": "eq", "field": "service.name", "value": "APP"}},
+    {"key": "mmcs", "name": "События MMCS", "op": "count", "where": {"op": "eq", "field": "service.name", "value": "MMCS"}},
+    {"key": "fatal", "name": "События FATAL", "op": "count", "where": {"op": "eq", "field": "log.level", "value": "FATAL"}},
+    {"key": "failure", "name": "События FAILURE", "op": "count", "where": {"op": "eq", "field": "log.level", "value": "FAILURE"}},
+    {"key": "error", "name": "События ERROR", "op": "count", "where": {"op": "eq", "field": "log.level", "value": "ERROR"}},
+    {"key": "warning", "name": "События WARNING", "op": "count", "where": {"op": "eq", "field": "log.level", "value": "WARNING"}},
+    {
+      "key": "critical_share", "name": "Доля FATAL и FAILURE", "op": "derive",
+      "expr": {
+        "op": "divide",
+        "args": [{"op": "add", "args": [{"ref": "fatal"}, {"ref": "failure"}]}, {"ref": "events"}]
+      }
+    },
+    {"key": "messages", "name": "Разные тексты сообщений", "op": "distinct_count", "field": "message", "where": {"op": "neq", "field": "message", "value": "[no message]"}}
+  ]
+}

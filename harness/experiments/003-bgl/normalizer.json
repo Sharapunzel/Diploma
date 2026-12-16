@@ -1,0 +1,24 @@
+{
+  "format_version": 1,
+  "variants": [
+    {
+      "key": "bgl",
+      "priority": 10,
+      "when": {"kind": "prefix", "value": "{"},
+      "blocks": [
+        {
+          "key": "row",
+          "kind": "json",
+          "candidates": [{
+            "requires": ["ts", "node", "component"],
+            "extract": {"ts": "ts", "node": "node", "component": "component"}
+          }]
+        },
+        {"key": "time", "kind": "map_ecs", "target": "@timestamp", "source": {"ref": "row.ts"}, "required": true},
+        {"key": "node", "kind": "map_ecs", "target": "host.id", "source": {"ref": "row.node"}, "required": true},
+        {"key": "component", "kind": "map_ecs", "target": "service.name", "source": {"ref": "row.component"}, "required": true},
+        {"key": "dataset", "kind": "map_ecs", "target": "event.dataset", "source": {"literal": "loghub.bgl"}, "required": true}
+      ]
+    }
+  ]
+}

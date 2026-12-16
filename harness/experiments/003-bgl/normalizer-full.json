@@ -1,0 +1,30 @@
+{
+  "format_version": 1,
+  "variants": [
+    {
+      "key": "bgl_full",
+      "priority": 10,
+      "when": {"kind": "prefix", "value": "{"},
+      "blocks": [
+        {
+          "key": "row",
+          "kind": "json",
+          "candidates": [{
+            "requires": ["ts", "node", "component", "provider", "level", "message"],
+            "extract": {
+              "ts": "ts", "node": "node", "component": "component",
+              "provider": "provider", "level": "level", "message": "message"
+            }
+          }]
+        },
+        {"key": "time", "kind": "map_ecs", "target": "@timestamp", "source": {"ref": "row.ts"}, "required": true},
+        {"key": "node", "kind": "map_ecs", "target": "host.id", "source": {"ref": "row.node"}, "required": true},
+        {"key": "component", "kind": "map_ecs", "target": "service.name", "source": {"ref": "row.component"}, "required": true},
+        {"key": "provider", "kind": "map_ecs", "target": "event.provider", "source": {"ref": "row.provider"}, "required": true},
+        {"key": "level", "kind": "map_ecs", "target": "log.level", "source": {"ref": "row.level"}, "required": true},
+        {"key": "message", "kind": "map_ecs", "target": "message", "source": {"ref": "row.message"}, "required": true},
+        {"key": "dataset", "kind": "map_ecs", "target": "event.dataset", "source": {"literal": "loghub.bgl"}, "required": true}
+      ]
+    }
+  ]
+}
