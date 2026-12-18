@@ -321,7 +321,7 @@ class AgentRuntime:
         if (not self.state.get("agent_id") or not self.state.get("server")
                 or not (self.state_dir / "ingest.secret").is_file()):
             return
-        ingest = IngestClient(self.state, self.state_dir / "ingest.secret")
+        ingest = IngestClient(self.state, self.state_dir / "ingest.secret", windows=self.windows)
         self.ingest_client = ingest
         directory = self.state_dir / "receiver"
         self.receiver = ForwardReceiver(host="127.0.0.1", port=self.receiver_port,
@@ -349,6 +349,8 @@ class AgentRuntime:
                     raise RuntimeError("local receiver listener did not stop")
             self.receiver = None
             self.receiver_thread = None
+            if self.ingest_client is not None:
+                self.ingest_client.close()
             self.ingest_client = None
 
     def _on_ingest_rejected(self, source_id: str, status: int) -> None:
@@ -415,22 +417,11 @@ class AgentRuntime:
             from .windows_security import secure_source_directory
             assert self.child_identity is not None
             secure_source_directory(directory, self.child_identity.sid)
-        if drain:
-            absent = directory / "__no_input_while_draining__"
-            placeholder = SourceSpec(spec.source_id, "file", str(absent), spec.topic)
-            content = render(placeholder, state_dir=directory,
-                             ca_file=self.fluent_root / "receiver-ca.pem",
-                             shared_key=self.shared_key, receiver_port=self.receiver_port,
-                             windows=self.windows)
-            content = content.replace(f"DB {directory.as_posix()}/cursor.db",
-                                      f"DB {directory.as_posix()}/drain.db", 1)
-            path = directory / "drain.conf"
-        else:
-            content = render(spec, state_dir=directory,
-                             ca_file=self.fluent_root / "receiver-ca.pem",
-                             shared_key=self.shared_key, receiver_port=self.receiver_port,
-                             windows=self.windows)
-            path = directory / "fluent-bit.conf"
+        content = render(spec, state_dir=directory,
+                         ca_file=self.fluent_root / "receiver-ca.pem",
+                         shared_key=self.shared_key, receiver_port=self.receiver_port,
+                         windows=self.windows, drain=drain)
+        path = directory / ("drain.conf" if drain else "fluent-bit.conf")
         private_file(path, content.encode("utf-8"),
                      prepare_parent=not (self.fluent_user and not self.windows))
         if self.fluent_user and not self.windows:

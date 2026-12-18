@@ -93,7 +93,7 @@ def collect_tail(spec: SourceSpec, fluent_bin: Path, probe_parent: Path,
         # configured to start at EOF. The probe has its own disposable DB.
         config = render(replace(spec, read_from_head=True), state_dir=root, ca_file=ca_file,
                         shared_key="0" * 64, receiver_port=24224,
-                        windows=__import__("os").name == "nt")
+                        windows=__import__("os").name == "nt", probe=True)
         config = config.split("[OUTPUT]\n", 1)[0] + (
             "[OUTPUT]\n    Name stdout\n    Match *\n    Format json_lines\n")
         config_path = root / "sample.conf"

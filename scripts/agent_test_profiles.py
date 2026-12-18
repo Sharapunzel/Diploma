@@ -2121,7 +2121,7 @@ def main() -> None:
     parser.add_argument("--managed-archive-e2e", action="store_true",
                         help="One installed managed agent event through HTTPS, archive release, and API read")
     parser.add_argument("--managed-journal-probe-e2e", action="store_true",
-                        help="Installed 0.1.10 journald sample, fixed-rule preview and durable work event")
+                        help="Register installed 0.1.11 and verify file, glob and journald samples and delivery")
     parser.add_argument("--stage2-merged-path-e2e", action="store_true",
                         help="Installed Tail event through archive, aggregate, detector, and finding")
     parser.add_argument("--check-only", action="store_true", help="Resolve and validate Compose without starting containers")
@@ -2155,11 +2155,18 @@ def main() -> None:
         help="Install the Linux bundle and exercise the agent with isolated Kafka")
     parser.add_argument("--managed-agent-package-target",
         choices=("all", "ubuntu2404", "ubuntu2604", "debian13", "rocky95", "rocky103"),
-        default="all", help="Target OS; all checks installed Ubuntu 24.04 DEB and Rocky 9.5 RPM")
+        default="all", help="Linux target for package or journal probe; all runs Ubuntu 24.04, "
+                            "Ubuntu 26.04, Debian 13, Rocky 9.5 and Rocky 10.3")
     parser.add_argument("--managed-ingest-performance",
         choices=("matrix", "single", "triple", "mixed", "single-archive-control",
-                 "single-archive-telemetry"),
-        help="Measure the installed 0.1.8 agent through Nginx HTTPS and durable ECS")
+                 "single-archive-telemetry", "windows-baseline", "windows-final",
+                 "windows-diagnose", "windows-recovery", "windows-compare",
+                 "windows-feed", "windows-dense", "windows-faster", "windows-paced",
+                 "windows-parallel", "windows-load", "windows-trial", "windows-tune",
+                 "windows-observer"),
+        help="Measure the Ubuntu agent or Windows Tail components through HTTPS and durable ECS")
+    parser.add_argument("--windows-ingest-rows", type=int,
+                        help="Use a longer identical BGL prefix for both Windows measurements")
     parser.add_argument("--managed-forward-remaining-case", choices=("all", "crash", "dual", "speed", "threshold", "secure", "rotation", "drain"),
         default="all", help="Select a remaining Forward gate case for a focused retry")
     parser.add_argument("--ingest-run-dir", help=argparse.SUPPRESS)
@@ -2195,6 +2202,15 @@ def main() -> None:
         parser.error("Choose only one managed prototype")
     if args.managed_forward_remaining_case != "all" and not args.managed_forward_remaining_gate:
         parser.error("--managed-forward-remaining-case requires --managed-forward-remaining-gate")
+    windows_ingest = (args.managed_ingest_performance or "").startswith("windows-")
+    if args.windows_ingest_rows is not None and (
+            args.managed_ingest_performance not in {
+                "windows-compare", "windows-baseline", "windows-final", "windows-observer",
+            }
+            or not 60_000 <= args.windows_ingest_rows <= 4_747_963):
+        parser.error("--windows-ingest-rows requires a timed Windows case and 60000–4747963 rows")
+    if windows_ingest and sys.platform != "win32":
+        parser.error("Windows Tail measurement requires Windows")
     if args.managed_ingest_performance and (args.profile != "managed-development" or managed_probe
             or args.ingest_baseline or args.archive_only or args.archive_performance
             or args.managed_archive_e2e or args.stage2_merged_path_e2e or args.pytest):
@@ -2339,6 +2355,12 @@ def main() -> None:
             compose += ["--profile", "archive"]
         if args.managed_ingest_performance:
             compose += ["--profile", "archive"]
+            if args.managed_ingest_performance in {
+                "windows-feed", "windows-dense", "windows-faster", "windows-paced",
+                "windows-parallel", "windows-load", "windows-trial", "windows-tune",
+            }:
+                from windows_ingest_trace import diagnostic_overlay
+                compose += ["-f", str(diagnostic_overlay(run))]
             overlay = run / "managed-performance-proxy.yml"
             proxy_conf = run / "managed-performance-nginx.conf"
             nginx_text = (ROOT / "nginx" / "dev.conf").read_text(encoding="utf-8")
@@ -2452,6 +2474,8 @@ def main() -> None:
                         "provisioner", "agent-ingest", "ingest-telemetry-worker", "proxy"]
             if args.managed_ingest_performance or args.managed_archive_e2e or args.stage2_merged_path_e2e:
                 command([*compose, "build", "archive-worker"], env=env)
+            if windows_ingest:
+                services.append("archive-worker")
             if args.stage2_merged_path_e2e:
                 command([*compose, "build", "aggregate-worker", "detector-worker"], env=env)
                 services.append("archive-worker")
@@ -2469,7 +2493,38 @@ def main() -> None:
                 from managed_installed_journald_probe import (
                     run_installed_journald_probe,
                 )
-                run_installed_journald_probe(env, project, run)
+                run_installed_journald_probe(env, project, run, args.managed_agent_package_target)
+            elif windows_ingest:
+                verify_kafka_metadata(compose, env)
+                verify_api_metadata(compose, env)
+                from windows_ingest_performance import run_windows_performance
+                images = {}
+                selection = args.managed_ingest_performance
+                cases = {
+                    "windows-compare": ["windows-baseline", "windows-final"],
+                    "windows-feed": ["windows-dense", "windows-paced", "windows-faster"],
+                    "windows-tune": ["windows-load", "windows-trial"],
+                    "windows-parallel": ["windows-load", "windows-load-peer",
+                                         "windows-six", "windows-six-peer"],
+                }.get(selection, [selection])
+                for index, case in enumerate(cases):
+                    if index:
+                        from managed_ingest_performance import _reset_stand
+                        _reset_stand(compose, project, env, run, before, command)
+                        if case == "windows-six":
+                            diagnostic_overlay(run, six=True)
+                        check_config(compose, project, env, run)
+                        command([*compose, "up", "-d", "--no-build", "--wait", *services], env=env)
+                        verify_kafka_metadata(compose, env)
+                        verify_api_metadata(compose, env)
+                    for service in ("api", "agent-ingest", "archive-worker"):
+                        image = command(["docker", "inspect", "--format", "{{.Image}}",
+                                         f"{project}-{service}-1"], env=env, capture=True).strip()
+                        if not image or images.setdefault(service, image) != image:
+                            raise RuntimeError(f"Different server image for {service}")
+                        print(f"SERVER_IMAGE {service} {image}", flush=True)
+                    run_windows_performance(compose, env, run, case, command,
+                                            rows=args.windows_ingest_rows or 60_000)
             elif args.managed_ingest_performance:
                 verify_kafka_metadata(compose, env)
                 verify_api_metadata(compose, env)
@@ -2721,7 +2776,7 @@ def main() -> None:
                     command(["docker", "buildx", "rm", "--force", builder], env=env)
                     env.pop("BUILDX_BUILDER", None)
                 restore_buildkit_image_tag(before, env, owned_builder_images)
-                if args.managed_agent_package_probe:
+                if args.managed_agent_package_probe or args.managed_journal_probe_e2e:
                     from managed_agent_package_probe_runner import (
                         DEFAULT_TARGETS,
                         PACKAGE_IMAGES,

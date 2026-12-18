@@ -17,6 +17,7 @@ from ...adapters.replication_slot import PostgreSQLReplicationSlotAdapter
 from ...kafka import (
     MAX_INGEST_RECORD_BYTES,
     MAX_MANAGED_KAFKA_BYTES,
+    ConfluentKafkaConsumer,
     KafkaAssignment,
     KafkaConnectionConfig,
     KafkaConsumer,
@@ -202,10 +203,22 @@ class _SourceWorker:
         self._next_timing_state = 0.0
 
     def _record_checkpoint(self) -> None:
-        """Persist actual broker positions for registered input probes, never caller claims."""
+        """Publish the confirmed prefix, never offsets from prefetched messages."""
+        # commit() polls the adapter for its callback. A rebalance may already
+        # have revoked this assignment before the worker sees the queued event.
+        if isinstance(self.consumer, ConfluentKafkaConsumer) and (
+            not self.consumer.assigned or self.consumer.events
+        ):
+            self._worker_instance = uuid4()
+            return
         if (self.consumer is None or self.blocked or self.buffered or self.stopped_partitions
-                or self.fast_queues or self.fast_flights or self.fast_retry_due
-                or self.gap_paused or not self.expected_offsets):
+                or self.fast_retry_due or any(batch.retry_at for batch in self.fast_flights.values())
+                or self.gap_paused or self.sparse_seek_pending or self.buffer_reseek
+                or not self.expected_offsets or self.stop_requested.is_set()):
+            self._worker_instance = uuid4()
+            return
+        pending = self.fast_flights.keys() | self.fast_queues.keys()
+        if not pending <= self.expected_offsets.keys() or not self.fast_reseek <= pending:
             self._worker_instance = uuid4()
             return
         try:
@@ -221,24 +234,44 @@ class _SourceWorker:
             metadata = (targeted(config, self.config.topic_name, self.metadata_timeout)
                         if callable(targeted) else self.metadata_client.metadata(config, self.metadata_timeout))
             topic = next((item for item in metadata.topics if item.name == self.config.topic_name), None)
-            if (topic is None or topic.identity != self.config.kafka_topic_identity
+            if (topic is None or not topic.identity or topic.identity != self.config.kafka_topic_identity
                     or set(self.expected_offsets) != set(range(topic.partition_count))):
                 self._worker_instance = uuid4()
                 return
             requested = tuple(KafkaPartition(self.config.topic_name, part, self.expected_offsets[part])
                               for part in sorted(self.expected_offsets))
             committed = self.consumer.committed(requested, self.metadata_timeout)
+            if len(committed) != len(requested):
+                self._worker_instance = uuid4()
+                return
             snapshots = {}
             for item, position in zip(requested, committed, strict=True):
                 low, high = self.consumer.watermarks(item.topic, item.partition, self.metadata_timeout)
-                if position is None or position != item.offset or low < 0 or high < low:
+                if position is None or position != item.offset or not 0 <= low <= position <= high:
                     self._worker_instance = uuid4()
                     return
+                if item.partition in pending:
+                    flight = self.fast_flights.get(item.partition)
+                    queue = self.fast_queues.get(item.partition)
+                    # The whole outstanding suffix must still be in the
+                    # broker's backlog. Never report a drained busy partition.
+                    batches = flight.messages if flight else ()
+                    outstanding = (*batches, *(queue or ()))
+                    if (not outstanding or outstanding[0].offset != position
+                            or outstanding[-1].offset >= high):
+                        self._worker_instance = uuid4()
+                        return
                 snapshots[str(item.partition)] = {"low": low, "high": high, "committed": position}
+            instance = self._worker_instance
+            if pending:
+                # A progress sample is not a heartbeat proving uninterrupted
+                # coverage. Isolate it from both neighbours in saved_coverage.
+                instance = uuid4()
+                self._worker_instance = uuid4()
             with self.session_factory() as session:
                 ConsumerEvidenceService(SqlAlchemyConsumerStateRepository(session),
                                         SqlAlchemyUnitOfWork(session)).record_checkpoint(
-                    self.config.source_id, self.config.kafka_topic_identity, snapshots, self._worker_instance,
+                    self.config.source_id, self.config.kafka_topic_identity, snapshots, instance,
                 )
         except (KafkaConsumerError, KafkaMetadataError, SQLAlchemyError):
             self._worker_instance = uuid4()
@@ -1319,6 +1352,10 @@ class _SourceWorker:
                     self.stop_requested.wait(self.retry_delay)
                     continue
                 self._maybe_enable_fast()
+                if (pending_assignment is None and self.expected_offsets
+                        and monotonic() >= self._next_checkpoint):
+                    self._next_checkpoint = monotonic() + 5
+                    self._record_checkpoint()
                 try:
                     timeout = min(self.poll_timeout, _FAST_POLL_SECONDS) if (
                         self.fast_queues or self.fast_flights or self.fast_retry_due
@@ -1333,9 +1370,6 @@ class _SourceWorker:
                     if self.timing is not None:
                         self.timing.flush()
                         self._record_timing_state()
-                    if monotonic() >= self._next_checkpoint:
-                        self._next_checkpoint = monotonic() + 5
-                        self._record_checkpoint()
                     continue
                 if isinstance(event, KafkaAssignment):
                     pending_assignment = event

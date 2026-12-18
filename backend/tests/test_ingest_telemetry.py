@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from sqlalchemy import select, text
+from sqlalchemy import insert, select, text
 from test_managed_agent_fix52 import _bound_source, _migration, _revision
 
 from app.agent_ingest_app import create_app as create_ingest_app
@@ -405,6 +405,276 @@ def test_missing_initial_middle_result_after_drain_survives_collector_restart(
             assert card.status_code == 200
             assert card.json()["sources"][0]["history"]["code"] == "unconfirmed"
             assert "offsets_digest" not in card.text
+
+
+def _paused_file(session, start, records, saved):
+    _, agent_id, _, entry, source, normalizer = _bound_source(session)
+    source.kafka_topic_identity = "paused-file"
+    entry.initial_history = _entry(size=records * 3).initial_history
+    file = entry.initial_history["files"][0]
+    file.update(last_record_start=(records - 1) * 3, record_count=records,
+                offsets_digest=_digest(*range(0, records * 3, 3)))
+    entry.state = "paused"
+    entry.drain_boundary = {"topic_identity": source.kafka_topic_identity,
+                            "partitions": {"0": saved}, "observed_at": start.isoformat()}
+    agent = session.get(ManagedAgent, agent_id)
+    repository = SqlAlchemyTelemetryRepository(session)
+    read = IngestTelemetryReadService(repository)
+
+    def save(index, *offsets):
+        ids = [uuid4() for _ in offsets]
+        session.execute(insert(ProcessedKafkaRecord), [
+            {"id": record_id, "connection_identity": source.connection_id, "source_id": source.id,
+             "normalizer_id": normalizer.id, "kafka_topic": source.topic_name,
+             "kafka_topic_identity": source.kafka_topic_identity,
+             "kafka_partition": 0, "kafka_offset": i, "result_status": "complete",
+             "backend_received_at": start, "backend_processed_at": start}
+            for i, record_id in enumerate(ids, index)
+        ])
+        path_hash = hashlib.sha256(file["path"].encode()).hexdigest()
+        session.execute(insert(AgentDelivery), [
+            {"agent_id": agent_id, "source_id": source.id, "delivery_id": uuid4(),
+             "processed_record_id": record_id, "result_status": "complete",
+             "origin_path": file["path"], "origin_path_hash": path_hash, "origin_offset": offset}
+            for record_id, offset in zip(ids, offsets, strict=True)
+        ])
+
+    def observe(seconds, cursor, committed):
+        now = start + timedelta(seconds=seconds)
+        agent.last_report_at = agent.last_observations_received_at = now
+        _, item = _report(entry, read_offset=cursor)
+        item.update(status=entry.state, process_running=entry.state == "active")
+        item["https_kafka_boundary"].update(
+            confirmed_records_since_start=committed, files={file["path"]: cursor - 3})
+        agent.observations = {"observed_at": now.isoformat(),
+                              "service": "running", "sources": [item]}
+        session.add(KafkaCheckpoint(
+            source_identity=source.id, topic_identity=source.kafka_topic_identity,
+            partitions={"0": {"low": 0, "high": committed, "committed": committed}},
+            worker_instance=agent_id, observed_at=now))
+        session.commit()
+        assert IngestTelemetryCollector(repository).collect_one(now)
+        session.expire_all()
+        card = read.source(source.id, now)
+        assert read.agent(agent_id, 25, 0)["sources"][0]["history"] == card["history"]
+        assert card["pending"]["value"] == 0
+        assert card["storage"]["value"]["unique_available_events"] == committed
+        assert card["processing"]["value"]["totals"] == {"complete": committed}
+        return card["history"]
+
+    return entry, source, save, observe
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_initial_history_after_pausing_inside_a_file(isolated_migration_database, lost):
+    """Recreate a collector from persisted state across a minute and a resume."""
+    _, database = isolated_migration_database
+    start = datetime.now(UTC).replace(second=55, microsecond=0)
+    with database.session_factory() as session:
+        entry, source, save, observe = _paused_file(session, start, records=3, saved=1)
+
+        save(0, 0)
+        paused = observe(0, 6 if lost else 3, 1)
+        assert paused["code"] == "unconfirmed"
+        assert paused["reason"] == ("initial_result_missing" if lost else "initial_read_incomplete")
+        entry.state = "active"
+        entry.drain_boundary = None
+        if not lost:
+            save(1, 3)
+        save(1 if lost else 2, 6)
+        results = [observe(step, 9, 2 if lost else 3) for step in (10, 20, 30)]
+        for history in results:
+            details, = history["files"]
+            assert details["read_offset"] == 9 and details["initial_last_record_saved"]
+            if lost:
+                assert (history["code"], history["reason"]) == ("unconfirmed", "initial_result_missing")
+            else:
+                assert details["confirmed_initial_records"] == 3
+                assert (history["code"], history["reason"]) == ("complete", None)
+        minute = session.get(SourceTelemetryMinute, (source.id, start.replace(second=0)))
+        assert minute.values["history"]["reason"] == paused["reason"]
+
+
+@pytest.mark.parametrize("saved", [1584, 3000, 6001])
+def test_paused_history_stays_at_the_completed_scan_across_collector_restarts(
+    isolated_migration_database, saved,
+):
+    _, database = isolated_migration_database
+    start = datetime.now(UTC).replace(second=55, microsecond=0)
+    with database.session_factory() as session:
+        entry, _, save, observe = _paused_file(session, start, records=saved + 1, saved=saved)
+        cursor = saved * 3
+        save(0, *range(0, cursor, 3))
+        samples = []
+        for step in range(7):
+            history = observe(step * 5, cursor, saved)
+            details, = history["files"]
+            assert details["read_offset"] == cursor
+            samples.append((details["confirmed_initial_records"], history["code"], history["reason"]))
+
+        entry.state = "active"
+        entry.drain_boundary = None
+        save(saved, cursor)
+        for step in range(saved // 3000 + 1):
+            history = observe(35 + step * 5, cursor + 3, saved + 1)
+        details, = history["files"]
+        assert details["read_offset"] == cursor + 3 and details["initial_last_record_saved"]
+        assert details["confirmed_initial_records"] == saved + 1
+        assert (history["code"], history["reason"]) == ("complete", None)
+
+        pages = [(n, "processing", "reading_initial_files") for n in range(3000, saved + 1, 3000)]
+        paused = (saved, "unconfirmed", "initial_read_incomplete")
+        assert samples == pages + [paused] * (7 - len(pages)), samples
+
+
+def test_partial_pause_remains_recoverable_when_stale_but_never_skips_proof():
+    entry = _entry()
+    path = entry.initial_history["files"][0]["path"]
+    key = hashlib.sha256(path.encode()).hexdigest()
+    prior = "initial_read_incomplete"
+    stale, item = _report(entry, seconds_old=31, read_offset=3)
+    result = _history(entry, item, stale, "unconfirmed", set(), set(), set(),
+                      {key: {"scanned_all": True}}, drain_complete=True, previous_reason=prior)
+    assert result == ("unconfirmed", prior)
+    fresh, item = _report(entry, read_offset=3)
+    assert _history(entry, item, fresh, result[0], set(), set(), set(),
+                    previous_reason=prior) == ("processing", "reading_initial_files")
+    item["read_boundary"]["files"][0]["offset"] = 6
+    assert _history(entry, item, fresh, result[0], {path}, set(), set(),
+                    previous_reason=prior) == ("processing", "saving_initial_file_results")
+    assert _history(entry, item, stale, result[0], {path}, {path}, set(),
+                    previous_reason=prior) == ("processing", "agent_report_stale")
+    assert _history(entry, item, fresh, result[0], {path}, {path}, set(),
+                    previous_reason=prior) == ("complete", None)
+    entry.initial_history = {"applicability": "applicable", "state": "unknown",
+                             "reason": "initial_bytes_limit"}
+    assert _history(entry, item, fresh, result[0], {path}, {path}, set(),
+                    previous_reason=prior) == ("unconfirmed", "initial_bytes_limit")
+
+
+def test_incomplete_glob_cannot_hide_a_drained_missing_result_in_another_file():
+    entry = _entry()
+    entry.kind = "glob"
+    files = entry.initial_history["files"]
+    files.append({**files[0], "path": "/var/log/b", "inode": 12})
+    fresh, item = _report(entry, read_offset=3)
+    item["read_boundary"]["files"].append({"path": "/var/log/b", "inode": 12, "offset": 6})
+    progress = {hashlib.sha256(f["path"].encode()).hexdigest(): {"scanned_all": True}
+                for f in files}
+    assert _history(entry, item, fresh, None, set(), set(), set(), progress, True) == (
+        "unconfirmed", "initial_result_missing")
+    paths = {f["path"] for f in files}
+    assert _history(entry, item, fresh, None, paths, paths, set(), progress, True) == (
+        "unconfirmed", "initial_read_incomplete")
+    item["read_boundary"]["files"][0]["offset"] = 6
+    for complete, expected in (({"/var/log/b"}, "processing"), (paths, "complete")):
+        assert _history(entry, item, fresh, "unconfirmed", paths, complete, set(),
+                        previous_reason="initial_read_incomplete")[0] == expected
+
+
+def test_pause_restarts_partial_scan_after_a_lower_offset_arrived_on_another_partition():
+    class Results:
+        def __init__(self):
+            self.offsets = list(range(1, 3001))
+
+        def file_result_offsets(self, _source, _path, size, after, limit):
+            return [offset for offset in self.offsets if after < offset < size][:limit]
+
+    repository = Results()
+    collector = IngestTelemetryCollector(repository)
+    file = {"path": "/var/log/a", "size": 3001, "record_count": 3001,
+            "offsets_digest": _digest(*range(3001))}
+    state = SimpleNamespace(history_progress={})
+    source = uuid4()
+    collector._scan_initial_cohort(source, [file], state)
+    repository.offsets.insert(0, 0)
+    _, _, progress = collector._scan_initial_cohort(source, [file], state, drain_at="first")
+    assert not next(iter(progress.values()))["scanned_all"]
+    complete, invalid, _ = collector._scan_initial_cohort(source, [file], state, drain_at="first")
+    assert complete == {file["path"]} and not invalid
+
+
+def test_pause_does_not_use_pre_drain_gap_for_a_glob_path_outside_the_scan_budget():
+    class Results:
+        def file_result_offsets(self, _source, path, size, after, limit):
+            return [i for i in range(after + 1, size)][:limit]
+
+    files = [{"path": "/var/log/a", "size": 3000, "record_count": 3000,
+              "offsets_digest": _digest(*range(3000))},
+             {"path": "/var/log/b", "size": 1, "record_count": 1, "offsets_digest": _digest(0)}]
+    key = hashlib.sha256(b"/var/log/b").hexdigest()
+    state = SimpleNamespace(history_progress={key: {"scanned_all": True, "count": 0}})
+    collector = IngestTelemetryCollector(Results())
+    source = uuid4()
+    complete, _, progress = collector._scan_initial_cohort(source, files, state, drain_at="first")
+    assert complete == {"/var/log/a"} and not progress.get(key, {}).get("scanned_all")
+    complete, invalid, _ = collector._scan_initial_cohort(source, files, state, drain_at="first")
+    assert complete == {"/var/log/a", "/var/log/b"} and not invalid
+
+
+def test_finished_pause_frees_the_page_for_other_paths_and_still_checks_new_evidence():
+    entry = _entry(size=9003)
+    entry.kind = "glob"
+    files = entry.initial_history["files"]
+    files[0].update(record_count=3001, last_record_start=9000,
+                    offsets_digest=_digest(*range(0, 9003, 3)))
+    files.append({**files[0], "path": "/var/log/b", "inode": 12})
+    calls = []
+
+    class Results:
+        def file_result_offsets(self, _source, path, size, after, limit):
+            calls.append((path, after, limit))
+            return [n for n in range(0, 9000, 3) if n > after][:limit]
+
+    state = SimpleNamespace(history_progress={})
+    source = uuid4()
+    for _ in range(3):
+        collector = IngestTelemetryCollector(Results())
+        complete, invalid, progress = collector._scan_initial_cohort(
+            source, files, state, drain_at="first")
+    assert calls == [("/var/log/a", -1, 3000), ("/var/log/a", 8997, 3000),
+                     ("/var/log/b", -1, 3000), ("/var/log/b", 8997, 3000)]
+    assert not complete and not invalid
+    assert len(progress) == 2 and all(row["scanned_count"] == 3000 for row in progress.values())
+    fresh, item = _report(entry, read_offset=9000)
+    item["read_boundary"]["files"].append({"path": "/var/log/b", "inode": 12, "offset": 9000})
+
+    def reason():
+        return _history(entry, item, fresh, "unconfirmed", set(), complete, invalid,
+                        progress, True, previous_reason="initial_read_incomplete")[1]
+
+    assert reason() == "initial_read_incomplete"
+    item["read_boundary"]["files"][1]["offset"] = 9003
+    assert reason() == "initial_result_missing"
+    item["read_boundary"]["files"][1]["offset"] = 9000
+    for changed in ("file_rotated", "initial_content_changed"):
+        item["initial_files_status"] = {"state": "unknown", "reason": changed}
+        assert reason() == changed
+
+
+@pytest.mark.parametrize("next_drain,positions", [
+    (None, None), ("second", {"0": 1}), ("first", {"0": 1, "1": 1}),
+])
+def test_completed_pause_rechecks_a_late_lower_offset_on_resume_or_new_drain(next_drain, positions):
+    class Results:
+        def __init__(self):
+            self.offsets = [3]
+
+        def file_result_offsets(self, _source, path, size, after, limit):
+            return [n for n in self.offsets if after < n < size][:limit]
+
+    repository = Results()
+    source = uuid4()
+    files = _entry().initial_history["files"]
+    state = SimpleNamespace(history_progress={})
+    collector = IngestTelemetryCollector(repository)
+    _, _, progress = collector._scan_initial_cohort(
+        source, files, state, drain_at="first", drain_scope=("topic", {"0": 1}))
+    assert next(iter(progress.values()))["scanned_all"]
+    repository.offsets.insert(0, 0)
+    complete, invalid, _ = collector._scan_initial_cohort(
+        source, files, state, drain_at=next_drain, drain_scope=("topic", positions))
+    assert complete == {"/var/log/a"} and not invalid
 
 
 def test_graph_range_is_bounded_and_timezone_aware():

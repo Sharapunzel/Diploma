@@ -1,7 +1,8 @@
 FROM fluent/fluent-bit:5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d AS fluent
 FROM rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4 AS build
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PYTHONDONTWRITEBYTECODE=1
-RUN dnf install -y python3.12 python3.12-pip rpm-build binutils && dnf clean all
+RUN dnf --setopt=minrate=65536 --setopt=timeout=20 --setopt=max_parallel_downloads=6 \
+    install -y python3.12 python3.12-pip rpm-build binutils && dnf clean all
 COPY managed_agent/packaging/requirements-linux.txt /build/requirements-linux.txt
 RUN python3.12 -m venv /build/venv && /build/venv/bin/pip install --no-cache-dir -r /build/requirements-linux.txt
 COPY managed_agent /src/managed_agent
@@ -14,7 +15,7 @@ RUN mkdir -p /opt && ln -s /build /opt/diploma-managed-agent \
     && cp /src/packaging/fluent-bit-wrapper /build/fluent-bit-wrapper \
     && sed -i 's/\r$//' /build/fluent-bit-wrapper \
     && chmod +x /build/fluent-bit-wrapper
-ARG RPM_VERSION=0.1.10
+ARG RPM_VERSION=0.1.11
 RUN /build/fluent-libs/ld-linux-x86-64.so.2 --library-path /build/fluent-libs /build/fluent-bit --version \
     && /build/dist/managed-agent version \
     && (timeout -k 2 4 /build/dist/managed-agent --state-dir /build/rpm-smoke run \

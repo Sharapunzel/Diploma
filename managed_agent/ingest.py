@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid5
@@ -117,10 +123,59 @@ def split_batches(agent_id: str, source_id: str | None, kind: str,
     return batches
 
 
+@dataclass(frozen=True)
+class _IdleConnection:
+    key: tuple[str, Path | None, bytes | None, str | None]
+    deadline: float
+    client: httpx.Client
+
+
 class IngestClient:
-    def __init__(self, state: State, secret_path: Path):
+    def __init__(self, state: State, secret_path: Path, *, windows: bool = False):
         self.state = state
         self.secret_path = secret_path
+        self.windows = windows
+        self._lock = threading.Lock()
+        self._idle: _IdleConnection | None = None
+
+    def close(self) -> None:
+        # Receiver.stop() joins all delivery handlers before this call.
+        with self._lock:
+            idle, self._idle = self._idle, None
+        if idle is not None:
+            idle.client.close()
+
+    @contextmanager
+    def _connection(self, server: str, ca: Path | None, input_id: str | None,
+                    kind: str) -> Iterator[httpx.Client]:
+        timeout = httpx.Timeout(50, connect=5)
+        source = self.state.source(input_id) if self.windows and kind == "work" and input_id else None
+        if source is None or source[0].kind not in {"file", "glob"}:
+            with _client(server, ca, timeout=timeout) as client:
+                yield client
+            return
+
+        # Each Forward connection still carries exactly one group. Only the
+        # upstream HTTPS connection can outlive it. Never share an in-flight
+        # client between handlers or retain more than one idle client.
+        key = (server, ca, hashlib.sha256(ca.read_bytes()).digest() if ca else None, input_id)
+        with self._lock:
+            idle, self._idle = self._idle, None
+        if idle is None or idle.key != key or time.monotonic() >= idle.deadline:
+            if idle is not None:
+                idle.client.close()
+            idle = _IdleConnection(key, time.monotonic() + 60, _client(server, ca, timeout=timeout))
+        retained = False
+        try:
+            yield idle.client
+            idle.client.cookies.clear()
+            with self._lock:
+                if self._idle is None and time.monotonic() < idle.deadline:
+                    self._idle = idle
+                    retained = True
+        finally:
+            if not retained:
+                idle.client.close()
 
     def send(self, source_id: str | None, kind: str, records: list[dict[str, str]],
              *, draft_id: str | None = None,
@@ -134,7 +189,7 @@ class IngestClient:
         batches = split_batches(agent_id, source_id, kind, records,
                                 draft_id, sample_run_id, input_id)
         try:
-            with _client(server, ca, timeout=httpx.Timeout(50, connect=5)) as client:
+            with self._connection(server, ca, input_id, kind) as client:
                 confirmed = 0
                 for batch_id, payload, count in batches:
                     self._post(client, agent_id, batch_id, payload, count)

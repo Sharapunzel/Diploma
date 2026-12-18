@@ -23,6 +23,8 @@ VETTED_MSI_SHA256 = {
     "e2d5ba3110ceeb2dbf6939d9857fbcdfb6de08f254e81c7f3cbf31fa8b231f84",
     # TASK-62 package, verified against SHA256SUMS-0.1.9.txt.
     "40a39832ffb2b0c88600b4ca3d8ca904fb08eb358644309af86aee29acb5aac6",
+    # Windows 0.1.10, verified against SHA256SUMS-0.1.10.txt.
+    "e6408a8b4844e84798df7ea7a5b0ce48eff1357a19456d3a032a6a759fb58528",
 }
 
 
@@ -91,7 +93,7 @@ def build(*, agent_dir: Path, fluent_zip: Path | None,
                     "/optimize+", f"/out:{guard_binary}", str(guard_source)],
                    check=True, env=env)
     manifest = {
-        "agent_version": "0.1.10", "fluent_bit_version": "5.2.1",
+        "agent_version": "0.1.11", "fluent_bit_version": "5.2.1",
         "fluent_bit_commit": FLUENT_COMMIT,
         "fluent_bit_origin": "https://packages.fluentbit.io/windows/fluent-bit-5.2.1-win64.zip",
         "fluent_bit_archive_sha256": FLUENT_ZIP_SHA256,

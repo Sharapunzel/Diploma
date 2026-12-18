@@ -469,8 +469,12 @@ test("agent setup, input lifecycle and layouts are readable across viewport and 
     const install = page.getByRole("dialog", { name: "Установка агента" });
     await expect(install.getByText(/SHA-256/)).toBeVisible();
     await expect(
+      install.getByText("diploma-managed-agent_0.1.11+ubuntu2404_amd64.deb"),
+    ).toBeVisible();
+    await expect(install.getByText("SHA256SUMS-0.1.11.txt")).toBeVisible();
+    await expect(
       install.getByText(
-        "77e7a5919ae203e8be9a4f5d4b5c409f3ddc64ebd4c1780da580e625d61fdcd2",
+        "d2d5c46c62e032f0c3c5442e6dbb5f32c404b45a783f17bdd8743b43f462fed9",
       ),
     ).toBeVisible();
     expect(
@@ -554,12 +558,48 @@ test("agent setup, input lifecycle and layouts are readable across viewport and 
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   await page.getByRole("button", { name: "Установить агента" }).click();
+  const rockyRpm = {
+    file: "diploma-managed-agent-0.1.11-1.x86_64.rpm",
+    sha256: "78108379097e34292032ac98e3a524d16765bc97f083de966c440044328f43e4",
+  };
+  for (const { label, file, sha256, shot } of [
+    {
+      label: "Ubuntu 26.04 x64",
+      file: "diploma-managed-agent_0.1.11+ubuntu2604_amd64.deb",
+      sha256:
+        "367aeae92e789200d85cd40f932893bbcc1dc86298ade988ca331fdbfc578af4",
+      shot: "ubuntu2604",
+    },
+    {
+      label: "Debian 13 x64",
+      file: "diploma-managed-agent_0.1.11+debian13_amd64.deb",
+      sha256:
+        "4019f9150175c3226e8da7f2b2629250c21b20c1fc527b2f4407efc8b91dc2fd",
+      shot: "debian13",
+    },
+    { label: "Rocky Linux 9.5 x64", shot: "rocky-9.5", ...rockyRpm },
+    { label: "Rocky Linux 10.3 x64", shot: "rocky-10.3", ...rockyRpm },
+  ]) {
+    await install.locator(".ant-select").click();
+    await page.getByText(label, { exact: true }).last().click();
+    await expect(page.locator(".ant-select-dropdown:visible")).toHaveCount(0);
+    await expect(install.getByText(file)).toBeVisible();
+    await expect(install.getByText(sha256)).toBeVisible();
+    if (review)
+      await install.screenshot({
+        path: join(review, `task66-install-${shot}.png`),
+      });
+  }
   await install.locator(".ant-select").click();
   await page.getByText("Windows 11 x64", { exact: true }).last().click();
-  await expect(install.getByText(/windows11_x64\.msi/)).toBeVisible();
+  await expect(page.locator(".ant-select-dropdown:visible")).toHaveCount(0);
+  await expect(
+    install.getByText("diploma-managed-agent_0.1.11_windows11_x64.msi"),
+  ).toBeVisible();
+  await expect(install.getByText("SHA256SUMS-0.1.11.txt")).toBeVisible();
   await expect(
     install.getByText(
-      "e2d5ba3110ceeb2dbf6939d9857fbcdfb6de08f254e81c7f3cbf31fa8b231f84",
+      "b8f64ae5a18e60f5f8da0097e91c3c0d2ba982a5912a8b058918be4c81a1da40",
     ),
   ).toBeVisible();
   await page.setViewportSize({ width: 360, height: 900 });

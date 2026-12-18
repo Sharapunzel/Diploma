@@ -422,6 +422,94 @@ it("hides an expired one-time code while continuing to observe registration", as
   stores.dispose();
 });
 
+const rockyRpm = {
+  file: "diploma-managed-agent-0.1.11-1.x86_64.rpm",
+  sha256: "78108379097e34292032ac98e3a524d16765bc97f083de966c440044328f43e4",
+  install: "sudo rpm -ivh <пакет.rpm>",
+};
+
+it.each([
+  {
+    label: "Ubuntu 24.04 x64",
+    file: "diploma-managed-agent_0.1.11+ubuntu2404_amd64.deb",
+    sha256: "d2d5c46c62e032f0c3c5442e6dbb5f32c404b45a783f17bdd8743b43f462fed9",
+    install: "sudo dpkg -i <пакет.deb>",
+  },
+  {
+    label: "Ubuntu 26.04 x64",
+    file: "diploma-managed-agent_0.1.11+ubuntu2604_amd64.deb",
+    sha256: "367aeae92e789200d85cd40f932893bbcc1dc86298ade988ca331fdbfc578af4",
+    install: "sudo dpkg -i <пакет.deb>",
+  },
+  {
+    label: "Debian 13 x64",
+    file: "diploma-managed-agent_0.1.11+debian13_amd64.deb",
+    sha256: "4019f9150175c3226e8da7f2b2629250c21b20c1fc527b2f4407efc8b91dc2fd",
+    install: "sudo dpkg -i <пакет.deb>",
+  },
+  { label: "Rocky Linux 9.5 x64", ...rockyRpm },
+  { label: "Rocky Linux 10.3 x64", ...rockyRpm },
+  {
+    label: "Windows 11 x64",
+    file: "diploma-managed-agent_0.1.11_windows11_x64.msi",
+    sha256: "b8f64ae5a18e60f5f8da0097e91c3c0d2ba982a5912a8b058918be4c81a1da40",
+    install: "Установите MSI с правами администратора",
+  },
+])(
+  "shows the release package and checksum for $label",
+  async ({ label, file, sha256, install }) => {
+    const stores = new AppStores();
+    const osKind = file.endsWith(".msi") ? "windows" : "linux";
+    const requests = vi.fn(
+      (path: string, options?: { method?: string; body?: string }) => {
+        if (path === "/managed-agents" && options?.method === "POST")
+          return Promise.resolve({
+            agent_id: "agent",
+            registration_code: "setup-code",
+            expires_at: new Date(Date.now() + 60_000).toISOString(),
+          });
+        if (path === "/managed-agents/agent")
+          return Promise.resolve(agentRecord("agent", "Host", true, osKind));
+        return Promise.resolve([]);
+      },
+    );
+    stores.api.request = requests as typeof stores.api.request;
+    const user = userEvent.setup();
+    render(
+      <StoresProvider stores={stores}>
+        <AgentInstallWizard
+          open
+          onClose={() => undefined}
+          onCreated={() => undefined}
+        />
+      </StoresProvider>,
+    );
+    const initial = screen.getByText("Ubuntu 24.04 x64");
+    if (label !== "Ubuntu 24.04 x64") {
+      await user.click(initial);
+      await user.click(await screen.findByText(label));
+    }
+    expect(screen.getByText("SHA256SUMS-0.1.11.txt")).toBeTruthy();
+    expect(screen.getByText(file)).toBeTruthy();
+    expect(screen.getByText(sha256)).toBeTruthy();
+    await user.type(screen.getByRole("textbox"), "Host");
+    await user.click(
+      screen.getByRole("button", { name: "Создать регистрацию" }),
+    );
+    await screen.findByText("Регистрация подтверждена сервером");
+    const posts = requests.mock.calls.filter(
+      ([path, options]) =>
+        path === "/managed-agents" && options?.method === "POST",
+    );
+    expect(posts).toHaveLength(1);
+    expect(JSON.parse(posts[0][1]?.body || "{}").os_kind).toBe(osKind);
+    expect(screen.getByText(file)).toBeTruthy();
+    expect(screen.getByText(sha256)).toBeTruthy();
+    expect(screen.getByText(install)).toBeTruthy();
+    stores.dispose();
+  },
+);
+
 it("resets the package choice after closing and reopening the wizard", async () => {
   const stores = new AppStores();
   function Harness() {
@@ -439,9 +527,13 @@ it("resets the package choice after closing and reopening the wizard", async () 
   }
   const user = userEvent.setup();
   render(<Harness />);
+  expect(screen.getByText("SHA256SUMS-0.1.11.txt")).toBeTruthy();
+  expect(
+    screen.getByText("diploma-managed-agent_0.1.11+ubuntu2404_amd64.deb"),
+  ).toBeTruthy();
   await user.click(screen.getByText("Ubuntu 24.04 x64"));
   await user.click(await screen.findByText("Windows 11 x64"));
-  await screen.findByText(/windows11_x64\.msi/);
+  await screen.findByText("diploma-managed-agent_0.1.11_windows11_x64.msi");
   await user.click(screen.getByRole("button", { name: "Закрыть" }));
   await user.click(screen.getByRole("button", { name: "Открыть мастер" }));
   await screen.findByText(/ubuntu2404_amd64\.deb/);

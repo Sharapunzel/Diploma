@@ -58,8 +58,20 @@ class SourceSpec:
 
 
 def render(spec: SourceSpec, *, state_dir: Path, ca_file: Path,
-           shared_key: str, receiver_port: int, windows: bool) -> str:
+           shared_key: str, receiver_port: int, windows: bool, drain: bool = False,
+           probe: bool = False) -> str:
     """Produce one independent source process, DB and filesystem queue."""
+    # ForwardReceiver closes the TLS session after one whole-group ACK. Reusing
+    # it makes the next flush wait for a retry while Tail is paused at one chunk.
+    # A drain uses a placeholder Tail even for Event Log. Keep the original kind.
+    reconnect = windows and spec.kind in {"file", "glob"} and not probe
+    # With one active chunk, Flush paces catch-up. At 0.1 s the Windows
+    # sender can put most of a large file into Kafka ahead of the consumer.
+    # Preserve the short interval for samples and for already queued data.
+    flush = "0.7" if reconnect and not drain else "0.1"
+    if drain:
+        absent = state_dir / "__no_input_while_draining__"
+        spec = SourceSpec(spec.source_id, "file", absent.as_posix(), spec.topic)
     spec.validate(windows=windows)
     if not re.fullmatch(r"[0-9a-f]{64}", shared_key):
         raise ValueError("invalid Secure Forward key")
@@ -77,7 +89,7 @@ def render(spec: SourceSpec, *, state_dir: Path, ca_file: Path,
                     else Path(spec.selector).as_posix())
         input_config = ("    Name tail\n"
                         f"    Path {selector}\n"
-                        f"    DB {state}/cursor.db\n"
+                        f"    DB {state}/{'drain' if drain else 'cursor'}.db\n"
                         "    DB.Sync full\n"
                         f"    Read_from_Head {'On' if spec.read_from_head else 'Off'}\n"
                         f"    Refresh_Interval {spec.refresh_interval}\n"
@@ -102,7 +114,7 @@ def render(spec: SourceSpec, *, state_dir: Path, ca_file: Path,
                         f"    Read_Existing_Events {'True' if spec.read_from_head else 'False'}\n"
                         f"    Interval_Sec {spec.interval_sec}\n")
     return ("[SERVICE]\n"
-            "    Flush 0.1\n"
+            f"    Flush {flush}\n"
             "    Grace 3\n"
             "    Log_Level info\n"
             f"    Storage.Path {state}/storage\n"
@@ -131,4 +143,5 @@ def render(spec: SourceSpec, *, state_dir: Path, ca_file: Path,
             "    tls.vhost localhost\n"
             f"    tls.ca_file {ca}\n"
             f"    Shared_Key {shared_key}\n"
-            f"    Self_Hostname {spec.tag}.local\n")
+            f"    Self_Hostname {spec.tag}.local\n"
+            + ("    net.keepalive Off\n" if reconnect else ""))

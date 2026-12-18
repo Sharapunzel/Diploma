@@ -9,6 +9,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+VERSION = "0.1.11"
 ORIGIN_IMAGE = (
     "fluent/fluent-bit:5.2.1@sha256:"
     "8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d"
@@ -23,9 +24,26 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def verify_payload(built: Path, product: Path, verify: Path) -> None:
+    """Check the final archive after rpmbuild's post-install processing."""
+    verify.mkdir()
+    files = ("managed-agent", "fluent-bit", "BUILD-MANIFEST.json")
+    with subprocess.Popen(["rpm2cpio", str(built)], stdout=subprocess.PIPE) as archive:
+        subprocess.run(["cpio", "-id", "--quiet", "--no-absolute-filenames",
+                        *(f"./opt/diploma-managed-agent/{name}" for name in files)],
+                       stdin=archive.stdout, cwd=verify, check=True)
+        if archive.wait():
+            raise RuntimeError("Cannot extract built RPM")
+    extracted = verify / "opt" / "diploma-managed-agent"
+    for name in files:
+        if sha256(extracted / name) != sha256(product / name):
+            raise RuntimeError(f"RPM processing changed {name}")
+
+
 def build(agent: Path, fluent: Path, libraries: Path, output: Path,
-          packaging: Path, *, rpm_version: str = "0.1.10") -> None:
-    if rpm_version not in {"0.1.1", "0.1.2", "0.1.3", "0.1.4", "0.1.5", "0.1.6", "0.1.7", "0.1.8", "0.1.9", "0.1.10"}:
+          packaging: Path, *, rpm_version: str = VERSION) -> None:
+    if rpm_version not in {"0.1.1", "0.1.2", "0.1.3", "0.1.4", "0.1.5", "0.1.6",
+                           "0.1.7", "0.1.8", "0.1.9", "0.1.10", VERSION}:
         raise ValueError("unsupported RPM version")
     top = Path("/build/rpmbuild")
     payload = top / "SOURCES" / "payload"
@@ -52,7 +70,7 @@ def build(agent: Path, fluent: Path, libraries: Path, output: Path,
     spec = top / "SPECS" / "diploma-managed-agent.spec"
     spec.parent.mkdir(parents=True)
     spec.write_text("""Name: diploma-managed-agent
-Version: 0.1.2
+Version: @AGENT_VERSION@
 Release: 1
 Summary: Managed Fluent Bit 5.2.1 log agent
 License: Proprietary
@@ -60,6 +78,13 @@ BuildArch: x86_64
 Requires: glibc >= 2.34
 Requires: systemd
 AutoReqProv: no
+
+# Preserve pre-built ELF binaries. Rocky defines strip hooks in both its
+# platform and vendor macros, so override both layers with empty hooks.
+%global __brp_strip %{nil}
+%global __brp_strip_comment_note %{nil}
+%global __brp_strip_lto %{nil}
+%global __brp_strip_static_archive %{nil}
 
 %description
 Local Forward receiver, control service and bundled Fluent Bit 5.2.1.
@@ -101,9 +126,10 @@ systemctl daemon-reload >/dev/null 2>&1 || :
 %files
 /opt/diploma-managed-agent
 /usr/lib/systemd/system/diploma-managed-agent.service
-""".replace("Version: 0.1.2\n", f"Version: {rpm_version}\n", 1))
+""".replace("@AGENT_VERSION@", rpm_version))
     subprocess.run(["rpmbuild", "-bb", "--define", f"_topdir {top}", str(spec)], check=True)
     built = top / "RPMS" / "x86_64" / f"diploma-managed-agent-{rpm_version}-1.x86_64.rpm"
+    verify_payload(built, product, top / "verify")
     output.mkdir(parents=True, exist_ok=True)
     destination = output / built.name
     shutil.copy2(built, destination)
@@ -118,7 +144,7 @@ if __name__ == "__main__":
     parser.add_argument("fluent", type=Path)
     parser.add_argument("libraries", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--rpm-version", default="0.1.10")
+    parser.add_argument("--rpm-version", default=VERSION)
     args = parser.parse_args()
     build(args.agent, args.fluent, args.libraries, args.output,
           Path(__file__).resolve().parent, rpm_version=args.rpm_version)

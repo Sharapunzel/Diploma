@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -50,7 +51,6 @@ FINAL_HISTORY_REASONS = {
     "file_truncated",
     "initial_content_changed",
     "initial_coordinates_mismatch",
-    "initial_read_incomplete",
     "initial_result_missing",
     "last_line_boundary_unavailable",
     "tail_line_skipped",
@@ -482,6 +482,8 @@ def _history(
         if isinstance(cursor_files, list) and len(cursor_files) <= 64
         else {}
     )
+    incomplete_read = False
+    delivery = _public_delivery(item.get("https_kafka_boundary")) if item else None
     for file in snapshot.get("files", []):
         if file["size"] == 0:
             continue
@@ -494,10 +496,29 @@ def _history(
         )
         if drain_complete and full_scan:
             offset = positions.get((file["path"], file["inode"]))
-            if agent_field["state"] == "known" and type(offset) is int and offset < file["size"]:
-                return "unconfirmed", "initial_read_incomplete"
-            if file["path"] not in boundary_results or file["path"] not in cohort_complete:
+            if type(offset) is int and offset < file["size"]:
+                # The unread suffix is expected on a pause. A gap in the part
+                # already read is different: all but the last line must be
+                # present at its start, as must any acknowledged earlier line.
+                ack = delivery["files"].get(file["path"]) if delivery else None
+                scanned = progress.get("scanned_count")
+                if scanned is not None and (
+                    (offset >= file["last_record_start"] and scanned < file["record_count"] - 1)
+                    or (type(ack) is int and ack < offset and progress["last_offset"] < ack)
+                    or (scanned and (progress.get("first_offset") or 0) > 0)
+                ):
+                    return "unconfirmed", "initial_result_missing"
+                # Check the other paths for proven losses before reporting
+                # a recoverable pause. A stale short cursor never proves EOF.
+                incomplete_read = True
+            elif (type(offset) is int or file["path"] in cohort_complete) and (
+                file["path"] not in boundary_results or file["path"] not in cohort_complete
+            ):
                 return "unconfirmed", "initial_result_missing"
+    if incomplete_read and (
+        agent_field["state"] == "known" or previous_reason == "initial_read_incomplete"
+    ):
+        return "unconfirmed", "initial_read_incomplete"
     if agent_field["state"] != "known" or item is None:
         return "processing", "agent_report_stale"
     if file_status is None or file_status.get("state") != "known":
@@ -524,7 +545,9 @@ class IngestTelemetryCollector:
         self.cursor: UUID | None = None
 
     def _scan_initial_cohort(
-        self, source_id, files: list[dict], state
+        self, source_id, files: list[dict], state, *,
+        drain_at: str | None = None,
+        drain_scope: tuple[str | None, dict | None] | None = None,
     ) -> tuple[set[str], set[str], dict]:
         """Compare a bounded page of durable Tail offsets with snapshot coordinates."""
         progress = dict(state.history_progress or {})
@@ -555,6 +578,19 @@ class IngestTelemetryCollector:
             if prior.get("invalid"):
                 invalid.add(path)
                 continue
+            # A resume or another drain can add lower offsets on other partitions.
+            # Invalidate even paths that will not fit in this pass's budget.
+            scan_key = None
+            if drain_at is not None:
+                scope = json.dumps([drain_at, drain_scope, file], sort_keys=True)
+                scan_key = hashlib.sha256(scope.encode()).hexdigest()
+            if prior.get("scan_key", prior.get("drain_at")) != scan_key:
+                prior = {}
+                progress.pop(key, None)
+            elif scan_key is not None and prior.get("scanned_all"):
+                # Only the durable coordinates are fixed. _history still checks
+                # current cursors, acknowledgements and file warnings on every pass.
+                continue
             if remaining == 0:
                 continue
             cursor = prior.get("cursor", -1)
@@ -571,6 +607,7 @@ class IngestTelemetryCollector:
             offsets = self.repository.file_result_offsets(
                 source_id, path, file["size"], cursor, limit
             )
+            first = prior.get("first_offset") if cursor >= 0 else (offsets[0] if offsets else None)
             current = bytes.fromhex(digest)
             for offset in offsets:
                 current = hashlib.sha256(current + offset.to_bytes(8, "big")).digest()
@@ -584,13 +621,16 @@ class IngestTelemetryCollector:
                 progress[key] = {"complete": True, "count": count}
                 complete.add(path)
             elif len(offsets) < limit:
-                # Results on other broker partitions may arrive later. Start a
-                # fresh bounded scan so a newly saved lower offset is included.
+                # Active inputs start again from the beginning on their next pass.
                 progress[key] = {
                     "cursor": -1,
                     "count": 0,
                     "digest": bytes(32).hex(),
                     "scanned_all": True,
+                    "scan_key": scan_key,
+                    "scanned_count": count,
+                    "first_offset": first,
+                    "last_offset": offsets[-1] if offsets else cursor,
                 }
             else:
                 progress[key] = {
@@ -598,9 +638,91 @@ class IngestTelemetryCollector:
                     "count": count,
                     "digest": digest,
                     "scanned_all": False,
+                    "first_offset": first,
+                    "scan_key": scan_key,
                 }
         state.history_progress = progress
         return complete, invalid, progress
+
+    def _storage(self, source, committed, budget, total_ecs, now):
+        if committed is None or budget <= 0:
+            return _state("unknown", reason="result_baseline_incomplete")
+        storage, extra = self.repository.storage_snapshot(
+            source.id, source.connection_id, source.kafka_topic_identity, committed, budget
+        )
+        if storage is None:
+            return _state("unknown", reason="result_baseline_incomplete")
+        if not storage.baseline_complete:
+            return _state("unknown", reason="legacy_deletion_baseline_unknown")
+        if extra is None:
+            return _state("unknown", reason="storage_coverage_incomplete")
+
+        # Processing describes an immutable confirmed prefix. The archive can
+        # already contain later events. This suffix never advances processing.
+        saved = total_ecs + extra
+        available = saved - storage.deleted_events
+        hot = saved - storage.released_hot - storage.deleted_hot
+        unarchived = available - storage.copied_events
+        # Deleting an archive-only event leaves the cumulative release count
+        # intact. The remaining archive-only events must still be represented.
+        if not (
+            0 <= storage.deleted_hot <= storage.deleted_events <= saved
+            and 0 <= storage.deleted_events - storage.deleted_hot <= storage.released_hot
+            and 0 <= storage.copied_events <= available
+            and 0 <= unarchived <= hot <= available
+        ):
+            return _state("unknown", reason="storage_tally_inconsistent")
+        estimated = (
+            round(unarchived * storage.logical_bytes / storage.copied_events)
+            if storage.copied_events
+            else None
+        )
+        return _state(
+            "known",
+            {
+                "unique_available_events": available,
+                "hot_copies": hot,
+                "archived_copies": storage.copied_events,
+                "released_hot_copies": storage.released_hot,
+                "unarchived_events": unarchived,
+                "archived_logical_bytes": storage.logical_bytes,
+                "archive_file_bytes": storage.archive_file_bytes,
+                "unarchived_logical_bytes_estimate": estimated,
+                "compression_ratio": round(storage.logical_bytes / storage.active_file_bytes, 3)
+                if storage.active_file_bytes
+                else None,
+                "last_archive_progress_at": _time(storage.last_copied_at),
+                "last_archive_error_at": _time(storage.last_error_at),
+                "archive_error_reason": _code(storage.last_error_reason)
+                if storage.last_error_reason
+                else None,
+                "last_archive_read_latency_ms": storage.last_read_latency_ms,
+                "last_archive_read_at": _time(storage.last_read_at),
+                "last_archive_read_error_reason": storage.last_read_error_reason,
+                "archive_read": _state(
+                    "error"
+                    if storage.last_read_error_reason
+                    else "known"
+                    if storage.last_read_latency_ms is not None
+                    else "unknown",
+                    storage.last_read_latency_ms,
+                    observed_at=_time(storage.last_read_at),
+                    received_at=_time(now),
+                    reason=storage.last_read_error_reason
+                    or ("archive_read_not_measured" if storage.last_read_at is None else None),
+                    action="check_archive" if storage.last_read_error_reason else None,
+                ),
+                "unarchived_estimate": _state(
+                    "known" if estimated is not None else "unknown",
+                    estimated,
+                    observed_at=_time(storage.last_copied_at),
+                    received_at=_time(now),
+                    reason=None if estimated is not None else "archive_sample_unavailable",
+                ),
+            },
+            observed_at=_time(now),
+            received_at=_time(now),
+        )
 
     def collect_one(self, now: datetime | None = None) -> bool:
         now = now or datetime.now(UTC)
@@ -665,6 +787,8 @@ class IngestTelemetryCollector:
             "unknown", reason="system_position_unavailable", action="check_source_processing"
         )
         coverage = "unknown"
+        committed = None
+        budget = MAX_SOURCE_OFFSETS_PER_PASS
         paused_boundary = False
         drain = entry.drain_boundary if isinstance(entry.drain_boundary, dict) else {}
         if entry.state == "paused":
@@ -725,7 +849,6 @@ class IngestTelemetryCollector:
                     else _time(checkpoint.observed_at),
                     received_at=_time(now),
                 )
-                budget = MAX_SOURCE_OFFSETS_PER_PASS
                 covered = True
                 for partition_text, part in sorted(parts.items(), key=lambda pair: int(pair[0])):
                     partition = int(partition_text)
@@ -797,6 +920,13 @@ class IngestTelemetryCollector:
                     if end < stop:
                         covered = False
                 coverage = "known" if covered else "unknown"
+                if (
+                    covered
+                    and set(parts) == {str(i) for i in range(len(parts))}
+                    and positions.keys() <= parts.keys()
+                    and bool(parts) == bool(source.kafka_topic_identity)
+                ):
+                    committed = tuple(parts[str(i)]["committed"] for i in range(len(parts)))
             else:
                 pending = _state("error", reason="system_position_invalid", action="inspect_source")
         if checkpoint is not None and pending["state"] == "unknown":
@@ -851,69 +981,9 @@ class IngestTelemetryCollector:
                     self.repository.record_archive_read(
                         source_id, now, max(1, round((monotonic() - started) * 1000)), None
                     )
-        storage = self.repository.storage(source_id)
-        total_ecs = totals.get("complete", 0) + totals.get("partial", 0)
-        storage_value = _state(
-            "unknown",
-            reason="legacy_deletion_baseline_unknown"
-            if storage is not None and not storage.baseline_complete
-            else "result_baseline_incomplete",
+        storage_value = self._storage(
+            source, committed, budget, totals.get("complete", 0) + totals.get("partial", 0), now
         )
-        if coverage == "known" and storage is not None and storage.baseline_complete:
-            available = max(0, total_ecs - storage.deleted_events)
-            hot = max(0, total_ecs - storage.released_hot - storage.deleted_hot)
-            unarchived = max(0, available - storage.copied_events)
-            estimated = (
-                round(unarchived * storage.logical_bytes / storage.copied_events)
-                if storage.copied_events
-                else None
-            )
-            storage_value = _state(
-                "known",
-                {
-                    "unique_available_events": available,
-                    "hot_copies": hot,
-                    "archived_copies": storage.copied_events,
-                    "released_hot_copies": storage.released_hot,
-                    "unarchived_events": unarchived,
-                    "archived_logical_bytes": storage.logical_bytes,
-                    "archive_file_bytes": storage.archive_file_bytes,
-                    "unarchived_logical_bytes_estimate": estimated,
-                    "compression_ratio": round(storage.logical_bytes / storage.active_file_bytes, 3)
-                    if storage.active_file_bytes
-                    else None,
-                    "last_archive_progress_at": _time(storage.last_copied_at),
-                    "last_archive_error_at": _time(storage.last_error_at),
-                    "archive_error_reason": _code(storage.last_error_reason)
-                    if storage.last_error_reason
-                    else None,
-                    "last_archive_read_latency_ms": storage.last_read_latency_ms,
-                    "last_archive_read_at": _time(storage.last_read_at),
-                    "last_archive_read_error_reason": storage.last_read_error_reason,
-                    "archive_read": _state(
-                        "error"
-                        if storage.last_read_error_reason
-                        else "known"
-                        if storage.last_read_latency_ms is not None
-                        else "unknown",
-                        storage.last_read_latency_ms,
-                        observed_at=_time(storage.last_read_at),
-                        received_at=_time(now),
-                        reason=storage.last_read_error_reason
-                        or ("archive_read_not_measured" if storage.last_read_at is None else None),
-                        action="check_archive" if storage.last_read_error_reason else None,
-                    ),
-                    "unarchived_estimate": _state(
-                        "known" if estimated is not None else "unknown",
-                        estimated,
-                        observed_at=_time(storage.last_copied_at),
-                        received_at=_time(now),
-                        reason=None if estimated is not None else "archive_sample_unavailable",
-                    ),
-                },
-                observed_at=_time(now),
-                received_at=_time(now),
-            )
         file_progress = []
         initial = entry.initial_history if isinstance(entry.initial_history, dict) else {}
         public_initial = _public_initial_boundary(initial)
@@ -922,6 +992,12 @@ class IngestTelemetryCollector:
         cohort_complete: set[str] = set()
         cohort_invalid: set[str] = set()
         cohort_progress: dict = {}
+        drained = (
+            paused_boundary
+            and pending["state"] == "known"
+            and pending["value"] == 0
+            and coverage == "known"
+        )
         if (
             initial.get("state") == "captured"
             and public_initial is not None
@@ -929,7 +1005,9 @@ class IngestTelemetryCollector:
         ):
             files = initial.get("files", [])
             cohort_complete, cohort_invalid, cohort_progress = self._scan_initial_cohort(
-                source_id, files, state
+                source_id, files, state,
+                drain_at=drain.get("observed_at") if drained else None,
+                drain_scope=(source.kafka_topic_identity, drain.get("partitions")),
             )
             result_progress = {
                 path: (offset, count)
@@ -961,7 +1039,7 @@ class IngestTelemetryCollector:
                         "initial_size": file["size"],
                         "last_record_start": file.get("last_record_start"),
                         "initial_record_count": file.get("record_count"),
-                        "confirmed_initial_records": progress.get("count")
+                        "confirmed_initial_records": progress.get("scanned_count", progress.get("count"))
                         if isinstance(progress, dict)
                         else None,
                         "read_offset": read_progress.get((path, file["inode"])),
@@ -982,11 +1060,7 @@ class IngestTelemetryCollector:
             cohort_complete,
             cohort_invalid,
             cohort_progress,
-            entry.state == "paused"
-            and paused_boundary
-            and pending["state"] == "known"
-            and pending["value"] == 0
-            and coverage == "known",
+            drained,
             state.initial_history_reason,
         )
         state.initial_history_state = history_state

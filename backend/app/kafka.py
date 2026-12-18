@@ -333,6 +333,9 @@ MAX_INGEST_RECORD_BYTES = 1024 * 1024
 MAX_MANAGED_KAFKA_BYTES = 6 * 1024 * 1024 + 4096
 _COMMIT_BUFFER_MESSAGES = 64
 _COMMIT_BUFFER_BYTES = 512 * 1024
+# poll() may serve on_commit and still wait for a data message until the
+# end of its timeout. Recheck the callback without delaying each partition.
+_COMMIT_POLL_SECONDS = 0.01
 
 
 class KafkaConsumer(Protocol):
@@ -587,7 +590,7 @@ class ConfluentKafkaConsumer:
                 if remaining <= 0:
                     raise KafkaConsumerError("timeout")
                 try:
-                    message = self.client.poll(min(remaining, 0.1))
+                    message = self.client.poll(min(remaining, _COMMIT_POLL_SECONDS))
                 except KafkaException as error:
                     raise self._failure(error) from error
                 if message is None:

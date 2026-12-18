@@ -1,4 +1,4 @@
-"""Compare one installed 0.1.10 journald record across sample, preview and work."""
+"""Exercise the installed Linux bundle against the isolated HTTPS server and Kafka."""
 
 from __future__ import annotations
 
@@ -28,9 +28,16 @@ from app.repositories.sqlalchemy import SqlAlchemyUserRepository
 from app.repositories.sqlalchemy.managed_agents import SqlAlchemyManagedAgentRepository
 from app.services.implementations.managed_agents import ManagedAgentService
 from confluent_kafka import Consumer, TopicPartition
+from managed_agent_package_probe_runner import (
+    DEFAULT_TARGETS,
+    PACKAGE_IMAGES,
+    RELEASE,
+    stage_probe_package,
+    stage_systemctl,
+    verify_installation,
+)
 from managed_installed_https_scenarios import (
     _https_origin,
-    _package,
     _run,
     _setup,
     _wait,
@@ -83,16 +90,16 @@ def _file_rule() -> dict:
     }]}
 
 
-def _cursor(name: str, input_id: UUID) -> str:
+def _cursor(name: str, input_id: UUID, kind: str) -> str:
     path = f"/probe/state/fluent/{input_id.hex}/cursor.db"
+    query = ("SELECT cursor FROM in_systemd_cursor ORDER BY cursor;" if kind == "journald"
+             else "SELECT name,inode,offset FROM in_tail_files ORDER BY name,inode;")
     # Fluent Bit updates the unrelated `updated` timestamp on every poll.
     # Its short write transactions can race a standalone sqlite3 reader.
     for attempt in range(10):
         try:
-            output = _run("docker", "exec", name, "sqlite3", "-readonly",
-                          "-cmd", ".timeout 3000", path,
-                          "SELECT cursor FROM in_systemd_cursor ORDER BY cursor;")
-            return output.splitlines()[-1]
+            return _run("docker", "exec", name, "sqlite3", "-readonly",
+                        "-cmd", ".timeout 3000", path, query)
         except RuntimeError as error:
             if "database is locked" not in str(error) or attempt == 9:
                 raise
@@ -100,7 +107,7 @@ def _cursor(name: str, input_id: UUID) -> str:
     raise AssertionError("unreachable")
 
 
-def _work_envelope(env: dict[str, str], topic: str, partition: int, offset: int) -> dict:
+def _consumer(env: dict[str, str], *, offsets_only: bool = False) -> Consumer:
     options = {
         "bootstrap.servers": env["KAFKA_TEST_BOOTSTRAP_SERVERS"],
         "security.protocol": env["KAFKA_TEST_SECURITY_PROTOCOL"],
@@ -108,12 +115,20 @@ def _work_envelope(env: dict[str, str], topic: str, partition: int, offset: int)
         "sasl.username": "diploma-kafka-admin",
         "sasl.password": Path(env["KAFKA_TEST_ADMIN_PASSWORD_FILE"]).read_text(
             encoding="utf-8").strip(),
-        "group.id": "task62-journal-" + uuid4().hex,
+        # A watermark query needs no group. Avoid opening a coordinator
+        # connection that can still be authenticating when the query ends.
+        # Reading a record by explicit assignment does require a group ID.
+        "group.id": "" if offsets_only else "task62-journal-" + uuid4().hex,
         "enable.auto.commit": False,
+        "allow.auto.create.topics": False,
     }
     if env.get("KAFKA_TEST_CA_FILE"):
         options["ssl.ca.location"] = env["KAFKA_TEST_CA_FILE"]
-    consumer = Consumer(options)
+    return Consumer(options)
+
+
+def _work_envelope(env: dict[str, str], topic: str, partition: int, offset: int) -> dict:
+    consumer = _consumer(env)
     try:
         consumer.assign([TopicPartition(topic, partition, offset)])
         message = consumer.poll(20)
@@ -122,6 +137,95 @@ def _work_envelope(env: dict[str, str], topic: str, partition: int, offset: int)
         return json.loads(message.value())
     finally:
         consumer.close()
+
+
+def _work_snapshot(database: Database, env: dict[str, str], agent_id: UUID) -> dict:
+    """Measure all of this guest's work topics, including unprocessed and duplicate messages."""
+    with database.session_factory() as session:
+        topics = dict(session.execute(select(ManagedTopic.source_id, ManagedTopic.name).where(
+            ManagedTopic.agent_id == agent_id, ManagedTopic.source_id.is_not(None))).all())
+        ids = {source: frozenset(session.scalars(select(ParsedLog.id).where(
+            ParsedLog.source_id == source))) for source in topics}
+    if not topics:
+        return {}
+    consumer = _consumer(env, offsets_only=True)
+    try:
+        result = {}
+        for source, topic in topics.items():
+            metadata = consumer.list_topics(topic=topic, timeout=15).topics.get(topic)
+            if not metadata or metadata.error or not metadata.partitions:
+                raise RuntimeError("Cannot verify installed agent's work topic")
+            watermarks = {i: consumer.get_watermark_offsets(
+                TopicPartition(topic, i), timeout=15, cached=False)
+                for i in metadata.partitions}
+            result[source] = (topic, watermarks, ids[source])
+        return result
+    finally:
+        consumer.close()
+
+
+def _sample(database: Database, env: dict[str, str], name: str, agent_id: UUID,
+            input_id: UUID, kind: str, *, active: UUID | None = None,
+            expected: list[str] | None = None,
+            tail_ends: dict[str, int] | None = None) -> list[tuple[str, str]]:
+    """Require the actual sample run and unchanged working positions on both sides."""
+    def position():
+        if active is not None:
+            return _cursor(name, input_id, kind)
+        _run("docker", "exec", name, "test", "!", "-e",
+             f"/probe/state/fluent/{input_id.hex}/cursor.db")
+        return None
+
+    before = position()
+    work = _work_snapshot(database, env, agent_id)
+    if active is not None:
+        if not before or active not in work or expected is None:
+            raise RuntimeError(f"Missing installed {kind} working position")
+        _, partitions, events = work[active]
+        if (any(low != 0 for low, _ in partitions.values())
+                or sum(high for _, high in partitions.values()) != len(expected)
+                or len(events) != len(expected)):
+            raise RuntimeError(f"Unexpected installed {kind} Kafka or ECS event count")
+        if kind == "journald":
+            if not before.startswith("s=") or len(before.splitlines()) != 1:
+                raise RuntimeError("Installed journald work cursor was not persisted")
+        else:
+            files = [line.rsplit("|", 2) for line in before.splitlines()]
+            if (len(files) != len(expected)
+                    or any(len(row) != 3 or not row[1].isdigit() or int(row[1]) <= 0
+                           or not row[2].isdigit() for row in files)
+                    or {row[0]: int(row[2]) for row in files} != tail_ends):
+                raise RuntimeError(f"Installed {kind} did not reach each expected file position")
+    with database.session_factory() as session:
+        sample_run = ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).sample(input_id)
+
+    def sampled() -> bool:
+        with database.session_factory() as session:
+            item = session.get(ManagedInput, input_id)
+            return item.sample_ready and item.sample_run_id == sample_run
+
+    _wait(f"installed {kind} server sample", sampled, seconds=90)
+    after = position()
+    if after != before or _work_snapshot(database, env, agent_id) != work:
+        raise RuntimeError(f"Installed {kind} probe changed the working cursor, Kafka or ECS")
+    with database.session_factory() as session:
+        item = session.get(ManagedInput, input_id)
+        if item.source_id != active or item.state != ("active" if active else "prepared"):
+            raise RuntimeError(f"Installed {kind} sample changed source state")
+        rows = list(session.scalars(select(ManagedSample).where(
+            ManagedSample.input_id == input_id,
+            ManagedSample.sample_run_id == sample_run).order_by(ManagedSample.ordinal)))
+        if (not rows or [row.ordinal for row in rows] != list(range(len(rows)))
+                or any(not isinstance(row.log, str) for row in rows)
+                or expected is not None and sorted(row.log for row in rows) != sorted(expected)):
+            raise RuntimeError(f"Installed {kind} sample lost a path, ordinal or escaping")
+        if active is not None:
+            print("Installed sample proof=" + json.dumps({
+                "container": name, "kind": kind, "sample_count": len(rows),
+                "cursor_before": before, "cursor_after": after,
+                "work_partitions": partitions, "work_events": len(events),
+                "work_unchanged": True}), flush=True)
+        return [(row.log, row.timestamp) for row in rows]
 
 
 def _owned_remove(name: str, project: str) -> None:
@@ -165,23 +269,8 @@ def _check_file_and_glob(database: Database, env: dict[str, str], name: str,
                 return item.state == "prepared" and item.applied_revision == 1
 
         _wait(f"installed {kind} preparation", prepared)
+        _sample(database, env, name, agent_id, input_id, kind, expected=expected)
         with database.session_factory() as session:
-            sample_run = ManagedAgentService(
-                SqlAlchemyManagedAgentRepository(session)).sample(input_id)
-
-        def sampled(input_id: UUID = input_id, sample_run: UUID = sample_run) -> bool:
-            with database.session_factory() as session:
-                item = session.get(ManagedInput, input_id)
-                return item.sample_ready and item.sample_run_id == sample_run
-
-        _wait(f"installed {kind} server sample", sampled, seconds=90)
-        with database.session_factory() as session:
-            rows = list(session.scalars(select(ManagedSample).where(
-                ManagedSample.input_id == input_id,
-                ManagedSample.sample_run_id == sample_run).order_by(ManagedSample.ordinal)))
-            if ([row.ordinal for row in rows] != list(range(len(expected)))
-                    or sorted(row.log for row in rows) != sorted(expected)):
-                raise RuntimeError(f"Installed {kind} sample lost a path, ordinal or escaping")
             normalizer = Normalizer(name=f"task62-{kind}-{uuid4()}", rule=_file_rule())
             session.add(normalizer)
             session.commit()
@@ -191,9 +280,11 @@ def _check_file_and_glob(database: Database, env: dict[str, str], name: str,
         _wait(f"installed {kind} work topic",
               lambda source_id=source_id: topic_ready(source_id))
 
-        def durable(source_id: UUID = source_id,
+        def durable(source_id: UUID = source_id, input_id: UUID = input_id,
                     expected_count: int = len(expected)) -> bool:
             with database.session_factory() as session:
+                if session.get(ManagedInput, input_id).state != "active":
+                    return False
                 return session.scalar(select(func.count()).select_from(ParsedLog).where(
                     ParsedLog.source_id == source_id)) == expected_count
 
@@ -211,42 +302,72 @@ def _check_file_and_glob(database: Database, env: dict[str, str], name: str,
                     env, event.kafka_topic, event.kafka_partition, event.kafka_offset)
                 if set(work) != {"timestamp", "log"} or work["log"] != event.raw:
                     raise RuntimeError(f"Installed {kind} Kafka log differs from raw")
-        print(f"Installed 0.1.10 {kind}: sample and work matched "
+        _sample(database, env, name, agent_id, input_id, kind,
+                active=source_id, expected=expected,
+                tail_ends={path: len(line.encode("utf-8")) + 1
+                           for path, line in lines if line in expected})
+        print(f"Installed {RELEASE} {kind}: sample and work matched "
               f"{len(expected)} escaped/path-space records", flush=True)
 
 
-def run_installed_journald_probe(env: dict[str, str], project: str, run: Path) -> None:
-    staged = _package(run, version="0.1.10")
+def run_installed_journald_probe(env: dict[str, str], project: str, run: Path,
+                                 target: str = "ubuntu2404") -> None:
+    root = Path(__file__).resolve().parents[1]
+    if run.resolve(strict=True).parent != (root / ".test_runs" / "runs").resolve(strict=True):
+        raise ValueError("Installed agent probe run directory must be isolated")
+    for selected in DEFAULT_TARGETS if target == "all" else (target,):
+        if selected not in PACKAGE_IMAGES:
+            raise ValueError(f"Unsupported installed agent target {selected}")
+        staged = run / f"managed-journal-package-{selected}"
+        package = stage_probe_package(root / "dist" / "managed-agent", selected, staged)
+        stage_systemctl(root, staged / "systemctl")
+        print("Installed scenario=" + json.dumps({
+            "target": selected, "package": package.name,
+            "sha256": hashlib.sha256(package.read_bytes()).hexdigest()}), flush=True)
+        _run_installed(env, project, run, selected, package)
+
+
+def _install(env: dict[str, str], name: str, target: str, package: Path) -> None:
+    if target.startswith("rocky"):
+        dnf = ("dnf -y -q --setopt=install_weak_deps=False --setopt=minrate=65536 "
+               "--setopt=timeout=20 --setopt=max_parallel_downloads=6 install")
+        dependencies = f"{dnf} socat systemd util-linux sqlite systemd-journal-remote"
+        install = "rpm -ivh"
+    else:
+        dependencies = ("apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install "
+                        "-y -qq --no-install-recommends passwd socat systemd "
+                        "systemd-journal-remote util-linux sqlite3")
+        install = "dpkg -i"
+    # A cold distribution index alone can take several minutes. Bound the
+    # network preparation separately from installing and exercising the agent.
+    _run("docker", "exec", name, "sh", "-ec",
+         f"({dependencies}) >/tmp/dependencies.log 2>&1", timeout=1800)
+    _run("docker", "exec", name, "sh", "-ec",
+         "install -d /probe/bin && install -d -m 700 /probe/state && "
+         "install -m 755 /probe/packages/systemctl /probe/bin/systemctl && "
+         f'PATH=/probe/bin:$PATH {install} "$1" >/tmp/install.log 2>&1',
+         "sh", f"/probe/packages/{package.name}", timeout=300)
+    verify_installation(env, name, target)
+
+
+def _run_installed(env: dict[str, str], project: str, run: Path,
+                   target: str, package: Path) -> None:
     rule = _rule()
     rule_bytes = len(json.dumps(rule, ensure_ascii=False, allow_nan=False).encode("utf-8"))
     if not 120_000 <= rule_bytes <= 140_000:
         raise RuntimeError("Installed journald rule is outside the representative size")
-    name = f"{project}-installed-journald"
+    name = f"{project}-installed-journald-{target}"
     database = Database(env["TEST_DATABASE_URL"])
     started = False
     try:
         _run("docker", "run", "-d", "--name", name,
              "--label", f"diploma.prototype.project={project}",
              "--network", f"{project}_internal", "--memory", "1024m", "--cpus", "1",
-             "--mount", f"type=bind,source={staged.resolve()},target=/probe/packages,readonly",
+             "--mount", f"type=bind,source={package.parent.resolve()},target=/probe/packages,readonly",
              "--mount", f"type=bind,source={(run / 'ca.pem').resolve()},target=/probe/ca.pem,readonly",
-             "ubuntu:24.04", "sleep", "infinity", timeout=90)
+             PACKAGE_IMAGES[target], "sleep", "infinity", timeout=90)
         started = True
-        _run("docker", "exec", name, "sh", "-c",
-             "apt-get update -qq >/tmp/apt.log 2>&1 && "
-             "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
-             "--no-install-recommends passwd socat systemd systemd-journal-remote "
-             "util-linux sqlite3 >/tmp/apt.log 2>&1 && "
-             "install -d /probe/bin && install -d -m 700 /probe/state && "
-             "install -m 755 /probe/packages/systemctl /probe/bin/systemctl && "
-             "PATH=/probe/bin:$PATH dpkg -i "
-             "/probe/packages/diploma-managed-agent_0.1.10+ubuntu2404_amd64.deb "
-             ">/tmp/dpkg.log 2>&1",
-             timeout=300)
-        version = _run("docker", "exec", name,
-                       "/opt/diploma-managed-agent/managed-agent", "version")
-        if "0.1.10" not in version:
-            raise RuntimeError("Installed journald package version mismatch")
+        _install(env, name, target, package)
         _run("docker", "exec", name, "sh", "-c",
              "mkdir -p /var/log/journal && "
              "printf '%s' '" + JOURNAL_EXPORT + "' | "
@@ -271,7 +392,7 @@ def run_installed_journald_probe(env: dict[str, str], project: str, run: Path) -
 
         with database.session_factory() as session:
             created = ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).create_agent(
-                "installed 0.1.10 journald", "linux")
+                f"installed {RELEASE} {target}", "linux")
             agent_id = UUID(created["agent_id"])
             normalizer = Normalizer(name=f"task62-journal-{uuid4()}", rule=rule)
             session.add(normalizer)
@@ -286,6 +407,11 @@ def run_installed_journald_probe(env: dict[str, str], project: str, run: Path) -
             name, "https://localhost", created["registration_code"], "/probe/ca.pem")
         if enrolled_code or str(agent_id) not in enrolled:
             raise RuntimeError("Installed journald setup over HTTPS failed")
+        with database.session_factory() as session:
+            agent = session.get(ManagedAgent, agent_id)
+            if not agent or agent.registration_consumed_at is None or agent.os_kind != "linux":
+                raise RuntimeError("Installed agent registration was not confirmed")
+        print(f"Installed {RELEASE} {target} registered over HTTPS, agent={agent_id}", flush=True)
         _run("docker", "exec", "-d", name, "sh", "-c",
              "/opt/diploma-managed-agent/managed-agent --state-dir /probe/state "
              "run --fluent-bin /opt/diploma-managed-agent/fluent-bit-wrapper "
@@ -310,28 +436,13 @@ def run_installed_journald_probe(env: dict[str, str], project: str, run: Path) -
                 return item.state == "prepared" and item.applied_revision == 1
 
         _wait("installed journald preparation", prepared)
-        with database.session_factory() as session:
-            sample_run = ManagedAgentService(
-                SqlAlchemyManagedAgentRepository(session)).sample(input_id)
-
-        def sampled() -> bool:
-            with database.session_factory() as session:
-                item = session.get(ManagedInput, input_id)
-                return item.sample_ready and item.sample_run_id == sample_run
-
-        _wait("installed journald server sample", sampled, seconds=90)
-        with database.session_factory() as session:
-            rows = list(session.scalars(select(ManagedSample).where(
-                ManagedSample.input_id == input_id,
-                ManagedSample.sample_run_id == sample_run).order_by(ManagedSample.ordinal)))
-            if len(rows) != 1 or rows[0].ordinal != 0:
-                raise RuntimeError("Installed journald sample was not exactly one record")
-            sample_log, sample_time = rows[0].log, rows[0].timestamp
-            if json.loads(sample_log).get("MESSAGE") != MARKER:
-                raise RuntimeError("Installed journald sample lost the synthetic marker")
-            if session.scalar(select(func.count()).select_from(ParsedLog)) != 0:
-                raise RuntimeError("Probe created a work ECS event before activation")
-        print("Installed 0.1.10 journald server sample persisted; no work ECS event", flush=True)
+        samples = _sample(database, env, name, agent_id, input_id, "journald")
+        if len(samples) != 1:
+            raise RuntimeError("Installed journald sample was not exactly one record")
+        sample_log, sample_time = samples[0]
+        if json.loads(sample_log).get("MESSAGE") != MARKER:
+            raise RuntimeError("Installed journald sample lost the synthetic marker")
+        print(f"Installed {RELEASE} journald server sample persisted without work events", flush=True)
         origin = _https_origin(env)
         with httpx.Client(base_url=origin, verify=str(run / "ca.pem"),
                           trust_env=False, timeout=20) as client:
@@ -358,6 +469,8 @@ def run_installed_journald_probe(env: dict[str, str], project: str, run: Path) -
                 if any(row.get("source_id") == str(input_id) and row.get("status") == "faulted"
                        for row in agent.observations.get("sources", [])):
                     raise RuntimeError("Installed journald work input faulted")
+                if session.get(ManagedInput, input_id).state != "active":
+                    return False
                 return session.scalar(select(func.count()).select_from(ParsedLog).where(
                     ParsedLog.source_id == source_id)) == 1
 
@@ -379,36 +492,19 @@ def run_installed_journald_probe(env: dict[str, str], project: str, run: Path) -
                 or work["timestamp"] != sample_time):
             raise RuntimeError("Kafka work envelope differs from the saved server sample")
         print("Kafka work log and ParsedLog.raw matched the sample", flush=True)
-        cursor_before = _cursor(name, input_id)
-        if not cursor_before.startswith("s="):
-            raise RuntimeError("Installed journald work cursor was not persisted")
-        with database.session_factory() as session:
-            active_run = ManagedAgentService(
-                SqlAlchemyManagedAgentRepository(session)).sample(input_id)
-
-        def active_sampled() -> bool:
-            with database.session_factory() as session:
-                item = session.get(ManagedInput, input_id)
-                return item.sample_ready and item.sample_run_id == active_run
-
-        _wait("installed active journald sample", active_sampled, seconds=90)
-        cursor_after = _cursor(name, input_id)
-        if cursor_after != cursor_before:
-            raise RuntimeError(f"Active journald sample advanced the work cursor: "
-                               f"{cursor_before!r} -> {cursor_after!r}")
-        with database.session_factory() as session:
-            if session.scalar(select(func.count()).select_from(ParsedLog).where(
-                    ParsedLog.source_id == source_id)) != 1:
-                raise RuntimeError("Active journald sample created a work ECS event")
+        active = _sample(database, env, name, agent_id, input_id, "journald",
+                         active=source_id, expected=[sample_log])
+        if active != samples:
+            raise RuntimeError("Active journald sample changed the event timestamp")
         _check_file_and_glob(database, env, name, agent_id, topic_ready)
-        print(f"Installed journald 0.1.10: marker={MARKER} input={input_id} "
+        print(f"Installed journald {RELEASE} {target}: marker={MARKER} input={input_id} "
               f"event={event_id} timestamp={sample_time} "
               f"normalizer={normalizer_id}@{rule_version} rule_bytes={rule_bytes} "
               f"sample/work/raw SHA-256={hashlib.sha256(sample_log.encode()).hexdigest()} "
               "preview matched; cursor and ECS count unchanged by active sample", flush=True)
     except Exception:
         if started:
-            diagnostic = ("for file in /tmp/apt.log /tmp/dpkg.log /tmp/journal-import.log "
+            diagnostic = ("for file in /tmp/dependencies.log /tmp/install.log /tmp/journal-import.log "
                           "/tmp/relay.log /tmp/agent-service.log; do "
                           "if test -f \"$file\"; then "
                           "printf '%s\\n' \"$file\"; tail -n 8 \"$file\"; fi; done")
@@ -418,5 +514,6 @@ def run_installed_journald_probe(env: dict[str, str], project: str, run: Path) -
                 print("Installed journald diagnostic: " + result.stdout[-2000:], flush=True)
         raise
     finally:
+        database.dispose()
         if started:
             _owned_remove(name, project)

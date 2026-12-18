@@ -1402,6 +1402,7 @@ def test_adapter_commit_wait_obeys_deadline_and_checks_callback() -> None:
             self.offsets = offsets
 
         def poll(self, timeout):
+            assert 0 < timeout <= 0.01
             sleep(timeout)
             self.consumer._on_commit(None, self.offsets)
 
@@ -2050,6 +2051,188 @@ def _batch_messages(partition, count=32):
         "events", partition, offset,
         b'{"timestamp":"2026-03-02T11:59:00Z","log":"ok batch"}', RECEIVED_AT,
     ) for offset in range(count)]
+
+
+@pytest.fixture
+def checkpoint_stream(monkeypatch):
+    from contextlib import nullcontext
+
+    from app.repositories.protocols.consumers import ConsumerSourceConfig
+    from app.services.implementations.consumer_evidence import ConsumerEvidenceService
+
+    config = ConsumerSourceConfig(uuid4(), uuid4(), ("broker",), "PLAINTEXT", "events", "topic-id")
+    consumer = FakeConsumer([], committed={0: 1, 1: 4}, high=4)
+    worker = _SourceWorker(config, nullcontext, None, _BatchMetadata(2),
+                           FakeConsumerFactory(consumer), 1, 0.02, 0.02)
+    worker.consumer = consumer
+    worker.expected_offsets = dict(consumer.committed_offsets)
+    samples = []
+
+    def save(self, source, topic, partitions, instance):
+        assert (source, topic) == (config.source_id, config.kafka_topic_identity)
+        samples.append((partitions, instance))
+        return True
+
+    monkeypatch.setattr(ConsumerEvidenceService, "has_active_probe", lambda self, source: True)
+    monkeypatch.setattr(ConsumerEvidenceService, "record_checkpoint", save)
+    return worker, consumer, samples
+
+
+def test_dense_polls_publish_confirmed_progress_before_idle(checkpoint_stream, monkeypatch):
+    from concurrent.futures import Future
+
+    from app.services.implementations import consumers
+    from app.services.protocols.processing import ProcessMessageResult
+
+    worker, consumer, samples = checkpoint_stream
+    consumer.high = 16
+    tick = 0
+
+    def poll(timeout):
+        nonlocal tick
+        tick += 1
+        if tick == 13:
+            worker.stop()
+        return KafkaMessage("events", 0, tick, b"event", RECEIVED_AT)
+
+    class CompletedBatches:
+        def submit(self, process, messages, config):
+            future = Future()
+            future.set_result(tuple(ProcessMessageResult("stored_complete") for _ in messages))
+            return future
+
+        def shutdown(self, **kwargs):
+            pass
+
+    worker.fast_mode = True
+    worker.fast_executor = CompletedBatches()
+    monkeypatch.setattr(consumers, "monotonic", lambda: tick)
+    monkeypatch.setattr(consumers, "_FAST_BATCH_WAIT_SECONDS", 0)
+    monkeypatch.setattr(worker, "_topic_is_safe", lambda **kwargs: True)
+    monkeypatch.setattr(worker, "_record_processing_stop", lambda: None)
+    monkeypatch.setattr(consumer, "poll", poll)
+    worker._run()
+    assert tick == 13 and not consumer.paused and not consumer.seeks
+    assert [parts["0"]["committed"] for parts, _ in samples] == [1, 5, 10]
+    assert all(parts["1"] == {"low": 0, "high": 16, "committed": 4} for parts, _ in samples)
+    assert len({instance for _, instance in samples}) == 3
+
+
+@pytest.mark.parametrize("rebalance", ["revoke", "assign"])
+def test_rebalance_during_commit_invalidates_checkpoint_before_next_poll(checkpoint_stream, rebalance):
+    worker, _, samples = checkpoint_stream
+
+    class Client:
+        def commit(self, *, offsets, asynchronous):
+            self.offsets = offsets
+
+        def poll(self, timeout):
+            callback = adapter._on_revoke if rebalance == "revoke" else adapter._on_assign
+            callback(self, self.offsets)
+            adapter._on_commit(None, self.offsets)
+
+        def committed(self, partitions, timeout):
+            return self.offsets
+
+        def get_watermark_offsets(self, partition, timeout):
+            return 0, 4
+
+    adapter = ConfluentKafkaConsumer(Client())
+    worker.consumer = adapter
+    adapter.assigned = True
+    positions = tuple(KafkaPartition("events", p, offset)
+                      for p, offset in worker.expected_offsets.items())
+    adapter.commit(positions, 1)
+    instance = worker._worker_instance
+    assert not adapter.assigned and len(adapter.events) == 1
+    worker._record_checkpoint()
+    assert not samples and worker._worker_instance != instance
+    # Neither a queued rebalance alone nor a false assigned flag can produce
+    # a heartbeat for the old owner, even with matching broker offsets.
+    adapter.assigned = True
+    worker._record_checkpoint()
+    assert not samples
+    expected = KafkaRevocation if rebalance == "revoke" else KafkaAssignment
+    assert adapter.poll(0) == expected("events", (0, 1))
+    adapter.assigned = False
+    worker._record_checkpoint()
+    assert not samples
+    adapter.assigned = True
+    worker._record_checkpoint()
+    assert len(samples) == 1 and samples[0][1] != instance
+
+
+def test_busy_checkpoint_is_neither_a_probe_heartbeat_nor_a_drain(checkpoint_stream):
+    from concurrent.futures import Future
+
+    from app.services.implementations.consumers import _BatchFlight
+
+    worker, consumer, samples = checkpoint_stream
+    worker._record_checkpoint()
+    messages = _batch_messages(0, 4)
+    worker.fast_flights[0] = _BatchFlight(tuple(messages[1:3]), Future())
+    worker.fast_queues[0].append(messages[3])
+    worker._record_checkpoint()
+    assert samples[1][0] == {
+        "0": {"low": 0, "high": 4, "committed": 1},
+        "1": {"low": 0, "high": 4, "committed": 4},
+    }
+    assert not consumer.commits and not consumer.paused and not consumer.seeks
+    assert worker.expected_offsets == consumer.committed_offsets == {0: 1, 1: 4}
+    assert not worker.fast_flights[0].future.done() and worker.fast_queues[0][0] == messages[3]
+    worker.fast_flights.clear()
+    worker.fast_queues.clear()
+    consumer.commit((KafkaPartition("events", 0, 4),), 1)
+    worker._set_expected_offset(0, 4)
+    worker._record_checkpoint()
+    worker._record_checkpoint()
+    assert samples[2][0]["0"]["committed"] == samples[2][0]["0"]["high"] == 4
+    assert len({instance for _, instance in samples[:3]}) == 3
+    assert samples[2][1] == samples[3][1]
+
+
+@pytest.mark.parametrize("reason", [
+    "advanced", "regressed", "unknown", "short", "low", "high", "generation",
+    "assignment", "stopped", "sparse", "batch_retry", "commit_retry", "buffered",
+])
+def test_busy_checkpoint_rejects_uncertain_prefix(checkpoint_stream, reason):
+    from concurrent.futures import Future
+
+    from app.services.implementations.consumers import _BatchFlight
+
+    worker, consumer, samples = checkpoint_stream
+    messages = _batch_messages(0, 4)
+    worker.fast_flights[0] = _BatchFlight(tuple(messages[1:3]), Future())
+    worker.fast_queues[0].append(messages[3])
+    if reason == "advanced":
+        consumer.committed_offsets[0] = 3
+    elif reason == "regressed":
+        consumer.committed_offsets[0] = 0
+    elif reason == "unknown":
+        del consumer.committed_offsets[1]
+    elif reason == "short":
+        consumer.committed = lambda requested, timeout: (1,)
+    elif reason == "low":
+        consumer.low = 2
+    elif reason == "high":
+        consumer.high = 3
+        worker.expected_offsets[1] = consumer.committed_offsets[1] = 3
+    elif reason == "generation":
+        worker.metadata_client.identity = "recreated"
+    elif reason == "assignment":
+        del worker.expected_offsets[1]
+    elif reason == "stopped":
+        worker.stopped_partitions[1] = "stopped"
+    elif reason == "sparse":
+        worker.sparse_seek_pending[1] = 4
+    elif reason == "batch_retry":
+        worker.fast_retry_due[1] = (4, 5)
+    elif reason == "commit_retry":
+        worker.fast_flights[0].retry_at = 5
+    elif reason == "buffered":
+        worker.buffered[0][3] = messages[3]
+    worker._record_checkpoint()
+    assert not samples
 
 
 def test_high_lag_batches_commit_each_partition_after_its_durable_prefix(

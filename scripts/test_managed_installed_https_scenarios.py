@@ -5,12 +5,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from managed_agent import __version__ as agent_version
+from managed_agent import __version__ as AGENT_VERSION
 from scripts import managed_installed_https_scenarios as smoke
 from scripts.managed_installed_https_scenarios import _https_origin
 
 
-@pytest.mark.parametrize("merged_path, expected", [(True, agent_version), (False, "0.1.8")])
+@pytest.mark.parametrize("merged_path, expected", [(True, "0.1.11"), (False, "0.1.8")])
 def test_installed_https_uses_exact_release_and_manifest(tmp_path, monkeypatch, merged_path, expected):
     monkeypatch.setattr(smoke, "ROOT", tmp_path)
     packages = tmp_path / "dist" / "managed-agent"
@@ -38,10 +38,10 @@ def test_installed_https_uses_exact_release_and_manifest(tmp_path, monkeypatch, 
 
 
 def test_installed_https_rejects_version_with_same_prefix(monkeypatch):
-    run = Mock(side_effect=["", f"managed-agent {agent_version}0; requires Fluent Bit 5.2.1"])
+    run = Mock(side_effect=["", f"managed-agent {AGENT_VERSION}0; requires Fluent Bit 5.2.1"])
     monkeypatch.setattr(smoke, "_run", run)
     with pytest.raises(RuntimeError, match="version mismatch"):
-        smoke._install_agent("guest", agent_version)
+        smoke._install_agent("guest", AGENT_VERSION)
 
 
 def test_installed_api_origin_for_development() -> None:

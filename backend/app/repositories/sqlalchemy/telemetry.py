@@ -6,7 +6,18 @@ import hashlib
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import delete, func, select, tuple_, update
+from sqlalchemy import (
+    BigInteger,
+    Integer,
+    column,
+    delete,
+    func,
+    select,
+    true,
+    tuple_,
+    update,
+    values,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -213,10 +224,76 @@ class SqlAlchemyTelemetryRepository:
             AgentDelivery.origin_offset < initial_size,
         ).distinct().order_by(AgentDelivery.origin_offset).limit(limit)))
 
-    def storage(self, source_id: UUID) -> SourceStorageTally | None:
+    def _ensure_storage(self, source_id: UUID) -> None:
         self.session.execute(insert(SourceStorageTally).values(
             source_id=source_id).on_conflict_do_nothing())
+
+    def storage(self, source_id: UUID) -> SourceStorageTally | None:
+        self._ensure_storage(source_id)
         return self.session.get(SourceStorageTally, source_id)
+
+    def storage_snapshot(self, source_id: UUID, connection_id: UUID, topic_identity: str | None,
+                         committed: tuple[int, ...], limit: int) -> tuple[SourceStorageTally | None, int | None]:
+        """Read the tally and the bounded, not yet counted suffix in one MVCC snapshot."""
+        self._ensure_storage(source_id)
+        # A previous archive read may have changed latency fields on an already
+        # loaded tally. Preserve those writes, but refresh all counters from SQL.
+        self.session.flush()
+        record = ProcessedKafkaRecord
+        tally = SourceStorageTally
+        query = select(tally).join(Source, Source.id == tally.source_id).where(
+            tally.source_id == source_id, Source.connection_id == connection_id,
+            Source.kafka_topic_identity == topic_identity,
+        ).execution_options(populate_existing=True)
+        if not committed:
+            # A paused input that never started has no topic or partitions.
+            any_result = select(record.id).where(record.source_id == source_id).exists()
+            result = self.session.execute(query.add_columns(any_result)).one_or_none()
+            if result is None:
+                return None, None
+            storage, found = result
+            return storage, None if found else 0
+
+        # One range seek per partition on uq_processed_kafka_record_generation.
+        # Do not stop at the checkpoint high watermark: new writes can already
+        # have been archived. Limit physical rows *before* excluding retries.
+        bounds = values(column("part", Integer), column("start_offset", BigInteger),
+                        name="bounds").data(list(enumerate(committed)))
+        generation = (record.connection_identity == connection_id,
+                      record.kafka_topic_identity == topic_identity)
+        suffix = select(
+            record.source_id, record.kafka_offset, record.result_status, record.duplicate_of_id,
+        ).where(*generation, record.kafka_partition == bounds.c.part,
+                record.kafka_offset >= bounds.c.start_offset
+        ).order_by(record.kafka_offset).limit(limit).lateral()
+        rows = select(bounds.c.part, bounds.c.start_offset, suffix).select_from(
+            bounds.join(suffix, true())).limit(limit).subquery()
+        per_partition = select(
+            func.count().label("size"),
+            func.max(rows.c.kafka_offset - rows.c.start_offset).label("last_index"),
+            func.count().filter(rows.c.source_id == source_id).label("owned"),
+            func.count().filter(rows.c.duplicate_of_id.is_(None),
+                                rows.c.result_status.in_(("complete", "partial"))).label("events"),
+        ).group_by(rows.c.part).subquery()
+        part = per_partition.c
+        totals = select(
+            func.sum(part.size).label("size"), func.sum(part.events).label("events"),
+            func.bool_or((part.last_index != part.size - 1) | (part.owned != part.size)).label("gap"),
+        ).subquery()
+        extra_partition = select(record.id).where(
+            *generation, record.kafka_partition >= len(committed)).exists()
+        result = self.session.execute(
+            query.join(totals, true()).add_columns(totals.c.size, totals.c.events,
+                                                   totals.c.gap, extra_partition)
+        ).one_or_none()
+        if result is None:
+            return None, None
+        storage, size, events, gap, extra = result
+        # The last allowed row is a sentinel. The next collection can retry
+        # with a larger remaining budget or a more advanced checkpoint.
+        if extra or gap or (size or 0) >= limit:
+            return storage, None
+        return storage, int(events or 0)
 
     def sample_archive_frame(self, source_id: UUID):
         return self.session.execute(select(EventArchivePart, EventArchiveFrame).join(
@@ -304,33 +381,39 @@ class SqlAlchemyTelemetryRepository:
             return
         values = [row.values for row in rows]
         previous = self.session.get(SourceTelemetryHour, (source_id, bucket))
-        late = dict(previous.values.get("late_processed", {})) if previous else {}
-        observed = max((previous.values.get("observed_minutes", 0) if previous else 0),
+        prior = previous.values if previous else {}
+        late = dict(prior.get("late_processed", {}))
+        observed = max(prior.get("observed_minutes", 0),
                        sum(value.get("measured_at") is not None for value in values))
         backlog_values = [value["pending"]["value"] for value in values
                           if value.get("pending", {}).get("state") == "known"]
-        previous_max = previous.values.get("pending_max") if previous else None
+        previous_max = prior.get("pending_max")
         if previous_max is not None:
             backlog_values.append(previous_max)
         measured = [value for value in values if value.get("measured_at") is not None]
-        last_measured = measured[-1] if measured else None
-        prior_measured_at = previous.values.get("measured_at") if previous else None
-        if (last_measured is None or prior_measured_at is not None and
-                last_measured["measured_at"] < prior_measured_at):
-            last_measured = previous.values if previous and prior_measured_at else None
+        last_measured = measured[-1] if measured else {}
+        prior_measured_at = prior.get("measured_at")
+        # A late result can outlive the measured minute. Keep the hour's
+        # measurement and both of its end values together until a newer sample.
+        if prior_measured_at is not None and (
+                not last_measured or last_measured["measured_at"] < prior_measured_at):
+            last_measured = {
+                "measured_at": prior_measured_at,
+                "pending": prior.get("pending_end"),
+                "storage": prior.get("storage_end"),
+            }
+        missing = {"state": "unknown", "value": None, "reason": "measurement_missing"}
         payload = {
             "observed_minutes": observed,
             "missing_minutes": 60 - observed,
-            "pending_end": last_measured.get("pending") if last_measured else {
-                "state": "unknown", "value": None, "reason": "measurement_missing"},
+            "pending_end": last_measured.get("pending") or missing,
             "pending_max": max(backlog_values) if backlog_values else None,
             "processed": {key: late.get(key, 0) + sum(
                           value.get("delta", {}).get(key, 0) for value in values)
                           for key in ("complete", "partial", "failed")},
             "late_processed": late,
-            "storage_end": last_measured.get("storage") if last_measured else {
-                "state": "unknown", "value": None, "reason": "measurement_missing"},
-            "measured_at": last_measured.get("measured_at") if last_measured else None,
+            "storage_end": last_measured.get("storage") or missing,
+            "measured_at": last_measured.get("measured_at"),
         }
         self.session.execute(insert(SourceTelemetryHour).values(
             source_id=source_id, bucket=bucket, values=payload).on_conflict_do_update(

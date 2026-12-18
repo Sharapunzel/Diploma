@@ -137,8 +137,20 @@ class SqlAlchemyConsumerStateRepository:
         ))))
 
     def bind_cluster(self, connection_id: UUID, cluster_id: str) -> bool:
+        # History validation must keep the binding stable, but can share the
+        # lock held by processing batches on this same connection.
+        bound = self.session.scalar(
+            select(KafkaConnection.cluster_identity)
+            .where(KafkaConnection.id == connection_id, KafkaConnection.cluster_identity.is_not(None))
+            .with_for_update(read=True)
+        )
+        if bound is not None:
+            return bound == cluster_id
+        # Never upgrade a shared lock on the unbound row. A concurrent first
+        # binding may have won while this transaction waited for FOR UPDATE.
         connection = self.session.scalar(
-            select(KafkaConnection).where(KafkaConnection.id == connection_id).with_for_update()
+            select(KafkaConnection).where(KafkaConnection.id == connection_id)
+            .with_for_update().execution_options(populate_existing=True)
         )
         if connection is None or (connection.cluster_identity is not None and connection.cluster_identity != cluster_id):
             return False

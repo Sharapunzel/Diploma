@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 
 from app.db import Database
 from app.ecs import PackagedEcsCatalog
@@ -29,6 +30,7 @@ from app.normalization.engine import NormalizationEngine
 from app.repositories.protocols.processing import AgentDeliveryIdentity, KafkaCoordinates
 from app.repositories.sqlalchemy import SqlAlchemyUnitOfWork
 from app.repositories.sqlalchemy.connections import SqlAlchemyKafkaConnectionRepository
+from app.repositories.sqlalchemy.consumers import SqlAlchemyConsumerStateRepository
 from app.repositories.sqlalchemy.parsed_logs import SqlAlchemyParsedLogRepository
 from app.repositories.sqlalchemy.processing import SqlAlchemyProcessingRepository
 from app.schemas.parsed_logs import ParsedLogBulkDeleteRequest, ParsedLogSummary
@@ -215,6 +217,54 @@ def _batch(connection_id, count=3):
     ) for offset in range(count))
 
 
+def test_bound_cluster_check_coexists_with_processing_but_blocks_changes(
+    processing_database, clean_processing_data,
+):
+    connection_id, source_id, _ = _context(processing_database)
+    factory = processing_database.session_factory
+    with factory() as first:
+        assert SqlAlchemyConsumerStateRepository(first).bind_cluster(connection_id, "bound")
+    with factory() as reader, factory() as owner, factory() as writer:
+        assert SqlAlchemyProcessingRepository(reader).resolve_context(source_id)
+        owner.execute(text("SET LOCAL lock_timeout = '500ms'"))
+        repository = SqlAlchemyConsumerStateRepository(owner)
+        assert repository.bind_cluster(connection_id, "bound")
+        reader.rollback()
+        # A successful identity check must protect the connection through
+        # history validation, even after the batch releases its own share.
+        with pytest.raises(OperationalError) as caught:
+            writer.execute(select(KafkaConnection.id).where(
+                KafkaConnection.id == connection_id).with_for_update(nowait=True))
+        assert caught.value.orig.sqlstate == "55P03"
+        writer.rollback()
+        owner.rollback()
+        assert not repository.bind_cluster(connection_id, "conflict")
+        assert not repository.bind_cluster(uuid4(), "bound")
+        assert owner.get(KafkaConnection, connection_id).cluster_identity == "bound"
+
+
+def test_conflicting_first_cluster_bindings_have_only_one_winner(
+    processing_database, clean_processing_data,
+):
+    connection_id, _, _ = _context(processing_database)
+    barrier = threading.Barrier(2)
+
+    def bind(identity):
+        with processing_database.session_factory() as session:
+            # A caller may already have the unbound row in its identity map.
+            connection = session.get(KafkaConnection, connection_id)
+            assert connection.cluster_identity is None
+            barrier.wait(timeout=10)
+            return SqlAlchemyConsumerStateRepository(session).bind_cluster(connection_id, identity)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(bind, ("cluster-a", "cluster-b")))
+    assert results.count(True) == 1
+    with processing_database.session_factory() as session:
+        assert session.get(KafkaConnection, connection_id).cluster_identity == (
+            "cluster-a" if results[0] else "cluster-b")
+
+
 def test_agent_delivery_retry_records_new_offset_without_second_event(
     processing_database, clean_processing_data,
 ):
@@ -269,6 +319,50 @@ def test_batch_rolls_back_all_results_on_middle_failure_and_retries(
         assert [result.outcome for result in results] == ["already_processed"] * 3
         assert session.scalar(select(func.count()).select_from(ProcessedKafkaRecord)) == 3
         assert session.scalar(select(func.count()).select_from(ParsedLog)) == 3
+
+
+@pytest.mark.parametrize("second", [
+    "ready", "slot_ahead_of_materialization", "decoder_unavailable",
+    "wal_budget_exhaustion_approaching", "wal_unavailable",
+])
+def test_slot_advance_between_guard_reads_requires_a_fresh_safe_pair(
+    processing_database, clean_processing_data, second,
+):
+    from unittest.mock import Mock
+
+    from app.adapters.replication_slot import ReplicationSlotState
+    from app.services.implementations.wal_guard import MIN_SAFE_WAL_BYTES, CaptureGuard
+
+    connection, source, _ = _context(processing_database)
+    progress, slots = Mock(), Mock()
+    now = datetime.now(UTC)
+    older = (8, now, now)
+    latest = (9, now, now)
+    good = ReplicationSlotState(True, "reserved", MIN_SAFE_WAL_BYTES, "0/9", 9, 0)
+    retry = ReplicationSlotState(
+        second != "decoder_unavailable", "lost" if second == "wal_unavailable" else "reserved",
+        MIN_SAFE_WAL_BYTES - int(second == "wal_budget_exhaustion_approaching"), "0/9", 9, 0,
+    )
+    # First event passes. At the second, the decoder acknowledges 9 after
+    # the worker already read 8. Only the complete second pair may be used.
+    progress.read_durable_progress.side_effect = [
+        latest, older, older if second == "slot_ahead_of_materialization" else latest,
+    ]
+    slots.read_state.side_effect = [good, good, retry]
+    with processing_database.session_factory() as session:
+        service = _service(session, capture_guard=CaptureGuard(progress, slots))
+        if second == "ready":
+            result = service.process_batch(source, _batch(connection, 2))
+            assert [r.outcome for r in result] == ["stored_complete"] * 2
+        else:
+            with pytest.raises(ProcessingStorageError, match=f"availability_capture_{second}"):
+                service.process_batch(source, _batch(connection, 2))
+        assert progress.read_durable_progress.call_count == slots.read_state.call_count == 3
+    with processing_database.session_factory() as session:
+        for model in (ProcessedKafkaRecord, ParsedLog):
+            assert session.scalar(select(func.count()).select_from(model)) == (
+                2 if second == "ready" else 0
+            )
 
 
 def test_batch_unknown_commit_outcome_repeats_without_duplicates(

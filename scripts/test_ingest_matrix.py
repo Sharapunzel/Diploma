@@ -92,9 +92,11 @@ def test_managed_archive_control_report_keeps_subthreshold_value(monkeypatch):
         "feed_finished_seconds": 151.1, "drain_seconds": 300.0,
     }
     images = {name: "sha256:test" for name in
-              ("api", "agent-ingest", "kafka", "postgres", "archive-worker", "proxy")}
+              ("api", "agent-ingest", "kafka", "postgres", "archive-worker",
+               "ingest-telemetry-worker", "proxy")}
     report = managed_performance._control_report([result, result], "debhash",
                                                   "sha256:agent", images, "codehash")
+    assert "ingest-telemetry-worker `sha256:test`" in report
     assert report.count("3988 / 99.700000") == 6
     assert "**Итог порога:** минимум 100 ECS/с не подтверждён" in report
 

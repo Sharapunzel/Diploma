@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 ORIGIN_IMAGE = "fluent/fluent-bit:5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d"
+VERSION = "0.1.11"
 TARGETS = {"ubuntu2404": "Ubuntu 24.04 LTS", "ubuntu2604": "Ubuntu 26.04 LTS",
            "debian13": "Debian 13"}
 
@@ -38,7 +39,7 @@ def build(agent: Path, fluent: Path, libraries: Path, output: Path,
         shutil.copy2(fluent, product / "fluent-bit")
         shutil.copytree(libraries, product / "fluent-libs", symlinks=True)
         install_script(packaging / "fluent-bit-wrapper", product / "fluent-bit-wrapper")
-        manifest = {"agent_version": "0.1.10", "fluent_bit_version": "5.2.1",
+        manifest = {"agent_version": VERSION, "fluent_bit_version": "5.2.1",
                     "fluent_bit_commit": "d83ce705c6abae6526dfdeecbc736aa199eda339",
                     "fluent_bit_origin": ORIGIN_IMAGE,
                     "fluent_bit_binary_sha256": sha256(product / "fluent-bit"),
@@ -52,7 +53,7 @@ def build(agent: Path, fluent: Path, libraries: Path, output: Path,
         control.mkdir()
         (control / "control").write_text(
             "Package: diploma-managed-agent\n"
-            f"Version: 0.1.10+{target}\n"
+            f"Version: {VERSION}+{target}\n"
             "Section: admin\nPriority: optional\nArchitecture: amd64\n"
             "Maintainer: Diploma project <local@invalid>\n"
             "Depends: libc6 (>= 2.39), systemd\n"
@@ -60,7 +61,7 @@ def build(agent: Path, fluent: Path, libraries: Path, output: Path,
             " Local Forward receiver, HTTPS delivery and bundled Fluent Bit.\n")
         for script in ("postinst", "prerm", "postrm"):
             install_script(packaging / script, control / script)
-        package = output / f"diploma-managed-agent_0.1.10+{target}_amd64.deb"
+        package = output / f"diploma-managed-agent_{VERSION}+{target}_amd64.deb"
         subprocess.run(["dpkg-deb", "--build", "--root-owner-group", str(stage),
                         str(package)], check=True)
         print(json.dumps({"target": target, "file": str(package),
