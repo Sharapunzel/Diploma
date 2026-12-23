@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic, sleep
@@ -12,16 +14,18 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from topic_history_plans import history_plan, plan_summary
 
 from app.db import Database
 from app.ecs import PackagedEcsCatalog
 from app.kafka import (
+    MAX_INGEST_RECORD_BYTES,
     ConfluentKafkaConsumer,
     KafkaAssignment,
     KafkaConnectionConfig,
     KafkaConsumerError,
     KafkaMessage,
-    MAX_INGEST_RECORD_BYTES,
     KafkaMetadata,
     KafkaPartition,
     KafkaRevocation,
@@ -43,6 +47,7 @@ from app.repositories.sqlalchemy.connections import (
     SqlAlchemyKafkaConnectionRepository,
     SqlAlchemySourceRepository,
 )
+from app.repositories.sqlalchemy.consumers import SqlAlchemyConsumerStateRepository
 from app.schemas.connections import SourcePatch
 from app.services.implementations.connections import SourceServiceImpl
 from app.services.implementations.consumers import KafkaSourceSupervisor, _SourceWorker
@@ -1018,6 +1023,325 @@ def test_topic_identity_migration_roundtrip(
         _run_alembic(consumer_database_url, "upgrade", "head")
 
 
+def test_topic_history_index_recovers_invalid_build_and_downgrades(
+    isolated_migration_database,
+):
+    url, database = isolated_migration_database
+    connection_id, source_id = _source(database, enabled=False)
+    index_name = "ix_processed_kafka_records_source_topic_identity"
+    with database.engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO logs.processed_kafka_records (
+                connection_id, connection_identity, source_id, kafka_topic,
+                kafka_topic_identity, kafka_partition, kafka_offset,
+                result_status, backend_received_at, backend_processed_at
+            )
+            SELECT :connection_id, :connection_id, :source_id, 'events',
+                   'topic-id', 0, number, 'failed', :received, :received
+            FROM generate_series(0, 1) AS number
+        """), {"connection_id": connection_id, "source_id": source_id,
+               "received": RECEIVED_AT})
+
+    def interrupt_build(suffix=""):
+        # A concurrent build registers its catalog entry before waiting for a
+        # transaction that has changed the table. Cancel at that point: this
+        # leaves the same invalid nonunique index as an interrupted migration.
+        blocker = database.engine.connect()
+        blocker_tx = blocker.begin()
+        blocker.execute(text("""
+            UPDATE logs.processed_kafka_records SET backend_processed_at = :received
+            WHERE source_id = :source_id
+        """), {"received": RECEIVED_AT, "source_id": source_id})
+        backend_pid = []
+        build_errors = []
+        pid_ready = threading.Event()
+
+        def interrupted_build():
+            try:
+                with database.engine.connect().execution_options(
+                    isolation_level="AUTOCOMMIT"
+                ) as connection:
+                    backend_pid.append(connection.execute(text("SELECT pg_backend_pid()"))
+                                       .scalar_one())
+                    pid_ready.set()
+                    connection.execute(text(f"""
+                        CREATE INDEX CONCURRENTLY {index_name}
+                        ON logs.processed_kafka_records (source_id, kafka_topic_identity{suffix})
+                    """))
+            except DBAPIError as error:
+                build_errors.append(error)
+
+        worker = threading.Thread(target=interrupted_build)
+        worker.start()
+        try:
+            assert pid_ready.wait(10)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with database.engine.connect() as observer:
+                    invalid = observer.execute(text("""
+                        SELECT NOT i.indisvalid FROM pg_index i
+                        JOIN pg_class c ON c.oid = i.indexrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'logs' AND c.relname = :name
+                    """), {"name": index_name}).scalar_one_or_none()
+                if invalid:
+                    break
+                time.sleep(0.05)
+            assert invalid is True
+            with database.engine.connect() as writer:
+                transaction = writer.begin()
+                try:
+                    writer.execute(text("SET LOCAL lock_timeout = '1s'"))
+                    writer.execute(text("""
+                        INSERT INTO logs.processed_kafka_records (
+                            connection_id, connection_identity, source_id, kafka_topic,
+                            kafka_topic_identity, kafka_partition, kafka_offset,
+                            result_status, backend_received_at, backend_processed_at
+                        ) VALUES (:connection_id, :connection_id, :source_id, 'events',
+                                  'topic-id', 0, 2, 'failed', :received, :received)
+                    """), {"connection_id": connection_id, "source_id": source_id,
+                           "received": RECEIVED_AT})
+                finally:
+                    transaction.rollback()
+            with database.engine.begin() as connection:
+                assert connection.execute(text("SELECT pg_cancel_backend(:pid)"), {
+                    "pid": backend_pid[0],
+                }).scalar_one()
+        finally:
+            worker.join(timeout=10)
+            blocker_tx.rollback()
+            blocker.close()
+        assert not worker.is_alive() and build_errors
+
+    def snapshot():
+        with database.engine.connect() as connection:
+            return connection.execute(text("""
+                SELECT indexrelid, pg_get_indexdef(indexrelid), indisvalid,
+                       (SELECT version_num FROM alembic_version),
+                       (SELECT jsonb_agg(r ORDER BY id) FROM logs.processed_kafka_records r)
+                FROM pg_index WHERE indexrelid = to_regclass(:name)
+            """), {"name": f"logs.{index_name}"}).one()
+
+    def refuse(*args):
+        before = snapshot()
+        with pytest.raises(subprocess.CalledProcessError) as failed:
+            _run_alembic(url, *args)
+        assert "Unexpected existing index" in failed.value.stderr
+        assert snapshot() == before
+
+    def create_index(keys):
+        with database.engine.begin() as connection:
+            connection.execute(text(f"""
+                CREATE INDEX {index_name} ON logs.processed_kafka_records ({keys})
+            """))
+
+    def drop_index():
+        with database.engine.begin() as connection:
+            connection.execute(text(f"DROP INDEX logs.{index_name}"))
+
+    try:
+        _run_alembic(url, "downgrade", "0054_detector_history_tail")
+        for keys in (
+            "source_id, kafka_topic_identity text_pattern_ops",
+            "source_id DESC, kafka_topic_identity",
+            "source_id, kafka_topic_identity NULLS FIRST",
+            'source_id, kafka_topic_identity COLLATE "C"',
+        ):
+            create_index(keys)
+            refuse("upgrade", "head")
+            drop_index()
+        interrupt_build(" text_pattern_ops")
+        assert not snapshot()[2]
+        refuse("upgrade", "head")
+        drop_index()
+        create_index("source_id, kafka_topic_identity")
+        ready = snapshot()
+        _run_alembic(url, "upgrade", "head")
+        assert snapshot()[:3] == ready[:3]
+        drop_index()
+        create_index("source_id, kafka_topic_identity text_pattern_ops")
+        refuse("downgrade", "0054_detector_history_tail")
+        drop_index()
+        create_index("source_id, kafka_topic_identity")
+        _run_alembic(url, "downgrade", "0054_detector_history_tail")
+        interrupt_build()
+
+        # An invalid object with the same name but a different definition is
+        # foreign to this migration and must be left intact.
+        with database.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.execute(text(f"DROP INDEX CONCURRENTLY logs.{index_name}"))
+            with pytest.raises(IntegrityError):
+                connection.execute(text(f"""
+                    CREATE UNIQUE INDEX CONCURRENTLY {index_name}
+                    ON logs.processed_kafka_records (source_id, kafka_topic_identity)
+                """))
+        with pytest.raises(subprocess.CalledProcessError):
+            _run_alembic(url, "upgrade", "head")
+        with database.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            assert connection.execute(text("""
+                SELECT NOT i.indisvalid AND i.indisunique FROM pg_index i
+                JOIN pg_class c ON c.oid = i.indexrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'logs' AND c.relname = :name
+            """), {"name": index_name}).scalar_one()
+            connection.execute(text(f"DROP INDEX CONCURRENTLY logs.{index_name}"))
+
+        # Recreate an interrupted build and let Alembic recover it.
+        interrupt_build()
+
+        _run_alembic(url, "upgrade", "head")
+        with database.engine.connect() as connection:
+            valid, unique = connection.execute(text("""
+                SELECT i.indisvalid, i.indisunique FROM pg_index i
+                JOIN pg_class c ON c.oid = i.indexrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'logs' AND c.relname = :name
+            """), {"name": index_name}).one()
+            assert valid is True and unique is False
+            assert connection.execute(text("""
+                SELECT count(*) FROM logs.processed_kafka_records
+                WHERE source_id = :source_id
+            """), {"source_id": source_id}).scalar_one() == 2
+
+        _run_alembic(url, "downgrade", "0054_detector_history_tail")
+        with database.engine.connect() as connection:
+            assert connection.execute(text("""
+                SELECT to_regclass('logs.ix_processed_kafka_records_source_topic_identity')
+            """)).scalar_one() is None
+            assert connection.execute(text("""
+                SELECT count(*) FROM logs.processed_kafka_records
+                WHERE source_id = :source_id
+            """), {"source_id": source_id}).scalar_one() == 2
+    finally:
+        _run_alembic(url, "upgrade", "head")
+
+
+def _prepared_history(database, source_id, identity, conflict=False):
+    with database.session_factory() as session:
+        repository = SqlAlchemyConsumerStateRepository(session)
+        connection = session.connection()
+        for _ in range(20):
+            result = repository.durable_topic_history(source_id, identity)
+            assert result.has_any and result.has_foreign_identity == conflict
+        plan = history_plan(connection, source_id, identity)
+        assert plan and plan["generic"] + plan["custom"] >= 15
+        # Also exercise a generic plan if automatic selection stayed custom.
+        session.execute(text("SET LOCAL plan_cache_mode = force_generic_plan"))
+        forced = history_plan(connection, source_id, identity)
+        assert forced["pid"] == plan["pid"]
+        return plan
+
+
+def test_prepared_topic_history_reads_bounded_pages(isolated_migration_database, capsys):
+    _, database = isolated_migration_database
+    first = _source(database)
+    second = _source(database)
+
+    def populate(pair, identity, number, start=0):
+        with database.engine.begin() as connection:
+            connection.execute(text("""
+                INSERT INTO logs.processed_kafka_records (
+                    connection_id, connection_identity, source_id, kafka_topic,
+                    kafka_topic_identity, kafka_partition, kafka_offset,
+                    result_status, backend_received_at, backend_processed_at
+                )
+                SELECT :connection, :connection, :source, 'events', :identity, n % 3, n / 3,
+                       'complete', :received, :received
+                FROM generate_series(CAST(:start AS integer), CAST(:stop AS integer)) n
+            """), {"connection": pair[0], "source": pair[1], "identity": identity,
+                   "start": start, "stop": start + number - 1, "received": RECEIVED_AT})
+            connection.execute(text("ANALYZE logs.processed_kafka_records"))
+
+    populate(first, "topic-id", 200_000)
+    plans = [_prepared_history(database, first[1], "topic-id")]
+    populate(second, "second-id", 2_000)
+    database.engine.dispose()
+    plans.extend((_prepared_history(database, first[1], "topic-id"),
+                  _prepared_history(database, second[1], "second-id")))
+    for identity in ("a", "z", None):
+        populate(first, identity, 1, 200_000)
+        plans.append(_prepared_history(database, first[1], "topic-id", True))
+        with database.engine.begin() as connection:
+            connection.execute(text("""
+                DELETE FROM logs.processed_kafka_records WHERE source_id = :source
+                AND kafka_partition = 2 AND kafka_offset = 66666
+            """), {"source": first[1]})
+    with capsys.disabled():
+        print("TASK67_PREPARED", json.dumps(plans), flush=True)
+
+
+@pytest.mark.parametrize("history", [1_000_000, 5_000_000])
+def test_topic_history_query_benchmark(isolated_migration_database, capsys, history):
+    """Explicit 1m/5m SQL cost gate; run only for TASK-67 measurements."""
+    if os.getenv("TASK67_SQL_BENCHMARK") != "1":
+        pytest.skip("Set TASK67_SQL_BENCHMARK=1 for the isolated history benchmark")
+
+    url, database = isolated_migration_database
+    _run_alembic(url, "downgrade", "0054_detector_history_tail")
+    connection_id, source_id = _source(database, enabled=False)
+    insert_sql = text("""
+        INSERT INTO logs.processed_kafka_records (
+            connection_id, connection_identity, source_id, kafka_topic,
+            kafka_topic_identity, kafka_partition, kafka_offset,
+            result_status, backend_received_at, backend_processed_at
+        )
+        SELECT :connection_id, :connection_id, :source_id, 'events',
+               'topic-id', number % 3, number / 3, 'complete', :received, :received
+        FROM generate_series(:first, :last) AS number
+    """)
+    baseline_sql = text("""
+        EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+        SELECT DISTINCT kafka_topic_identity FROM logs.processed_kafka_records
+        WHERE source_id = :source_id
+    """)
+    def insert_range(first: int, last: int) -> float:
+        before = time.perf_counter()
+        with database.engine.begin() as connection:
+            connection.execute(insert_sql, {
+                "connection_id": connection_id, "source_id": source_id,
+                "received": RECEIVED_AT, "first": first, "last": last,
+            })
+        return time.perf_counter() - before
+
+    def plan(statement):
+        with database.engine.connect() as connection:
+            result = connection.execute(statement, {"source_id": source_id}).scalar_one()
+        return plan_summary(result)
+
+    preparation_seconds = insert_range(0, history - 1)
+    next_row = history
+    with database.engine.begin() as connection:
+        connection.execute(text("ANALYZE logs.processed_kafka_records"))
+    before_plans = [plan(baseline_sql) for _ in range(3)]
+    before_inserts = []
+    for _ in range(3):
+        before_inserts.append(insert_range(next_row, next_row + 9_999))
+        next_row += 10_000
+    build_start = time.perf_counter()
+    _run_alembic(url, "upgrade", "head")
+    build_seconds = time.perf_counter() - build_start
+    with database.engine.begin() as connection:
+        connection.execute(text("ANALYZE logs.processed_kafka_records"))
+        index_bytes = connection.execute(text("""
+            SELECT pg_relation_size(
+                'logs.ix_processed_kafka_records_source_topic_identity'::regclass)
+        """)).scalar_one()
+    after_plans = [_prepared_history(database, source_id, "topic-id") for _ in range(3)]
+    after_inserts = []
+    for _ in range(3):
+        after_inserts.append(insert_range(next_row, next_row + 9_999))
+        next_row += 10_000
+    with capsys.disabled():
+        print("TASK67_SQL_BENCHMARK", json.dumps({
+            "history_rows": history, "preparation_seconds": preparation_seconds,
+            "before_plans": before_plans, "after_plans": after_plans,
+            "index_rows_at_build": history + 30_000,
+            "index_bytes": index_bytes, "index_build_seconds": build_seconds,
+            "insert_10000_before_seconds": before_inserts,
+            "insert_10000_after_seconds": after_inserts,
+        }), flush=True)
+
+
 def test_generation_migration_roundtrip_preserves_existing_ledger(
     isolated_migration_database,
 ):
@@ -1101,6 +1425,86 @@ def test_legacy_null_topic_identity_history_is_not_assigned_to_new_generation(
     finally:
         assert supervisor.stop()
     assert not consumer.assigned and not consumer.commits
+
+
+def test_durable_topic_history_detects_null_and_rare_foreign_identity(
+    consumer_database, clean_consumer_data,
+):
+    from app.repositories.sqlalchemy.consumers import SqlAlchemyConsumerStateRepository
+
+    connection_id, source_id = _source(consumer_database)
+    other_connection, other_source = _source(consumer_database)
+    with consumer_database.session_factory() as session:
+        repository = SqlAlchemyConsumerStateRepository(session)
+        empty = repository.durable_topic_history(source_id, "topic-id")
+        assert not empty.has_any and not empty.has_foreign_identity
+
+    with consumer_database.engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO logs.processed_kafka_records (
+                connection_id, connection_identity, source_id, kafka_topic,
+                kafka_topic_identity, kafka_partition, kafka_offset,
+                result_status, backend_received_at, backend_processed_at
+            )
+            SELECT :connection_id, :connection_id, :source_id, 'events',
+                   'topic-id', 0, number, 'failed', :received, :received
+            FROM generate_series(0, 999) AS number
+        """), {"connection_id": connection_id, "source_id": source_id,
+               "received": RECEIVED_AT})
+        connection.execute(text("""
+            INSERT INTO logs.processed_kafka_records (
+                connection_id, connection_identity, source_id, kafka_topic,
+                kafka_topic_identity, kafka_partition, kafka_offset,
+                result_status, backend_received_at, backend_processed_at
+            ) VALUES (:connection_id, :connection_id, :source_id, 'events',
+                      'foreign-id', 0, 1000, 'failed', :received, :received)
+        """), {"connection_id": other_connection, "source_id": other_source,
+               "received": RECEIVED_AT})
+    with consumer_database.session_factory() as session:
+        own = SqlAlchemyConsumerStateRepository(session).durable_topic_history(
+            source_id, "topic-id"
+        )
+        assert own.has_any and not own.has_foreign_identity
+
+    with consumer_database.engine.begin() as connection:
+        connection.execute(text("""
+            INSERT INTO logs.processed_kafka_records (
+                connection_id, connection_identity, source_id, kafka_topic,
+                kafka_topic_identity, kafka_partition, kafka_offset,
+                result_status, backend_received_at, backend_processed_at
+            ) VALUES (:connection_id, :connection_id, :source_id, 'events',
+                      NULL, 0, 1000, 'failed', :received, :received)
+        """), {"connection_id": connection_id, "source_id": source_id,
+               "received": RECEIVED_AT})
+    with consumer_database.session_factory() as session:
+        mixed = SqlAlchemyConsumerStateRepository(session).durable_topic_history(
+            source_id, "topic-id"
+        )
+        assert mixed.has_any and mixed.has_foreign_identity
+
+    with consumer_database.engine.begin() as connection:
+        connection.execute(text("""
+            UPDATE logs.processed_kafka_records
+            SET kafka_topic_identity = 'foreign-id'
+            WHERE source_id = :source_id AND kafka_topic_identity IS NULL
+        """), {"source_id": source_id})
+    with consumer_database.session_factory() as session:
+        foreign = SqlAlchemyConsumerStateRepository(session).durable_topic_history(
+            source_id, "topic-id"
+        )
+        assert foreign.has_any and foreign.has_foreign_identity
+
+    with consumer_database.engine.begin() as connection:
+        connection.execute(text("""
+            UPDATE logs.processed_kafka_records
+            SET kafka_topic_identity = 'z-foreign-id'
+            WHERE source_id = :source_id AND kafka_topic_identity = 'foreign-id'
+        """), {"source_id": source_id})
+    with consumer_database.session_factory() as session:
+        higher = SqlAlchemyConsumerStateRepository(session).durable_topic_history(
+            source_id, "topic-id"
+        )
+        assert higher.has_any and higher.has_foreign_identity
 
 
 def test_recreated_topic_cannot_reuse_durable_coordinates(
@@ -2307,7 +2711,7 @@ def test_high_lag_unknown_kafka_commit_retries_without_duplicate_events(
 def test_topic_recreated_during_batch_prevents_kafka_commit(
     consumer_database, clean_consumer_data, monkeypatch,
 ):
-    _, source_id = _source(consumer_database)
+    _source(consumer_database)
     metadata = _BatchMetadata()
     consumer = FakeConsumer([
         KafkaAssignment("events", (0,)), *_batch_messages(0),

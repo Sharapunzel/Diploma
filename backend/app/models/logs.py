@@ -135,6 +135,7 @@ class ProcessedKafkaRecord(Base):
         ),
         CheckConstraint("backend_processed_at >= backend_received_at", name="processing_after_receipt"),
         Index("ix_processed_kafka_records_source_received", "source_id", "backend_received_at"),
+        Index("ix_processed_kafka_records_source_topic_identity", "source_id", "kafka_topic_identity"),
         {"schema": "logs"},
     )
     id: Mapped[UUID] = mapped_column(

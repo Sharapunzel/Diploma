@@ -215,7 +215,7 @@ def test_history_tail_migration_preserves_archive_and_rejects_lossy_downgrade(le
     rejected = migrate("downgrade", "0053_aggregate_start", check=False)
     assert rejected.returncode and "confirmed empty detector history ranges exist" in rejected.stderr
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0054_detector_history_tail"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0055_processed_topic_history"
         assert connection.scalars(select(DetectorOutcome.reason).order_by(DetectorOutcome.window_index)).all() == [
             "intentional_archive", "empty_history_tail"]
 

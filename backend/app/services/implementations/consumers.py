@@ -415,17 +415,17 @@ class _SourceWorker:
                 with span(self.timing, "bind_cluster"):
                     bound = repository.bind_cluster(self.config.connection_id, cluster_id)
                 if not bound:
-                    return False, False, set()
+                    return False, False, None
                 with span(self.timing, "legacy_history"):
                     legacy = repository.has_legacy_history(
                         self.config.connection_id, self.config.topic_name
                     )
                 with span(self.timing, "durable_topic_identities"):
-                    identities = repository.durable_topic_identities(self.config.source_id)
-                return True, legacy, identities
+                    history = repository.durable_topic_history(self.config.source_id, identity)
+                return True, legacy, history
 
             with span(self.timing, "topic_safety_history"):
-                bound, legacy, identities = self._repository(read_history)
+                bound, legacy, history = self._repository(read_history)
         except SQLAlchemyError:
             self._set_state("retrying", "storage_unavailable")
             return False
@@ -453,7 +453,7 @@ class _SourceWorker:
                 return False
             self._set_state("stopped", "topic_recreated" if archived else "source_configuration_changed")
             return False
-        if identities and (stored is None or identities != {identity}):
+        if history.has_any and (stored is None or history.has_foreign_identity):
             self._set_state("stopped", "topic_identity_history_mismatch")
             return False
         if stored == identity:

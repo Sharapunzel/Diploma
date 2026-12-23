@@ -15,6 +15,12 @@ class ConsumerSourceConfig:
     kafka_topic_identity: str | None
 
 
+@dataclass(frozen=True)
+class DurableTopicHistory:
+    has_any: bool
+    has_foreign_identity: bool
+
+
 class ConsumerStateRepository(Protocol):
     def has_active_input_probe(self, source_id: UUID) -> bool: ...
     def needs_coverage_checkpoint(self, source_id: UUID) -> bool: ...
@@ -34,9 +40,9 @@ class ConsumerStateRepository(Protocol):
         self, source_id: UUID, topic_id: str, partition: int, start: int, end: int
     ) -> bool: ...
     def archive_recreated(self, source_id: UUID, old_id: str, new_id: str) -> bool: ...
-    def durable_topic_identities(
-        self, source_id: UUID
-    ) -> set[str | None]: ...
+    def durable_topic_history(
+        self, source_id: UUID, expected_identity: str
+    ) -> DurableTopicHistory: ...
     def set_topic_identity_if_current(
         self, source_id: UUID, expected: str | None, identity: str
     ) -> bool: ...

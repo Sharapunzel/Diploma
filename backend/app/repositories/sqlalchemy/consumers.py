@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import exists, func, select, update
+from sqlalchemy import exists, func, literal_column, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -15,7 +15,7 @@ from ...models import (
     Source,
     SourceInterruption,
 )
-from ..protocols.consumers import ConsumerSourceConfig
+from ..protocols.consumers import ConsumerSourceConfig, DurableTopicHistory
 
 
 class RetentionGapConflict(RuntimeError):
@@ -227,15 +227,34 @@ class SqlAlchemyConsumerStateRepository:
         self.session.flush()
         return True
 
-    def durable_topic_identities(
-        self, source_id: UUID
-    ) -> set[str | None]:
-        return set(
-            self.session.scalars(
-                select(ProcessedKafkaRecord.kafka_topic_identity).where(
-                    ProcessedKafkaRecord.source_id == source_id,
-                ).distinct()
-            )
+    def durable_topic_history(
+        self, source_id: UUID, expected_identity: str
+    ) -> DurableTopicHistory:
+        """Probe all identity classes in one PostgreSQL statement and MVCC snapshot.
+
+        Ordered endpoints keep the index useful even in a generic prepared
+        plan, where PostgreSQL cannot estimate selectivity from the actual ID.
+        Keep LIMIT 1 constant so that the generic plan knows the row budget.
+        """
+        record = ProcessedKafkaRecord
+        source = record.source_id == source_id
+        identity = record.kafka_topic_identity
+        first = select(identity).where(source).order_by(identity).limit(literal_column("1"))
+        # Compare *outside* the ordered lookup. Equality inside it would let
+        # the planner discard the ordering and scan for a rare source.
+        own = first.where(identity >= expected_identity).scalar_subquery() == expected_identity
+        lower = first.where(identity < expected_identity).scalar_subquery().is_not(None)
+        higher = first.where(identity > expected_identity).scalar_subquery().is_not(None)
+        # DESC places NULL first. A scalar subquery over no rows returns
+        # SQL NULL, while an actual null key returns true.
+        missing = (select(identity.is_(None)).where(source).order_by(identity.desc())
+                   .limit(literal_column("1")).scalar_subquery())
+        own_identity, null_identity, below, above = self.session.execute(
+            select(own, missing, lower, higher)
+        ).one()
+        return DurableTopicHistory(
+            bool(own_identity or null_identity or below or above),
+            bool(null_identity or below or above),
         )
 
     def set_topic_identity_if_current(
