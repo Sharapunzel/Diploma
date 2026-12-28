@@ -1,5 +1,6 @@
 """Shared JVM-free checkpoint validation before restore or history protection."""
 
+import hashlib
 from decimal import Decimal
 
 from .checkpoint_mapper import validate_mapper
@@ -15,6 +16,20 @@ from .numeric import Affine
 from .runtime_identity import validate_runtime
 
 MAX_BYTES = 64 * 1024**2
+_ENVELOPE_BYTES = len(b'{"body":,"sha256":}')
+
+
+def _encoded_body(body):
+    encoded = canonical(body).encode()
+    return len(encoded), hashlib.sha256(encoded).hexdigest()
+
+
+def seal_checkpoint(body):
+    """Hash and size the exact canonical body in one serialization."""
+    size, checksum = _encoded_body(body)
+    if _ENVELOPE_BYTES + size + len(canonical(checksum).encode()) > MAX_BYTES:
+        raise DetectionError("resource_budget:checkpoint_bytes")
+    return {"body": body, "sha256": checksum}
 
 
 def _unlimited():
@@ -71,11 +86,16 @@ def _envelope(checkpoint, config, keys, rule_hash, check, hash_budget):
             or len(set(keys)) != len(keys)):
         raise DetectionError("checkpoint_config_mismatch")
     checksum = None
-    if hash_budget is not None and isinstance(checkpoint, dict) and checkpoint.keys() == {"body", "sha256"}:
+    if isinstance(checkpoint, dict) and checkpoint.keys() == {"body", "sha256"}:
         # The canonical envelope adds only the keys, punctuation and encoded
         # checksum. Count and hash the large body in the same traversal.
-        body_size, checksum = canonical_size_and_digest(checkpoint["body"], check_budget=hash_budget)
-        size = len(b'{"body":,"sha256":}') + body_size + canonical_size(checkpoint["sha256"], check_budget=hash_budget)
+        if hash_budget is None:
+            body_size, checksum = _encoded_body(checkpoint["body"])
+            checksum_size = len(canonical(checkpoint["sha256"]).encode())
+        else:
+            body_size, checksum = canonical_size_and_digest(checkpoint["body"], check_budget=hash_budget)
+            checksum_size = canonical_size(checkpoint["sha256"], check_budget=hash_budget)
+        size = _ENVELOPE_BYTES + body_size + checksum_size
     elif hash_budget is not None:
         size = canonical_size(checkpoint, check_budget=hash_budget)
     else:

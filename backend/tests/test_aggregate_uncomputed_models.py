@@ -16,6 +16,7 @@ import pytest
 from app.aggregation.event_time import OperationBudget
 from app.detection.contracts import DetectionError, StaleCandidate
 from app.detection.execution import ExecutionOwner
+from app.detection.replay import position, seal
 from app.repositories.sqlalchemy.aggregate_overlap import SqlAlchemyAggregateOverlapQueries
 from app.services.implementations.detector_history import input_snapshot
 from app.services.implementations.detectors import DetectorService
@@ -23,13 +24,14 @@ from app.services.implementations.detectors import DetectorService
 
 def working_case(evaluation_mode):
     anchor = datetime(2026, 11, 17, tzinfo=UTC)
-    checkpoint = {"body": {"updates": 70}, "unchanged": "checkpoint"}
+    checkpoint = {"body": {"updates": 70}, "sha256": "a" * 64, "unchanged": "checkpoint"}
     context = {"now": anchor + timedelta(seconds=100),
         "aggregate": {"state": "active", "execution_mode": "current", "skipped_ranges": []},
         "schedule": {"id": uuid4(), "anchor_utc": anchor, "duration_seconds": 5,
             "execution_generation": 1, "paused": False, "active_cleanup_id": None},
         "detector": {"id": uuid4(), "execution_state": "running", "state": "ready",
             "checkpoint": checkpoint, "consumed_index": 10, "evaluation_start_index": 10,
+            "consumed_entity_key": None, "evaluated_index": 10, "rule_hash": "rule", "feature_keys": ["n"],
             "evaluation_mode": evaluation_mode,
             "revision": 4, "config_hash": "immutable", "execution_generation": 1,
             "start_request_id": None, "active_attempt_id": None}}
@@ -38,6 +40,12 @@ def working_case(evaluation_mode):
         "calculation_status": "uncomputed", "calculation_reason": "execution_budget_exceeded",
         "event_count": None, "features": None}
     repository, models, uow = Mock(), Mock(), Mock()
+    models.resident = False
+    detector = SimpleNamespace(**context["detector"])
+    cursor = position(detector, None)
+    repository.working_head.return_value = SimpleNamespace(detector_id=detector.id, sequence=0,
+        snapshot_sequence=0, revision=detector.revision, evaluations=0, position=cursor,
+        checksum=seal(detector.id, 0, 0, detector.revision, 0, cursor))
     repository.read_context.return_value = context
     repository.lock_context.return_value = deepcopy(context)
     repository.next_working_point.return_value = point
@@ -65,6 +73,9 @@ def test_working_uncomputed_is_consumed_without_restoring_or_mutating_the_model(
     assert outcome["data"]["features"] is None and outcome["data"]["result"] is None
     assert finding is None and context["detector"]["checkpoint"] == checkpoint
     api.uow.commit.assert_called_once()
+    api.repository.working_head.assert_called_once_with(context["detector"]["id"], api.owner)
+    assert api.repository.save_transition.call_args.args[0]["replay_checksum"] == (
+        api.repository.working_head.return_value.checksum)
     assert api.transition_timings["model_seconds"] == 0
 
 

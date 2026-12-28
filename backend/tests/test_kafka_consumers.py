@@ -2566,6 +2566,30 @@ def test_rebalance_during_commit_invalidates_checkpoint_before_next_poll(checkpo
     assert len(samples) == 1 and samples[0][1] != instance
 
 
+def test_busy_checkpoint_clears_only_committed_prefetch(checkpoint_stream):
+    worker, consumer, samples = checkpoint_stream
+    worker.fast_mode = True
+    messages = _batch_messages(0, 4)
+    worker.fast_queues[0].extend(messages[1:])
+    worker.buffered[0][0] = messages[0]
+    worker.buffered[0][1] = messages[1]
+    assert worker._drain_buffered()
+    worker._record_checkpoint()
+    assert not samples
+    assert worker.buffered[0] == {1: messages[1]}
+
+    consumer.commit((KafkaPartition("events", 0, 2),), 1)
+    worker._set_expected_offset(0, 2)
+    worker.fast_queues[0].popleft()
+    assert worker._drain_buffered()
+    worker._record_checkpoint()
+    assert not worker.buffered
+    assert list(worker.fast_queues[0]) == messages[2:]
+    assert len(samples) == 1
+    assert samples[0][0]["0"] == {"low": 0, "high": 4, "committed": 2}
+    assert not consumer.seeks and not consumer.paused
+
+
 def test_busy_checkpoint_is_neither_a_probe_heartbeat_nor_a_drain(checkpoint_stream):
     from concurrent.futures import Future
 

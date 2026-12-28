@@ -258,10 +258,13 @@ class PostgreSqlEventQueryProvider:
             request.limit + 1,
         )
         if self.archive:
+            hot_boundary = None
+            if len(rows) == request.limit + 1:
+                hot_boundary = (rows[-1][1], rows[-1][0])
             archived = self.archive.search(
                 source_id, filters, request.timestamp_from, request.timestamp_to,
                 snapshot_boundary=boundary, after=after, sort=request.sort,
-                limit=request.limit + 1,
+                limit=request.limit + 1, hot_boundary=hot_boundary,
             )
             if self.archive.generation(source_id) != generation:
                 raise DomainError("archive_cursor_stale", "Archive changed; start a new search", 409)

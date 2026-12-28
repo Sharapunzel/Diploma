@@ -15,7 +15,8 @@ class EventArchiveService(Protocol):
                end: datetime | None, *, snapshot_boundary: datetime,
                byte_budget: int = 16 * 1024 * 1024,
                after: tuple[datetime, UUID] | None = None,
-               sort: str = "desc", limit: int = 101) -> list[tuple]: ...
+               sort: str = "desc", limit: int = 101,
+               hot_boundary: tuple[datetime, UUID] | None = None) -> list[tuple]: ...
     def records(self, source_identity: UUID, start: datetime | None,
                 end: datetime | None, *, snapshot_boundary: datetime,
                 byte_budget: int = 16 * 1024 * 1024,

@@ -95,6 +95,36 @@ def test_projection_matches_original_guard_and_dynamic_future_provenance(context
         assert session.scalar(select(events.c.reason).where(events.c.event_id == identities[2])) is None
 
 
+def test_empty_interval_preserves_full_delivery_span_and_rechecks_late_facts(context):
+    database, catalog, source, _ = context
+    start = datetime(2020, 1, 1, tzinfo=UTC)
+    end = start + timedelta(seconds=30)
+    write_event(context, (start - timedelta(seconds=1)).isoformat(), offset=7)
+    write_event(context, end.isoformat(), offset=13)
+    write_event(context, end.isoformat(), offset=14, generation="other")
+    write_event(context, end.isoformat(), offset=15, partition=1)
+    with database.session_factory() as session:
+        api = build_aggregate_service(session, catalog)
+
+        def proof():
+            with api.uow.read_snapshot():
+                reference = api.repository.now()
+                budget = OperationBudget(5)
+                groups = api.repository.event_cohorts(source, start, end, reference, budget, 65536)
+                assert len(groups) == 1
+                group = groups[0]
+                assert (group["topic"], group["partition"]) == ("event-time-generation", 0)
+                assert group["first_offset"] == 7
+                facts = api.repository.received_facts(source, group["load_start"],
+                    group["load_end"], reference, budget, groups)
+                return group["last_offset"], facts["exclusions"]
+
+        assert proof() == (13, {})
+        write_event(context, "invalid", offset=16)
+        write_event(context, end.isoformat(), offset=17)
+        assert proof() == (17, {"event_time_invalid": 1})
+
+
 def write_batch(context, in_window):
     database, _, source, connection = context
     anchor, now = datetime(2000, 1, 1, tzinfo=UTC), datetime.now(UTC)
@@ -558,6 +588,11 @@ def test_scan_closed_membership_sql_baseline(context, rows, monkeypatch, capsys)
         assert set(session.scalars(select(AggregateMembership.event_id).where(
             AggregateMembership.closure_id == saved["id"]))) == set(identities)
         session.rollback()
+        # Revalidate a touched range through the full closed-membership path.
+        # An untouched range must now require zero event reads (pipeline_cost).
+        session.execute(update(ProcessedKafkaRecord).where(
+            ProcessedKafkaRecord.source_id == context[2]).values(result_status=ProcessedKafkaRecord.result_status))
+        session.commit()
         metrics = {"rows": rows, "case": "closed_membership_rescan"}
         try:
             with scan_query_profile(api, database.engine, monkeypatch, metrics):
@@ -575,8 +610,8 @@ def test_scan_closed_membership_sql_baseline(context, rows, monkeypatch, capsys)
         # across page sizes and are reset/reapplied at transaction boundaries.
         assert metrics["settings_by_transaction"] == {
             "1": {"advance": 8},  # definition, schedule, attempts, locked reservation and readiness
-            "2": {"advance": 1, "scan_page": 1},  # RR reference and page read
-            "3": {"advance": 6, "save_scan_page": 3},  # fence, set-wise writes, readiness and commit
+            "2": {"advance": 3, "scan_page": 1},  # reference, coverage, page and locator visibility
+            "3": {"advance": 8, "save_scan_page": 3},  # fence, range versions, writes and commit
             "4": {"record_worker_error": 5},  # locked metadata, clock read and commit
         }
         assert api.point_at(card.id, 0).model_dump() == saved
@@ -597,6 +632,9 @@ def test_scan_closed_membership_sql_baseline(context, rows, monkeypatch, capsys)
         wrapped[0] = session.get(AggregateSchedule, card.schedule_id).scan_after is None
         return False
 
+    with database.session_factory.begin() as session:
+        session.execute(update(ProcessedKafkaRecord).where(
+            ProcessedKafkaRecord.source_id == context[2]).values(result_status=ProcessedKafkaRecord.result_status))
     # Encounter the same late UUID again after a complete cursor wrap, so the
     # unique ledger/finality assertion also proves a repeated scan is harmless.
     advance_until(context, card, repeated_late_scan, scan_pages=2)

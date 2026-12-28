@@ -3,16 +3,16 @@
 import hashlib
 from datetime import UTC, timedelta
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
-from ...aggregation.event_time import index_at
+from ...aggregation.event_time import MAX_SCAN_PAGE, index_at
 from ...core.errors import DomainError
 from ...models import (
+    Aggregate,
     AggregateClosure,
     AggregateHistorySpan,
     AggregateLateEvent,
-    AggregateMembership,
     AggregateTimeExclusion,
     AggregateWindowAttempt,
     EventArchiveEvent,
@@ -25,19 +25,49 @@ from ...models import (
 from .aggregate_event_time import archive_quality_rows, classified_events, eligible_events
 from .event_archive import SqlAlchemyEventArchiveRepository
 
+# A page associates each event with at most one window. Two independent
+# IN predicates can probe every combination of closure and event instead.
+_MEMBERS = text("""
+    SELECT p.closure_id, p.event_id
+    FROM unnest(CAST(:closures AS uuid[]), CAST(:events AS uuid[])) AS p(closure_id,event_id)
+    WHERE (SELECT true FROM logs.aggregate_memberships m
+           WHERE m.closure_id=p.closure_id AND m.event_id=p.event_id LIMIT 1)
+""")
+
 
 class SqlAlchemyAggregateDiscovery:
-    def scan_page(self, source_id, after, reference, budget):
+    def scan_page(self, source_id, after, reference, budget, *, buckets=None, identities=None,
+                  check_summary=True):
         # A scan needs only its own page of indexed coordinates. Avoid a
         # source-wide readiness probe and never advance over a missing locator.
-        rows = archive_quality_rows(source_id, reference) if self.archive is not None else None
+        key = (self._uniform_provenance(source_id, reference, budget)
+               if self.archive is not None and check_summary else None)
+        if key is not None:
+            rows = archive_quality_rows(source_id, reference, certified=True,
+                page=(after, MAX_SCAN_PAGE, buckets, identities))
+            self.read_budget(budget.milliseconds())
+            page = [{"event_id": row.id, "event_time": row.event_time_utc.replace(tzinfo=UTC),
+                     "reason": None, "loaded_at": row.backend_processed_at,
+                     "connection_identity": key.connection_id,
+                     "kafka_topic_identity": None if key.legacy else key.generation,
+                     "kafka_partition": row.kafka_partition, "kafka_offset": row.kafka_offset}
+                    for row in self.session.execute(select(rows).order_by(rows.c.id))]
+            budget.check()
+            return page
+        rows = (archive_quality_rows(source_id, reference, page=(after, MAX_SCAN_PAGE, buckets, identities))
+                if self.archive is not None else None)
         events = classified_events(source_id, reference, rows)
         self.read_budget(budget.milliseconds())
         query = select(events.c.event_id, events.c.event_time, events.c.reason, events.c.loaded_at,
             events.c.connection_identity, events.c.kafka_topic_identity,
-            events.c.kafka_partition, events.c.kafka_offset).order_by(events.c.event_id).limit(500)
+            events.c.kafka_partition, events.c.kafka_offset).order_by(events.c.event_id).limit(MAX_SCAN_PAGE)
         if after is not None:
             query = query.where(events.c.event_id > after)
+        if rows is None:
+            if identities is not None:
+                query = query.where(events.c.event_id.in_(identities))
+            if buckets:
+                query = query.where(func.get_byte(func.uuid_send(events.c.event_id), 0).in_(buckets))
         page = [dict(row) for row in self.session.execute(query).mappings()]
         for row in page:
             if row["loaded_at"] is None:
@@ -48,16 +78,18 @@ class SqlAlchemyAggregateDiscovery:
         return page
 
     def save_scan_page(self, aggregate, schedule, page, reference, budget):
-        ids = [r["event_id"] for r in page]
-        indices = {index_at(schedule.anchor_utc, schedule.duration_seconds, r["event_time"])
-            for r in page if r["reason"] is None}
+        indices = {r["event_id"]: index_at(schedule.anchor_utc, schedule.duration_seconds, r["event_time"])
+                   for r in page if r["reason"] is None}
         self.read_budget(budget.milliseconds())
-        closures = {c.window_index: c for c in self.session.scalars(select(AggregateClosure).where(
-            AggregateClosure.schedule_id == schedule.id, AggregateClosure.window_index.in_(indices)))}
+        c = AggregateClosure
+        closures = {row.window_index: row for row in self.session.execute(select(
+            c.window_index, c.origin_point_id, c.calculation_status).where(
+            c.schedule_id == schedule.id, c.window_index.in_(set(indices.values()))))}
+        pairs = [(closures[i].origin_point_id, event_id) for event_id, i in indices.items()
+                 if i in closures and closures[i].calculation_status == "computed"]
         self.read_budget(budget.milliseconds())
-        members = set(self.session.execute(select(AggregateMembership.closure_id, AggregateMembership.event_id).where(
-            AggregateMembership.closure_id.in_([c.origin_point_id for c in closures.values()]),
-            AggregateMembership.event_id.in_(ids))).all())
+        members = set(self.session.execute(_MEMBERS, {
+            "closures": [c for c, _ in pairs], "events": [e for _, e in pairs]}).all())
         exclusions, late, valid_ids, spans = [], [], [], {}
         for row in page:
             if row["reason"]:
@@ -65,7 +97,7 @@ class SqlAlchemyAggregateDiscovery:
                     "reason": row["reason"], "detected_at": reference})
                 continue
             valid_ids.append(row["event_id"])
-            index = index_at(schedule.anchor_utc, schedule.duration_seconds, row["event_time"])
+            index = indices[row["event_id"]]
             if index < 0:
                 continue
             closed = closures.get(index)
@@ -129,11 +161,6 @@ class SqlAlchemyAggregateDiscovery:
         if spans:
             self.read_budget(budget.milliseconds())
             self.session.flush()
-        if page:
-            schedule.scan_after = page[-1]["event_id"]
-        if len(page) < 500:
-            schedule.scan_after = None
-            schedule.scan_cycle += 1
         budget.check()
 
     def history_candidate(self, aggregate_id, budget):
@@ -152,9 +179,21 @@ class SqlAlchemyAggregateDiscovery:
         return span is not None and span.next_index == index and index <= span.last_index
 
     def advance_history(self, aggregate_id, key, index):
-        span = self.session.get(AggregateHistorySpan, (aggregate_id, key), populate_existing=True)
-        if span and span.next_index == index:
-            span.next_index += 1
+        # A closure is canonical for the schedule, not per delivery group.
+        # Under the schedule lock, consume this one closed index for every
+        # span already positioned there. A newly extended prefix stays due.
+        span = AggregateHistorySpan
+        if not self.history_matches(aggregate_id, key, index):
+            return
+        schedule = select(Aggregate.schedule_id).where(Aggregate.id == aggregate_id).scalar_subquery()
+        self.session.execute(update(span).where(
+            span.aggregate_id == aggregate_id, span.next_index == index,
+            span.last_index >= index,
+            select(AggregateClosure.origin_point_id).where(
+                AggregateClosure.schedule_id == schedule,
+                AggregateClosure.aggregate_id == aggregate_id,
+                AggregateClosure.window_index == index).exists()
+        ).values(next_index=index + 1))
 
     def empty_history_tail(self, aggregate, schedule, first, start, end, reference, budget, *, confirm):
         """Prove absence on the original grid, before the rule or entity grouping."""

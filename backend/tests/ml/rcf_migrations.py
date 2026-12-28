@@ -28,6 +28,7 @@ def test_detector_upgrade_check_downgrade_upgrade():
     try:
         with engine.connect() as connection:
             head = connection.scalar(text("SELECT version_num FROM alembic_version"))
+            replay = connection.scalar(text("SELECT EXISTS(SELECT FROM logs.detector_replay)"))
             assert head
             ranges, schedules = _ranges_and_schedules(connection)
             before = connection.execute(text("SELECT id,checkpoint,active_attempt_id,consumed_index,execution_state,execution_generation,last_consumed_projection,last_evaluated_projection FROM logs.detectors ORDER BY id")).all()
@@ -57,7 +58,9 @@ def test_detector_upgrade_check_downgrade_upgrade():
             retention = connection.execute(text("SELECT aggregate_id,policy_version,status,history_revision,auto_cleared_total,pending_closure_id,pending_phase,pending_cursor,last_cleared_at FROM logs.aggregate_retention_state ORDER BY aggregate_id")).all()
             assert len(retention) == aggregates
         # Alembic visits 0054 and 0053 before the entity detector guard in 0050.
-        if any(row.reason == "empty_history_tail" for row in ranges):
+        if replay:
+            reason = "Materialize and verify detector rollback"
+        elif any(row.reason == "empty_history_tail" for row in ranges):
             reason = "confirmed empty detector history ranges exist"
         elif any(not row.started for row in schedules):
             reason = "unstarted aggregate schedules"

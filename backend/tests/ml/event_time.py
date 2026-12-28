@@ -130,7 +130,7 @@ def test_manual_history_evaluates_next_archive_then_resumes_to_online(context, r
             service.begin_start(identity)
             assert service.resume(identity)["state"] == "running"
             original = service.repository.read_context
-            monkeypatch.setattr(service.repository, "read_context", lambda target: {**original(target), "now": clock})
+            monkeypatch.setattr(service.repository, "read_context", lambda target, **kw: {**original(target, **kw), "now": clock})
             assert service.advance_one(identity)["state"] == "evaluated"
             assert service.advance_one(identity)["point_id"] == online_point
             indices = session.scalars(select(DetectorOutcome.window_index).where(
@@ -205,7 +205,7 @@ def test_official_warmup_finding_restore_and_physical_cleanup(context, accelerat
                 service = build_detector_service(session, catalog, owner, models=models)
                 # Controlled time tests long-window recovery without sleeping.
                 read = service.repository.read_context
-                service.repository.read_context = lambda identity, read=read: {**read(identity), "now": clock}
+                service.repository.read_context = lambda identity, read=read, **kw: {**read(identity, **kw), "now": clock}
                 result = service.advance_one(identity)
                 assert result["state"] == "evaluated", result
         with database.session_factory() as session:

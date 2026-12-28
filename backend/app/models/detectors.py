@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     DateTime,
+    FetchedValue,
     ForeignKey,
     Index,
     Text,
@@ -115,6 +116,8 @@ class Detector(Base):
     consumed_entity_key: Mapped[str | None] = mapped_column(Text)
     evaluated_index: Mapped[int | None] = mapped_column(BigInteger)
     checkpoint: Mapped[dict | None] = mapped_column(JSONB)
+    checkpoint_header: Mapped[dict | None] = mapped_column(JSONB, deferred=True,
+        server_default=FetchedValue(), server_onupdate=FetchedValue())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     execution_state: Mapped[str] = mapped_column(Text, default="created", server_default="created")
     execution_generation: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")

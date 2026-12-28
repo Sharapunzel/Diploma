@@ -316,15 +316,53 @@ def _archive_and_read_same_event(database: Database, env: dict[str, str],
           "same API card after release", flush=True)
 
 
+def _tail_sample(database, input_id, *, ordered: bool, pipeline: bool):
+    """A completed empty preview cannot acquire rows by waiting longer."""
+    def request():
+        with database.session_factory() as session:
+            return ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).sample(input_id)
+
+    run_id = request()
+
+    def sampled():
+        nonlocal run_id
+        with database.session_factory() as session:
+            item = session.get(ManagedInput, input_id)
+            if item.sample_run_id != run_id:
+                raise RuntimeError("Unexpected installed Tail sample identity")
+            count = session.scalar(select(func.count()).select_from(ManagedSample).where(
+                ManagedSample.input_id == input_id, ManagedSample.sample_run_id == run_id))
+            if item.sample_ready:
+                return count == 2 if ordered else count >= 1
+            if not pipeline or count:
+                return False
+            command = SqlAlchemyManagedAgentRepository(session).sample_command(
+                input_id, item.draft_id, run_id)
+            if (not command or command.state != "applied" or not command.outcome
+                    or command.outcome.get("count") != 0 or command.outcome.get("empty") is not True):
+                return False
+        # Only the synthetic, pre-activation Tail preview can be repeated.
+        # Keep the original deadline, unchanged input and both ordinal checks.
+        print("Installed Tail preview explicitly empty, requesting another sample", flush=True)
+        run_id = request()
+        return False
+
+    _wait("installed ordered Tail sample" if ordered else "installed Tail sample", sampled)
+    return run_id
+
+
 def run_installed_https_smoke(env: dict[str, str], project: str,
                               run: Path, *, production: bool, archive: bool = False,
                               compose: list[str] | None = None, command=None,
-                              merged_path: bool = False) -> None:
+                               merged_path: bool = False, pipeline: str | None = None,
+                               pipeline_rate: int | None = None) -> tuple | None:
     if archive and (production or compose is None or command is None):
         raise ValueError("Archive E2E requires the isolated managed development Compose")
     if merged_path and not archive:
         raise ValueError("Merged path requires the isolated archive profile")
-    staged, release = _https_package(run, merged_path=merged_path)
+    if pipeline and (production or archive or merged_path or not compose or not command):
+        raise ValueError("Pipeline requires the isolated managed development profile")
+    staged, release = _https_package(run, merged_path=merged_path or bool(pipeline))
     name = f"{project}-installed-https"
     # A test-local TCP relay preserves the public hostname in TLS and Host while
     # reaching the Compose Nginx from the installed package container.
@@ -356,8 +394,13 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
         with database.session_factory() as session:
             created = ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).create_agent("installed HTTPS edge", "linux")
             agent_id = UUID(created["agent_id"])
-            normalizer = Normalizer(name=f"installed-rule-{uuid4()}",
-                                    rule=_merged_path_rule() if merged_path else _rule())
+            rule = _merged_path_rule() if merged_path or pipeline else _rule()
+            if pipeline:
+                blocks = rule["variants"][0]["blocks"]
+                blocks[0]["candidates"][0]["columns"].append("bytes")
+                blocks.append({"key": "size", "kind": "map_ecs", "target": "network.bytes",
+                               "source": {"ref": "columns.bytes"}, "required": True})
+            normalizer = Normalizer(name=f"installed-rule-{uuid4()}", rule=rule)
             session.add(normalizer)
             session.commit()
             normalizer_id = normalizer.id
@@ -405,34 +448,11 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
 
         _wait("Tail preparation", prepared)
         print("Installed Tail input prepared", flush=True)
-        with database.session_factory() as session:
-            sample_run = ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).sample(input_id)
-
-        def sampled() -> bool:
-            with database.session_factory() as session:
-                item = session.get(ManagedInput, input_id)
-                return (item.sample_ready and item.sample_run_id == sample_run
-                        and session.scalar(select(func.count()).select_from(ManagedSample).where(
-                            ManagedSample.input_id == input_id)) >= 1)
-
-        _wait("installed Tail sample", sampled)
+        _tail_sample(database, input_id, ordered=False, pipeline=bool(pipeline))
         print("Installed Tail sample persisted", flush=True)
         _run("docker", "exec", name, "sh", "-c",
              "printf 'probe second ordinal\\n' >> /tmp/managed-agent.log")
-        with database.session_factory() as session:
-            ordered_run = ManagedAgentService(
-                SqlAlchemyManagedAgentRepository(session)).sample(input_id)
-
-        def ordered_sampled() -> bool:
-            with database.session_factory() as session:
-                item = session.get(ManagedInput, input_id)
-                count = session.scalar(select(func.count()).select_from(ManagedSample).where(
-                    ManagedSample.input_id == input_id,
-                    ManagedSample.sample_run_id == ordered_run))
-                return (item.sample_ready and item.sample_run_id == ordered_run
-                        and count == 2)
-
-        _wait("installed ordered Tail sample", ordered_sampled)
+        ordered_run = _tail_sample(database, input_id, ordered=True, pipeline=bool(pipeline))
         with database.session_factory() as session:
             rows = list(session.scalars(select(ManagedSample).where(
                 ManagedSample.input_id == input_id,
@@ -442,13 +462,17 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
                 raise RuntimeError("Installed agent lost sample ordinals or record order")
         print("Installed Tail sample preserved ordinals 0 and 1", flush=True)
         _run("docker", "exec", name, "sh", "-c",
-             (": > /tmp/managed-agent.log" if merged_path else
+             (": > /tmp/managed-agent.log" if merged_path or pipeline else
               "printf 'ok installed HTTPS Tail\\n' > /tmp/managed-agent.log"))
         with database.session_factory() as session:
             source = ManagedAgentService(SqlAlchemyManagedAgentRepository(session)).activate(
                 input_id, "installed HTTPS source", normalizer_id)
             source_id = source.id
         _wait("work topic", lambda: topic_ready(source_id))
+        if pipeline:
+            from pipeline_performance import run_pipeline
+            return run_pipeline(database, env, run, compose, command, name, agent_id, input_id,
+                                source_id, pipeline, pipeline_rate)
         if merged_path:
             from stage2_merged_path_scenarios import run_stage2_merged_path
             run_stage2_merged_path(database, env, run, compose, command,
@@ -587,4 +611,7 @@ def run_installed_https_smoke(env: dict[str, str], project: str,
     finally:
         database.dispose()
         if container_started:
+            if pipeline and _run("docker", "inspect", "--format",
+                    '{{index .Config.Labels "diploma.prototype.project"}}', name) != project:
+                raise RuntimeError("Unexpected installed pipeline container owner")
             _run("docker", "rm", "-f", name, timeout=60)

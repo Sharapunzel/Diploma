@@ -66,6 +66,7 @@ export type FindingFeature = {
   actual: string | null;
   expected: string | null;
   attribution: number | null;
+  attribution_reason?: "rcf_small_negative_sum" | null;
 };
 type Norm = {
   median: string[];

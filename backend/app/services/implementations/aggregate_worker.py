@@ -110,6 +110,8 @@ class AggregateWorker:
             "started_at": outcome["started_at"], "completed_at": outcome["completed_at"],
             "queue_seconds": max(0, outcome["started"] - job.queued_at),
             "total_seconds": max(0, outcome["completed"] - outcome["started"]),
+            "action": details.get("state") if isinstance(details, dict) else None,
+            "records": details.get("records") if isinstance(details, dict) else None,
             "state": result.get("state", result.get("status")) if isinstance(result, dict) else result,
             "point_id": str(details["point_id"]) if isinstance(details, dict) and details.get("point_id") else None,
             "origin": details.get("origin") if isinstance(details, dict) else None,

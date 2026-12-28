@@ -20,6 +20,7 @@ from ...core.errors import DomainError
 from ...db_deadline import database_deadline
 from ...models import AggregateRun
 from .aggregate_snapshot import AggregateSnapshotService
+from .delivery_history import refresh_history
 
 FIRST_PAGE = 8192
 MAX_INPUT_BYTES = 8 * 1024**3
@@ -181,6 +182,9 @@ class AggregateRunService:
         began = monotonic()
         repository = self.repository
         timings = {}
+        if ticket.actor:
+            refresh_history(repository, self.uow, source, budget, owner=ticket.owner)
+            timings["history_refresh"] = monotonic() - began
         with self.uow.read_snapshot(), self.writer() as (target, transaction):
             if ticket.actor:
                 repository.mark_run_query(ticket.owner)

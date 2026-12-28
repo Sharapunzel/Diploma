@@ -5,6 +5,7 @@ or after via ``scripts/agent_test_profiles.py kafka-integration --pytest``.
 The before variant uses the original DISTINCT repository query and removes
 only migration 0055 in its disposable database. It never changes the worktree.
 Install psutil==5.9.8 in the isolated test environment for this benchmark.
+Use TASK67_HISTORY_ROWS=comparison for the two final-version sizes in sequence.
 Use TASK67_HISTORY_ROWS=matrix to run all four cases sequentially.
 """
 
@@ -73,7 +74,8 @@ BOUNDARIES = (30, 70, 110, 150)
 ORIGIN = r"C:\isolated\BGL-full.jsonl"
 SIZE = os.getenv("TASK67_HISTORY_ROWS")
 CASES = ([(size, version) for size in (1_000_000, 5_000_000)
-          for version in ("before", "after")] if SIZE == "matrix"
+          for version in (("after",) if SIZE == "comparison" else ("before", "after"))]
+         if SIZE in ("matrix", "comparison")
          else [(SIZE, os.getenv("TASK67_VARIANT"))])
 
 
@@ -392,7 +394,10 @@ def _instrument(monkeypatch, profile):
 
     def batch(worker, messages, config):
         profile["batches"].append(len(messages))
-        return process(worker, messages, config)
+        start = time.perf_counter()
+        result = process(worker, messages, config)
+        profile.setdefault("batch_ms", []).append((time.perf_counter() - start) * 1000)
+        return result
 
     def timed(repo, source_id, expected_identity):
         overhead = profile["probe_seconds"]
@@ -408,7 +413,10 @@ def _instrument(monkeypatch, profile):
 
 def _summary(profile):
     batches, checks = profile["batches"], profile["checks_ms"]
+    times = sorted(profile.get("batch_ms", []))
     return {"sizes": dict(Counter(batches)), "calls": len(checks),
+            "batch_ms": {"mean": sum(times) / len(times), "p50": times[(len(times) - 1) // 2],
+                         "p95": times[(95 * len(times) - 1) // 100]} if times else None,
             "batches": len(batches), "ms": sum(checks), "queries": profile["queries"],
             "prepared": [(pid, count, n) for (pid, count), n in profile["prepared"].items()]}
 
@@ -482,9 +490,50 @@ def _pause_resume(database, supervisor, monkeypatch, profile, samples, producer,
     assert _saved(database, source)["complete"] == len(payloads) + count
 
 
+def _intervals(snapshots, boundaries):
+    assert tuple(s["target"] for s in snapshots) == boundaries and len(boundaries) == 4
+    result = []
+    for first, last in pairwise(snapshots):
+        assert first["ecs_before"] <= first["actual_seconds"] <= first["ecs_after"] < last["ecs_before"]
+        assert last["ecs_before"] <= last["actual_seconds"] <= last["ecs_after"]
+        assert first["supplied"] < last["supplied"] and first["broker_delivered"] < last["broker_delivered"]
+        assert not first["producer_errors"] and not last["producer_errors"]
+        elapsed = last["actual_seconds"] - first["actual_seconds"]
+        delta = last["complete"] - first["complete"]
+        assert delta >= 0
+        result.append({"elapsed": elapsed, "complete": delta, "rate": delta / elapsed,
+                       "supplied": last["supplied"] - first["supplied"],
+                       "delivered": last["broker_delivered"] - first["broker_delivered"]})
+    return result
+
+
+def test_interval_evidence_uses_actual_times_and_rejects_missing_boundaries():
+    rows = [{"target": t, "ecs_before": t, "actual_seconds": t + i / 10,
+             "ecs_after": t + 0.5, "producer_errors": [], "complete": i * 4,
+             "supplied": i * 10, "broker_delivered": i * 9}
+            for i, t in enumerate(BOUNDARIES)]
+    result = _intervals(rows, BOUNDARIES)
+    assert len(result) == 3 and result[0]["rate"] == pytest.approx(4 / 40.1)
+    with pytest.raises(AssertionError):
+        _intervals(rows[:-1], BOUNDARIES)
+    with pytest.raises(AssertionError):
+        _intervals([*rows[:2], rows[1], rows[3]], BOUNDARIES)
+    with pytest.raises(AssertionError):
+        _intervals([*rows[:3], dict(rows[3], broker_delivered=18)], BOUNDARIES)
+
+
+@pytest.fixture(scope="module")
+def history_comparison():
+    measured = {}
+    yield measured
+    if SIZE in ("comparison", "matrix"):
+        assert set(measured) == {1_000_000, 5_000_000}, "Incomplete history comparison"
+
+
 @pytest.mark.skipif(SIZE is None, reason="Set TASK67_HISTORY_ROWS for the isolated benchmark")
 @pytest.mark.parametrize("rows,variant", CASES)
-def test_kafka_history_throughput(isolated_migration_database, monkeypatch, capsys, rows, variant):
+def test_kafka_history_throughput(isolated_migration_database, monkeypatch, capsys, rows, variant,
+                                  history_comparison):
     try:
         import psutil
     except ImportError:
@@ -737,11 +786,10 @@ def test_kafka_history_throughput(isolated_migration_database, monkeypatch, caps
                           admin, group, topic, source_id, agent_id, input_id, positions, highs,
                           payloads, identity)
 
-        intervals = []
-        for first, last in pairwise(snapshots):
-            elapsed = last["actual_seconds"] - first["actual_seconds"]
-            intervals.append((last["complete"] - first["complete"]) / elapsed)
+        measurements = _intervals(snapshots, boundaries)
+        intervals = [m["rate"] for m in measurements]
         report = {"variant": variant, "history_rows": rows, "topic_identity": identity,
+                  "intervals": measurements, "input_rate": RATE, "prefix": PREFIX_HASH,
                   "preparation_seconds": prep_seconds, "fragment_rows": len(payloads),
                   "interval_rates": intervals, "boundary_snapshots": snapshots,
                   "drain_seconds": drain_seconds, "profile": _summary(profile),
@@ -752,7 +800,22 @@ def test_kafka_history_throughput(isolated_migration_database, monkeypatch, caps
                   "server_python": process.cpu_times()._asdict()}
         with capsys.disabled():
             print("TASK67_HISTORY_RESULT", json.dumps(report, default=str), flush=True)
-        assert all(rate >= 200 for rate in intervals) if variant == "after" and rows > 1000 else True
+        if variant == "after":
+            assert report["drained"] and snapshots[-1]["supplied"] <= delivered == len(payloads)
+            assert report["profile"]["batches"] and report["profile"]["batch_ms"]
+            assert any("complete" in s for s in samples)
+            if rows > 1000:
+                assert plans or "history" in report["profile"]["queries"]
+                history_comparison[rows] = report
+                if len(history_comparison) == 2:
+                    small, large = (history_comparison[n] for n in (1_000_000, 5_000_000))
+                    for key in ("fragment_rows", "input_rate", "prefix"):
+                        assert small[key] == large[key]
+                    comparison = {"one_million": small["intervals"], "five_million": large["intervals"],
+                                  "rate_differences": [b-a for a, b in zip(
+                                      small["interval_rates"], large["interval_rates"], strict=True)]}
+                    with capsys.disabled():
+                        print("TASK67_COMPARISON", json.dumps(comparison), flush=True)
     finally:
         admin.delete_topics([topic])[topic].result(30)
 

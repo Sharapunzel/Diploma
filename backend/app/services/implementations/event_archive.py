@@ -239,20 +239,21 @@ class EventArchiveServiceImpl:
                end: datetime | None, *, snapshot_boundary: datetime,
                byte_budget: int = 16 * 1024 * 1024,
                after: tuple[datetime, UUID] | None = None,
-               sort: str = "desc", limit: int = 101) -> list[tuple]:
+               sort: str = "desc", limit: int = 101,
+               hot_boundary: tuple[datetime, UUID] | None = None) -> list[tuple]:
         try:
             with self.repository.read_lock(source_identity):
                 return self._search_page_locked(source_identity, filters, start, end,
                                                 snapshot_boundary=snapshot_boundary,
                                                 byte_budget=byte_budget, after=after,
-                                                sort=sort, limit=limit)
+                                                sort=sort, limit=limit, hot_boundary=hot_boundary)
         except RuntimeError as error:
             if str(error) == "archive_busy":
                 raise DomainError("archive_busy", "Archive is busy", 503) from error
             raise
 
     def _search_page_locked(self, source_identity, filters, start, end, *, snapshot_boundary,
-                            byte_budget, after, sort, limit):
+                            byte_budget, after, sort, limit, hot_boundary):
         files = self.files
         scanned_after = after
         started = time.monotonic()
@@ -263,6 +264,14 @@ class EventArchiveServiceImpl:
         while len(result) < limit:
             candidates = self.repository.search_candidates(
                 source_identity, start, end, scanned_after, sort, snapshot_boundary, page_size)
+            if hot_boundary is not None:
+                # Candidates are ordered by the same strict pair as the cursor.
+                # Once the spare hot row wins, even an archive filter match
+                # cannot change this page or its continuation.
+                candidates = [row for row in candidates
+                              if ((row[0].event_time, row[0].event_id) > hot_boundary
+                                  if sort == "desc" else
+                                  (row[0].event_time, row[0].event_id) < hot_boundary)]
             if not candidates:
                 break
             batch = []

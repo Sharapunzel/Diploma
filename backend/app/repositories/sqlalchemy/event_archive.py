@@ -39,6 +39,9 @@ from ...models import (
 from .events import _filter_clause, _timestamp_expression
 from .telemetry import increment_storage_tally
 
+# Probe a full copy page even when releasing a shorter group from one day.
+_RELEASE_PROBE_ROWS = 256
+
 
 class SqlAlchemyEventArchiveRepository:
     def __init__(self, session: Session):
@@ -285,7 +288,8 @@ class SqlAlchemyEventArchiveRepository:
             records = select(EventArchiveEvent.event_id).where(
                 EventArchiveEvent.source_identity == source_identity,
                 EventArchiveEvent.part_id == EventArchiveFrame.part_id,
-                EventArchiveEvent.frame_ordinal == EventArchiveFrame.ordinal)
+                EventArchiveEvent.frame_ordinal == EventArchiveFrame.ordinal,
+                ~exists(select(ParsedLog.id).where(ParsedLog.id == EventArchiveEvent.event_id)))
             if start is not None:
                 records = records.where(EventArchiveEvent.event_time >= start)
             if end is not None:
@@ -847,29 +851,44 @@ class SqlAlchemyEventArchiveRepository:
 
     def release_candidates(self, source_identity: UUID, limit: int,
                            *, exclude_blocked: bool = True) -> list[UUID]:
+        # With interleaved copy/release, only the first hot rows may have
+        # locators. A parallel ordered join can scan the entire unmatched
+        # suffix while waiting for the first row from each worker.
+        prefix = select(ParsedLog.id, ParsedLog.created_at, ParsedLog.source_identity).where(
+            ParsedLog.source_identity == source_identity
+        ).order_by(ParsedLog.created_at, ParsedLog.id).limit(_RELEASE_PROBE_ROWS).subquery()
+        page = self._eligible_hot_ids(source_identity, limit, exclude_blocked, prefix.c)
+        if len(page) == limit:
+            return page
+        # Too few eligible rows in the prefix cannot prove exhaustion.
+        # Recompute the whole result, never combine two statement snapshots.
+        return self._eligible_hot_ids(source_identity, limit, exclude_blocked, ParsedLog)
+
+    def _eligible_hot_ids(self, source_identity: UUID, limit: int,
+                          exclude_blocked: bool, hot) -> list[UUID]:
         blocked = exists(select(AggregateWindowAttempt.aggregate_id).join(
             Aggregate, Aggregate.id == AggregateWindowAttempt.aggregate_id
         ).where(Aggregate.source_identity == source_identity, Aggregate.state == "active",
                 AggregateWindowAttempt.state.in_(("running", "retryable", "finalizing")),
                 EventArchiveEvent.event_time >= AggregateWindowAttempt.start_utc,
                 EventArchiveEvent.event_time < AggregateWindowAttempt.end_utc))
-        statement = select(ParsedLog.id).join(
-            EventArchiveEvent, EventArchiveEvent.event_id == ParsedLog.id
+        statement = select(hot.id).join(
+            EventArchiveEvent, EventArchiveEvent.event_id == hot.id
         ).join(EventArchivePart, EventArchivePart.id == EventArchiveEvent.part_id).where(
-            ParsedLog.source_identity == source_identity,
+            hot.source_identity == source_identity,
             EventArchivePart.retired_at.is_(None),
             ~exists(select(EventArchiveTombstone.event_id).where(
-                EventArchiveTombstone.event_id == ParsedLog.id)),
+                EventArchiveTombstone.event_id == hot.id)),
             ~exists(select(EventArchiveDeletionMember.event_id).join(
                 EventArchiveDeletion,
                 EventArchiveDeletion.id == EventArchiveDeletionMember.operation_id,
-            ).where(EventArchiveDeletionMember.event_id == ParsedLog.id,
+            ).where(EventArchiveDeletionMember.event_id == hot.id,
                     EventArchiveDeletion.status == "pending")),
         )
         if exclude_blocked:
             statement = statement.where(~blocked)
         return list(self.session.scalars(statement.order_by(
-            ParsedLog.created_at, ParsedLog.id).limit(limit)))
+            hot.created_at, hot.id).limit(limit)))
 
     def delete_hot_confirmed(self, source_identity: UUID, event_ids: list[UUID]) -> int:
         if self.blocking_aggregate_for_events(source_identity, event_ids) is not None:

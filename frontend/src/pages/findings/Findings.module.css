@@ -553,6 +553,13 @@
   font-weight: 400;
 }
 
+.missingWeight {
+  display: inline-grid;
+  gap: 4px;
+  max-width: 22ch;
+  white-space: normal;
+}
+
 .attribution {
   display: flex;
   align-items: flex-start;

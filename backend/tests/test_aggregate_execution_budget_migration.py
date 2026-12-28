@@ -291,7 +291,7 @@ def test_private_workspace_survives_rejected_downgrade(legacy_database):
     refused = migrate("downgrade", "0051_aggregate_active_time", check=False)
     assert refused.returncode != 0 and "unfinished aggregate workspaces" in refused.stderr
     with engine.begin() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0055_processed_topic_history"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0059_history_links"
         assert connection.scalar(text("SELECT id FROM logs.aggregate_runs WHERE state='paused'")) == run.id
         connection.execute(table.delete().where(table.c.id == run.id))
     migrate("downgrade", "0051_aggregate_active_time")

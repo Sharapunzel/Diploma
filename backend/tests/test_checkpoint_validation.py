@@ -213,6 +213,24 @@ def test_budgeted_checkpoint_measures_exact_canonical_envelope(monkeypatch, extr
         validate_checkpoint(checkpoint, model["config"], ["n"], model["rule_hash"], check_budget=lambda: None)
 
 
+def test_execution_checkpoint_seal_preserves_exact_envelope_and_limit(monkeypatch):
+    import app.detection.checkpoint as parser
+
+    model = saved_model()
+    checkpoint = model["checkpoint"]
+    checkpoint["body"]["boundary"] = "граница"
+    rehash(model)
+    size = len(canonical(checkpoint).encode())
+    monkeypatch.setattr(parser, "MAX_BYTES", size)
+    assert parser.seal_checkpoint(checkpoint["body"]) == checkpoint
+    parser.validate_execution_checkpoint(checkpoint, model["config"], ["n"], model["rule_hash"])
+    monkeypatch.setattr(parser, "MAX_BYTES", size - 1)
+    with pytest.raises(DetectionError, match="^resource_budget:checkpoint_bytes$"):
+        parser.seal_checkpoint(checkpoint["body"])
+    with pytest.raises(DetectionError, match="^resource_budget:checkpoint_bytes$"):
+        parser.validate_execution_checkpoint(checkpoint, model["config"], ["n"], model["rule_hash"])
+
+
 def test_failed_validation_does_not_mutate_committed_checkpoint():
     model = saved_model()
     rehash(model)

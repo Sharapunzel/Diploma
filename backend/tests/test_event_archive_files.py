@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.adapters.event_archive_files import (
+    MAGIC,
     MAX_FRAME_BYTES,
     ArchiveFileError,
     ArchiveFileStore,
@@ -60,6 +61,25 @@ def test_invalid_time_group_and_path_rejection(tmp_path):
                             44 + 20 * part.event_count)[0]["id"] == str(event)
     with pytest.raises(ArchiveFileError):
         store.resolve_relative("../escape/00000000-0000-0000-0000-000000000000.eca")
+
+
+def test_cleanup_keeps_catalogued_and_unowned_files_across_days(tmp_path):
+    source, part_id = uuid4(), uuid4()
+    store = ArchiveFileStore(tmp_path)
+    day = datetime(2026, 1, 2, tzinfo=UTC).date()
+    known = store.path(source, day, part_id, create=True)
+    orphan = store.path(source, None, part_id, create=True)
+    temporary = known.with_suffix(".tmp")
+    for path in (known, orphan, temporary):
+        path.write_bytes(MAGIC + part_id.bytes)
+    foreign = store.path(source, day, uuid4(), create=True)
+    foreign.write_bytes(MAGIC + part_id.bytes)
+    other = store.path(uuid4(), day, part_id, create=True)
+    other.write_bytes(MAGIC + part_id.bytes)
+    store.cleanup_orphans(source, {known.relative_to(tmp_path.resolve()).as_posix()})
+    assert not orphan.exists() and not temporary.exists()
+    for path in (known, foreign, other):
+        assert path.read_bytes() == MAGIC + part_id.bytes
 
 
 def test_oversized_event_stays_out_of_archive(tmp_path):

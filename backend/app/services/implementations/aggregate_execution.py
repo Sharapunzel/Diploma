@@ -37,6 +37,7 @@ from .aggregate_attempts import (
     nontransient_database_error,
 )
 from .aggregate_snapshot import AggregateSnapshotService
+from .delivery_history import refresh_history
 
 
 def execution_allowed(aggregate, schedule):
@@ -240,6 +241,10 @@ class AggregateExecutionService:
             span = self.repository.history_candidate(aggregate_id, budget)
             if span is None:
                 available = self._work_available(aggregate, schedule, budget)
+                # The first full page left an unfinished initial pass. Keep
+                # the durable turn sequence and online priority, but don't
+                # signal worker idleness until that pass reaches the end.
+                available = available or (not schedule.scan_cycle and schedule.scan_after is not None)
                 self.uow.commit()
                 return {"state": "history_waiting", "work_available": available}
             index, span_key = span.next_index, span.cohort_key
@@ -286,6 +291,8 @@ class AggregateExecutionService:
                 if attempt.origin == "initial_history":
                     cohort = self.repository.history_context(attempt.aggregate_id, attempt.cohort_key, budget)
                 self.uow.rollback()
+            if self.writer:
+                refresh_history(self.repository, self.uow, source, budget)
             with membership_buffers() as buffers:
                 snapshots = AggregateSnapshotService(self.repository, self.uow, self.catalog,
                                                      self.limits, buffers=buffers, page_limit=runs.FIRST_PAGE if self.writer else None)
@@ -541,14 +548,15 @@ class AggregateExecutionService:
         with self.uow.read_snapshot():
             self.repository.read_budget(budget.milliseconds())
             reference = self.repository.now()
-            page = self.repository.scan_page(source_id, after, reference, budget)
+            page = self.repository.coverage_page(aggregate_id, source_id, schedule_id,
+                                                 generation, after, reference, budget)
         aggregate, schedule = self._locked(aggregate_id, budget)
         if (schedule.id != schedule_id or schedule.execution_generation != generation
-                or schedule.active_cleanup_id or schedule.scan_after != after):
+                or schedule.active_cleanup_id or schedule.scan_after != after or schedule.scan_cycle != page.cycle):
             self.uow.rollback()
             return {"state": "scan_cancelled"}
-        self.repository.save_scan_page(aggregate, schedule, page, reference, budget)
+        self.repository.publish_coverage(aggregate, schedule, page, reference, budget)
         available = self._work_available(aggregate, schedule, budget, history=True)
         self.repository.read_budget(budget.milliseconds())
         self.uow.commit()
-        return {"state": "scanned", "records": len(page), "work_available": available}
+        return {"state": "scanned", "records": len(page.rows), "work_available": available}

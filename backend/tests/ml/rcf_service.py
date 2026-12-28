@@ -135,33 +135,35 @@ def takeover_after_skip(setup, coordinator, identity):
         build_detector_service(session, setup.catalog).recover(identity)
 
 
-@pytest.mark.parametrize("gap", [0, 3])
-def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup, gap, coordinator):
-    """Saved entity points -> one RCF -> mid-window resume -> finding snapshot."""
+def entity_history_request(setup, gap, names=("alice", "bob"), windows=18, *, working_windows=1,
+                           newcomer=False):
+    """Saved per-key histories followed by one working window."""
     from app.aggregation.entities import entity_key
     from app.models import Aggregate, AggregateEntity, AggregateSchedule, EntityAggregatePoint
-    from app.schemas.detectors import DetectorHistoryRequest
 
     database, catalog = setup.database, setup.catalog
     anchor, duration = setup.anchor, 10
-    working = 18 + gap
+    working = windows + gap
     schedule_id, aggregate_id = uuid4(), uuid4()
     rule = {"features": [
         {"key": "fraction", "name": "Fraction", "op": "sum", "field": "network.bytes"},
         {"key": "signed", "name": "Signed", "op": "sum", "field": "network.packets"},
     ]}
     values = {}
-    for name in ("alice", "bob"):
+    for name in names:
         encoded = f'"{name}"'
         values[name] = entity_key(setup.source_id, "user.name", "string", encoded)
+    if newcomer:
+        assert len(values) == 3
+        ordered = sorted(values.items(), key=lambda pair: pair[1])
     with database.session_factory.begin() as session:
         session.add(AggregateSchedule(id=schedule_id, source_identity=setup.source_id,
-            anchor_utc=anchor, duration_seconds=duration, next_index=working + 1,
+            anchor_utc=anchor, duration_seconds=duration, next_index=working + working_windows,
             semantic_basis="event_time", bootstrap_at=anchor, online_start_index=working if gap else 0,
             scan_cycle=1))
         session.flush()
         aggregate = Aggregate(id=aggregate_id, schedule_id=schedule_id,
-            name="Two personal histories", source_identity=setup.source_id,
+            name=f"Personal histories {aggregate_id}", source_identity=setup.source_id,
             source_name="Synthetic ECS source", source_type="kafka", rule=rule,
             rule_hash=digest(rule), original_boundary=anchor.isoformat(), timezone="UTC",
             created_at=anchor, created_by=UUID(int=1), state="active",
@@ -175,13 +177,17 @@ def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup, gap, coo
         session.flush()
         build_aggregate_service(session, catalog).repository.add_retention_state(
             aggregate, anchor, enabled=False)
-        for index in (*range(18), working):
+        for index in (*range(windows), *range(working, working + working_windows)):
+            members = values.items()
+            if newcomer:
+                # The second value in the working window has no prior history.
+                members = [ordered[0], ordered[1 if index < windows else 2]]
             start = anchor + timedelta(seconds=index * duration)
             end = start + timedelta(seconds=duration)
             closure_id = uuid4()
             session.add(WorkingWindowPoint(id=closure_id, schedule_id=schedule_id,
                 window_index=index, start_utc=start, end_utc=end, scheduled_at=end,
-                actual_started_at=end, actual_completed_at=end, event_count=2,
+                actual_started_at=end, actual_completed_at=end, event_count=len(members),
                 event_time_min=start + timedelta(seconds=1),
                 event_time_max=start + timedelta(seconds=2), completeness="complete",
                 completeness_reason="synthetic_complete", evidence_refs={"origin": "test"},
@@ -190,18 +196,21 @@ def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup, gap, coo
                 aggregate_id=aggregate_id, schedule_id=schedule_id,
                 source_identity=setup.source_id, window_index=index,
                 start_utc=start, end_utc=end, time_basis="event_time",
-                origin="initial_history" if index < 18 else "online",
+                origin="initial_history" if index < windows else "online",
                 snapshot_reference_at=end, closed_at=end, close_not_before_at=end,
                 payload_state="present", point_kind="entity_window"))
-            for name, key in values.items():
+            for position, (name, key) in enumerate(members):
                 if name == "alice":
                     fraction = 0.001 if index % 2 == 0 else 0.00102
                     signed = -10 + index % 3
                     if index == working:
                         fraction, signed = 0.02, -80
-                else:
+                elif name == "bob":
                     fraction = 1000 + (index * 7) % 17
                     signed = 20 + index % 4
+                else:
+                    fraction = 1000 + (index * 7 + position) % 17
+                    signed = 20 + (index + position) % 4
                 session.add(EntityAggregatePoint(id=uuid4(), closure_id=closure_id,
                     aggregate_id=aggregate_id, window_index=index, entity_key=key,
                     value_type="string", value_json=f'"{name}"', event_count=1,
@@ -211,11 +220,21 @@ def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup, gap, coo
                         {"key": "signed", "value": signed}]))
         session.flush()
 
-    request = {"aggregate_id": str(aggregate_id), "kind": "entity", "history_k": 2,
+    return {"aggregate_id": str(aggregate_id), "kind": "entity", "history_k": 2,
         "history_mode": "manual", "history_start_utc": anchor.isoformat(),
-        "history_end_utc": (anchor + timedelta(seconds=18 * duration)).isoformat(),
+        "history_end_utc": (anchor + timedelta(seconds=windows * duration)).isoformat(),
         "config": {"sample_size": 16, "output_after": 16, "trees": 32,
                    "seed": 42, "adaptation_mode": "fixed"}}
+
+
+@pytest.mark.parametrize("gap", [0, 3])
+def test_entity_detector_shared_rcf_restart_and_durable_snapshot(setup, gap, coordinator):
+    """Saved entity points -> one RCF -> mid-window resume -> finding snapshot."""
+    from app.schemas.detectors import DetectorHistoryRequest
+
+    database, catalog, anchor = setup.database, setup.catalog, setup.anchor
+    working = 18 + gap
+    request = entity_history_request(setup, gap)
     with database.session_factory() as session:
         service = build_detector_service(session, catalog)
         preview_request = {**request, "config": {key: value for key, value in request["config"].items()
@@ -327,22 +346,29 @@ def catalog():
 
 @pytest.fixture
 def setup(database, catalog, request):
+    return synthetic_setup(database, catalog, getattr(request, "param", "count"))
+
+
+def synthetic_setup(database, catalog, kind, *, age=600, keys=None):
     source_id, connection_id = uuid4(), uuid4()
     now = datetime.now(UTC).replace(microsecond=0)
-    anchor = now - timedelta(seconds=600)
+    anchor = now - timedelta(seconds=age)
     with database.session_factory.begin() as session:
         session.add(KafkaConnection(id=connection_id, name=str(connection_id),
             bootstrap_servers=["kafka:9092"], cluster_identity=str(connection_id)))
         session.flush()
         session.add(Source(id=source_id, connection_id=connection_id, name=str(source_id),
             topic_name=str(source_id), kafka_topic_identity="synthetic", is_enabled=True))
-    kind = getattr(request, "param", "count")
     duration = 10 if kind == "overlap" else 1
     feature = {"key": "n", "name": "Count", "op": "count"}
     if kind == "bytes":
         feature = {"key": "n", "name": "Bytes", "op": "sum", "field": "network.bytes"}
+    features = [feature]
+    if kind in {"vector6", "vector12"}:
+        features = [{"key": keys[i] if keys else f"metric{i}", "name": f"Metric {i}", "op": "count"}
+                    for i in range(int(kind[6:]))]
     body = AggregatePreviewRequest(source_id=source_id,
-        aggregate_rule={"features": [feature]},
+        aggregate_rule={"features": features},
         schedule={"boundary": anchor, "timezone": "UTC", "duration_seconds": duration},
         window_start_utc=anchor, time_basis="event_time")
     with database.session_factory() as session:
@@ -355,7 +381,7 @@ def setup(database, catalog, request):
         aggregate.aggregate_command(card.id, UUID(int=1), str(uuid4()), "start")
     return SimpleNamespace(card=card, anchor=anchor, cutoff=now - timedelta(seconds=120),
                            database=database, catalog=catalog, source_id=source_id,
-                           connection_id=connection_id, kind=kind, duration=duration)
+                           connection_id=connection_id, kind=kind, duration=duration, keys=keys)
 
 
 def processed_record(session, setup, index, at):
@@ -382,6 +408,9 @@ def point(setup, index, value, completeness="complete", *, observed=None, featur
             evidence_refs={} if observed is None else {"membership_count": observed},
             time_basis="event_time",
             features=[{"key": "n", "value": value, "reason": feature_reason, "valid_count": 1, "invalid_count": 0}])
+        if getattr(setup, "kind", None) in {"vector6", "vector12"}:
+            row.features = [{**row.features[0], "key": setup.keys[i] if setup.keys else f"metric{i}", "value": item}
+                            for i, item in enumerate(value)]
         end = start + timedelta(seconds=setup.duration)
         session.add(AggregateClosure(origin_point_id=row.id, aggregate_id=setup.card.id,
             schedule_id=setup.card.schedule_id, source_identity=setup.source_id, window_index=index,
@@ -396,8 +425,8 @@ def point(setup, index, value, completeness="complete", *, observed=None, featur
 def freeze_attempt_clock(service, at):
     for name in ("read_context", "lock_context"):
         read = getattr(service.repository, name)
-        def fixed(identity, read=read):
-            return {**read(identity), "now": at}
+        def fixed(identity, read=read, **kwargs):
+            return {**read(identity, **kwargs), "now": at}
         setattr(service.repository, name, fixed)
 
 
@@ -1026,7 +1055,7 @@ def test_archive_gap_resume_and_final_delete(setup):
     with setup.database.session_factory() as session:
         service = build_detector_service(session, setup.catalog)
         original = service.repository.read_context
-        service.repository.read_context = lambda value: {**original(value), "now": datetime.now(UTC) + timedelta(days=1)}
+        service.repository.read_context = lambda value, **kw: {**original(value, **kw), "now": datetime.now(UTC) + timedelta(days=1)}
         assert service.advance_one(identity)["state"] == "evaluated"
     with setup.database.session_factory() as session:
         build_aggregate_service(session, setup.catalog).lifecycle(setup.card.id, "delete", UUID(int=1))

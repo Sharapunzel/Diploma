@@ -27,17 +27,19 @@ from ...models import (
 )
 from .aggregate_attempts import SqlAlchemyAggregateAttemptQueries
 from .aggregate_cleanup import SqlAlchemyAggregateCleanupQueries
+from .aggregate_coverage import SqlAlchemyScanCoverage
 from .aggregate_discovery import SqlAlchemyAggregateDiscovery
 from .aggregate_event_time import SqlAlchemyEventTimeQueries
 from .aggregate_field_catalog import SqlAlchemyFieldCatalogQueries
 from .aggregate_overlap import SqlAlchemyAggregateOverlapQueries
 from .aggregate_retention import SqlAlchemyAggregateRetentionQueries
 from .aggregate_runs import SqlAlchemyRunQueries
+from .delivery_history import SqlAlchemyDeliveryHistory
 from .entity_history import unobserved_entity, visible_value
 
 
-class SqlAlchemyAggregateRepository(SqlAlchemyFieldCatalogQueries, SqlAlchemyEventTimeQueries,
-                                   SqlAlchemyAggregateDiscovery, SqlAlchemyAggregateCleanupQueries,
+class SqlAlchemyAggregateRepository(SqlAlchemyDeliveryHistory, SqlAlchemyFieldCatalogQueries, SqlAlchemyEventTimeQueries,
+                                   SqlAlchemyAggregateDiscovery, SqlAlchemyScanCoverage, SqlAlchemyAggregateCleanupQueries,
                                    SqlAlchemyAggregateOverlapQueries, SqlAlchemyAggregateRetentionQueries,
                                    SqlAlchemyAggregateAttemptQueries, SqlAlchemyRunQueries):
     def __init__(self, session: Session, archive=None):

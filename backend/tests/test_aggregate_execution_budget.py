@@ -23,6 +23,7 @@ from app.models import (
 )
 from app.schemas.aggregates import AggregatePreviewRequest
 from app.services.implementations.aggregate_snapshot import AggregateSnapshotService
+from app.services.implementations.delivery_history import refresh_history
 
 __all__ = ["context", "migrated"]
 
@@ -206,20 +207,48 @@ def test_confirmed_pause_revokes_expired_candidate_without_terminal_or_cursor_ch
         assert api.repository.window_attempt(case.card.schedule_id, OperationBudget(5)) is None
 
 
-def test_lost_ack_after_successful_commit_past_deadline_remains_computed(context, monkeypatch):
+@pytest.fixture(params=[False, True], ids=["cold", "ready"])
+def window_case(context, request):
     case = budget_case(context)
+    if request.param:
+        with service(context, case) as api:
+            assert refresh_history(api.repository, api.uow, context[2], OperationBudget(10)) == 256
+    return case, request.param
+
+
+def closed_status(session, case):
+    return session.scalar(select(AggregateClosure.calculation_status).where(
+        AggregateClosure.schedule_id == case.card.schedule_id, AggregateClosure.window_index == 2))
+
+
+def lose_confirmation(context, api, case, clock, target, delay):
+    # Read the durable effect through a different connection. A history refresh
+    # can commit while the reservation is still running, without closing a window.
+    original_commit, phases = api.uow.commit, []
+
+    def lost_ack():
+        original_commit()
+        with context[0].session_factory() as observer:
+            status = closed_status(observer, case)
+            active = observer.get(AggregateWindowAttempt, case.card.schedule_id)
+            phase = status if status else active.state
+        phases.append(phase)
+        if phase == target:
+            clock[0] += delay
+            raise RuntimeError("commit acknowledgement lost")
+
+    api.uow.commit = lost_ack
+    return phases
+
+
+def test_lost_ack_after_successful_commit_past_deadline_remains_computed(context, monkeypatch, window_case):
+    case, ready = window_case
     clock = controlled_budget(monkeypatch)
     with timed_service(context, case, clock) as api:
-        original, calls = api.uow.commit, []
-        def lost_ack():
-            calls.append(1)
-            original()
-            if len(calls) == 2:
-                clock[0] += 241
-                raise RuntimeError("commit acknowledgement lost")
-        api.uow.commit = lost_ack
+        phases = lose_confirmation(context, api, case, clock, "computed", 241)
         assert api.advance(case.card.id)["calculation_status"] == "computed"
-    assert_terminal(context, case, status="computed")
+        assert phases == ["running"] * (1 if ready else 2) + ["computed"]
+    assert assert_terminal(context, case, status="computed").event_count == 1
 
 
 def test_known_resource_cap_is_not_reclassified_as_timeout_after_restart(context, monkeypatch):
@@ -327,9 +356,9 @@ def test_known_source_error_does_not_become_timeout_on_later_retry(context, monk
         assert api.advance(case.card.id)["calculation_status"] == "computed"
 
 
-@pytest.mark.parametrize("commit", [2,3])
-def test_finalization_lost_ack_is_resolved_with_same_service_budget(context, monkeypatch, commit):
-    case = budget_case(context)
+@pytest.mark.parametrize("phase", ["finalizing", "uncomputed"])
+def test_finalization_lost_ack_is_resolved_with_same_service_budget(context, monkeypatch, phase, window_case):
+    case, ready = window_case
     clock = controlled_budget(monkeypatch)
     original_build = AggregateSnapshotService.build
     def exceed(*args, **kwargs):
@@ -338,17 +367,10 @@ def test_finalization_lost_ack_is_resolved_with_same_service_budget(context, mon
         args[-1].check()
     monkeypatch.setattr(AggregateSnapshotService, "build", exceed)
     with timed_service(context, case, clock) as api:
-        original_commit, calls = api.uow.commit, []
-        def lost_ack():
-            calls.append(1)
-            original_commit()
-            if len(calls) == commit:
-                clock[0] += .5
-                raise RuntimeError("lost failure acknowledgement")
-        api.uow.commit = lost_ack
+        phases = lose_confirmation(context, api, case, clock, phase, .5)
         result = api.advance(case.card.id)
         assert result["calculation_status"] == "uncomputed"
-        assert len(calls) == 3
+        assert phases == ["running"] * (1 if ready else 2) + ["finalizing", "uncomputed"]
     assert_terminal(context, case)
 
 
@@ -403,8 +425,8 @@ def test_utc_backstep_never_grants_new_time_or_computes(context, monkeypatch, re
             AggregateClosure.aggregate_id == case.card.id)) == 0
 
 
-def test_expired_finalization_budget_yields_without_a_second_allowance(context, monkeypatch):
-    case = budget_case(context)
+def test_expired_finalization_budget_yields_without_a_second_allowance(context, monkeypatch, window_case):
+    case, _ = window_case
     clock = controlled_budget(monkeypatch)
     original_build = AggregateSnapshotService.build
     def exceed(*args, **kwargs):
@@ -413,16 +435,19 @@ def test_expired_finalization_budget_yields_without_a_second_allowance(context, 
         args[-1].check()
     monkeypatch.setattr(AggregateSnapshotService, "build", exceed)
     with timed_service(context, case, clock) as api:
-        original_commit, calls = api.uow.commit, []
+        original_commit, failures = api.uow.commit, []
         def fail_finalization():
-            calls.append(1)
-            if len(calls) == 3:
+            with api.repository.session.no_autoflush:
+                status = closed_status(api.repository.session, case)
+            if status == "uncomputed":
+                failures.append(status)
                 clock[0] += 5.01
                 raise RuntimeError("finalization connection failed")
             original_commit()
         api.uow.commit = fail_finalization
         with pytest.raises(DomainError):
             api.advance(case.card.id)
+        assert failures == ["uncomputed"]
     with context[0].session_factory() as session:
         active = session.get(AggregateWindowAttempt, case.card.schedule_id)
         assert active.state == "finalizing"
@@ -435,6 +460,7 @@ def test_expired_finalization_budget_yields_without_a_second_allowance(context, 
         assert result["calculation_status"] == "uncomputed"
         assert result["execution"]["attempt_id"] == str(identity)
         assert result["execution"]["execution_deadline_at"] == deadline.isoformat()
+    assert_terminal(context, case)
 
 
 @pytest.mark.parametrize("action", ["pause", "archive", "delete", "cleanup"])

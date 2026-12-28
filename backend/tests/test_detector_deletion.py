@@ -159,7 +159,7 @@ def test_empty_incomplete_upgrade_preserves_saved_choices_and_receipts(legacy_da
         actual = connection.execute(text("SELECT * FROM logs.detectors ORDER BY id")).mappings().all()
         assert actual == [{**row, "include_empty_windows": True, "allow_warmup_gaps": False,
                            "kind": "general", "history_k": None, "include_time_of_day": False,
-                           "time_encoding_version": None, "consumed_entity_key": None}
+                           "time_encoding_version": None, "consumed_entity_key": None, "checkpoint_header": None}
                           for row in detectors]
         assert connection.execute(text("SELECT * FROM logs.detector_commands ORDER BY id")).all() == receipts
     with pytest.raises(IntegrityError, match="immutable detector configuration"), engine.begin() as connection:
@@ -215,7 +215,7 @@ def test_history_tail_migration_preserves_archive_and_rejects_lossy_downgrade(le
     rejected = migrate("downgrade", "0053_aggregate_start", check=False)
     assert rejected.returncode and "confirmed empty detector history ranges exist" in rejected.stderr
     with engine.connect() as connection:
-        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0055_processed_topic_history"
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == "0059_history_links"
         assert connection.scalars(select(DetectorOutcome.reason).order_by(DetectorOutcome.window_index)).all() == [
             "intentional_archive", "empty_history_tail"]
 
@@ -224,7 +224,7 @@ def test_cursor_distinguishes_cleared_closure_intentional_skip_and_unknown_gap(d
     with database.session_factory() as session:
         identity = build_detector_service(session, catalog).create(
             aggregate, uuid4(), "Archive gaps", evaluation_mode="after_warmup")
-    checkpoint = {"not_restored_on_skip": True}
+    checkpoint = {"body": {"not_restored_on_skip": True}, "sha256": "a" * 64}
     with database.session_factory.begin() as session:
         _, end, _ = save_archive_finding(session, aggregate, identity, uuid4(), uuid4())
         skip_end = end + timedelta(seconds=20)
@@ -235,6 +235,7 @@ def test_cursor_distinguishes_cleared_closure_intentional_skip_and_unknown_gap(d
         detector.checkpoint, detector.evaluation_start_index = checkpoint, 0
         detector.state, detector.execution_state = "ready", "running"
         detector.revision += 1
+        build_detector_service(session, catalog).repository._initialize_replay(detector)
     lock = DetectorSessionLock(os.environ["TEST_DATABASE_URL"])
     try:
         pid = lock.acquire()

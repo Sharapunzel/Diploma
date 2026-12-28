@@ -11,6 +11,7 @@ from sqlalchemy.exc import DBAPIError
 from ...aggregation.event_time import EventTimeBudgetError, OperationBudget
 from ...aggregation.rules import RuleError
 from ...core.errors import DomainError
+from ...detection import replay
 from ...detection.activity import activity_window
 from ...detection.contracts import (
     DetectionError,
@@ -33,6 +34,7 @@ from ...detection.execution import (
 from ...detection.history import WARMUP_WAITING_REASONS, evaluation_start_index, warmup_summary
 from ...detection.numeric import NumericQualityError
 from ...detection.protection import prepared_boundary
+from ...detection.replay import verify_head
 from ...detection.timing import historical_index, next_detector_index, queue_timing, window_start
 from ...repositories.protocols import UnitOfWork
 from ...repositories.protocols.detectors import DetectorRepository
@@ -54,8 +56,10 @@ def transaction(method):
         try:
             return method(self, *args, **kwargs)
         except Exception:
-            # No changed Java instance is retained or retried after rollback/commit uncertainty.
-            self.uow.rollback()
+            try:
+                self.uow.rollback()
+            finally:
+                self._finish_model(False)
             raise
     return run
 
@@ -190,6 +194,7 @@ class DetectorService:
         self.capture, self.uow, self.models = capture, uow, models
         self.owner = owner
         self.transition_timings = None
+        self._pending_model = None
 
     def _entity_planner(self):
         return EntityDetectorHistoryService(self.repository, self.history, self.uow)
@@ -613,7 +618,11 @@ class DetectorService:
 
     def _lock(self, context, attempt_id=None, *, failure=False):
         self.repository.check_owner(self.owner)
-        current = self.repository.lock_context(context["detector"]["id"])
+        identity = context["detector"]["id"]
+        if isinstance(context["detector"].get("checkpoint"), replay.CheckpointRef):
+            current = self.repository.lock_context(identity, working=True)
+        else:
+            current = self.repository.lock_context(identity)
         if (current["schedule"]["execution_generation"] != context["schedule"]["execution_generation"]
                 or current["schedule"]["paused"] or current["schedule"]["active_cleanup_id"]):
             raise StaleCandidate("aggregate_execution_fenced")
@@ -625,6 +634,9 @@ class DetectorService:
             active(current)
         old, new = context["detector"], current["detector"]
         if (new["revision"] != old["revision"] or new["config_hash"] != old["config_hash"]
+                or any(k in old and old[k] != new.get(k) for k in (
+                    "config", "feature_keys", "rule_hash", "evaluated_index", "evaluation_start_index"))
+                or "checkpoint" in old and replay.checksum_of(old["checkpoint"]) != replay.checksum_of(new.get("checkpoint"))
                 or new["consumed_index"] != old["consumed_index"]
                 or new.get("consumed_entity_key") != old.get("consumed_entity_key")
                 or new["execution_generation"] != old["execution_generation"]
@@ -634,6 +646,7 @@ class DetectorService:
                 or attempt_id is not None and new["active_attempt_id"] != attempt_id):
             raise StaleCandidate("stale_detector_candidate")
         current["ownership"] = self.owner
+        current["replay_checksum"] = context.get("replay_checksum")
         return current
 
     def _commit_candidate(self):
@@ -642,6 +655,48 @@ class DetectorService:
         # locked until commit, serializing this save against takeover publication.
         self.repository.check_owner(self.owner)
         self.uow.commit()
+        self._finish_model(True)
+
+    def _finish_model(self, committed):
+        if self._pending_model is not None:
+            model, self._pending_model = self._pending_model, None
+            self._model_timings = model.transport.last_timings
+            model.finish(committed)
+
+    def _candidate(self, context, point, entity_key=None):
+        detector = context["detector"]
+        model = self.models.restore(detector["checkpoint"], detector["config"],
+                                    detector["feature_keys"], detector["rule_hash"])
+        if hasattr(model, "track"):
+            model.track(detector, self.owner, context["schedule"]["execution_generation"], point, entity_key)
+            if model.tracked:
+                model.tracked["full"] = (context["evaluations"] + 1) % replay.SNAPSHOT_INTERVAL == 0
+                model.load = lambda expected: self._load_model(context, expected)
+            self._pending_model = model
+        return model
+
+    def _load_model(self, context, expected=None):
+        detector = context["detector"]
+        with self.uow.read_snapshot():
+            self.repository.validate_working_context(context)
+            head = self.repository.replay_head(detector["id"])
+            verify_head(head, detector)
+            checksum = head.checksum
+            if "replay_checksum" in context and context["replay_checksum"] != checksum:
+                raise StaleCandidate("stale_detector_candidate")
+            plan = self.repository.replay_plan(detector, head)
+        self.models.recover(detector, plan, expected=expected)
+        self.repository.check_owner(self.owner)
+        self.repository.validate_working_context(context)
+        head = self.repository.replay_head(detector["id"])
+        if head is None or head.checksum != checksum:
+            raise StaleCandidate("stale_detector_candidate")
+        self.uow.rollback()
+
+    def _commit_transition(self, current):
+        self._commit_candidate()
+        if "skip_target" in current and hasattr(self.models, "skip"):
+            self.models.skip(current, *current["skip_target"])
 
     @transaction
     def start(self, detector_id):
@@ -732,7 +787,21 @@ class DetectorService:
                 and context["detector"]["evaluation_mode"] == "legacy"):
             self.repository.control(context, "failed", "start_interrupted")
         elif state == "running":
-            self.repository.record_recovery(context, "crash_recovery", self.owner.generation)
+            # The coordinator, schedule and detector are already locked. Fixed
+            # scores and skips never request an adaptive cache fill, so prove
+            # the entire persisted path here, once per takeover, without RPC.
+            detector = context["detector"]
+            head = self.repository.replay_head(detector_id, lock=True)
+            try:
+                verify_head(head, detector)
+                self.repository.replay_plan(detector, head)
+            except StaleCandidate:
+                raise
+            except DetectionError as error:
+                context["ownership"] = self.owner
+                self.repository.diagnose(context, "error", error)
+            else:
+                self.repository.record_recovery(context, "crash_recovery", self.owner.generation)
         self._commit_candidate()
 
     @transaction
@@ -755,6 +824,8 @@ class DetectorService:
         if detector["checkpoint"] is None:
             raise DetectionError("checkpoint_invalid")
         self.models.restore(detector["checkpoint"], detector["config"], detector["feature_keys"], detector["rule_hash"])
+        if hasattr(self.models, "recover"):
+            self._load_model(context)
         current = self._lock(context)
         self.repository.record_recovery(current, "manual_resume", self.owner.generation)
         self.repository.control(current, "running")
@@ -780,6 +851,7 @@ class DetectorService:
     def _model_error(self, context, reason):
         """Record a failure only if this candidate still owns the same revision."""
         self.uow.rollback()
+        self._finish_model(False)
         if str(reason) == "ownership_lost":
             return
         try:
@@ -840,20 +912,42 @@ class DetectorService:
 
     @transaction
     def worker_state(self, detector_id):
-        # Dispatch only needs lifecycle metadata. The selected action reads
-        # its own checkpoint or warmup inputs under the existing fences.
         with self.uow.read_snapshot():
             context = self.repository.worker_context(detector_id)
-            detector, schedule = context["detector"], context["schedule"]
-            index = next_detector_index(detector)
-            exact = detector["evaluation_mode"] != "legacy"
-            start = (window_start(schedule, index) if exact else unarchived_start(context, index)) if index is not None else None
-            closure = self.repository.working_closure(schedule["id"], index) if exact and index is not None else None
-            _, _, backlog, _ = queue_timing(context, index, start, closure)
-        return {**context, "diagnostics": {"backlog": backlog or 0}}
+        return self._dispatch_state(context)
+
+    @transaction
+    def dispatch(self, after, limit):
+        # One statement, one snapshot. This is only an advisory selection:
+        # the chosen action reads and authorizes its own input from scratch.
+        started = time.monotonic()
+        contexts = self.repository.worker_page(after, limit)
+        self.uow.rollback()
+        page = [self._dispatch_state(context) for context in contexts]
+        if page:
+            page[0]["selection_seconds"] = time.monotonic() - started
+        return page
+
+    @staticmethod
+    def _dispatch_state(context):
+        detector, schedule = context["detector"], context["schedule"]
+        index = next_detector_index(detector)
+        exact = detector["evaluation_mode"] != "legacy"
+        start = (window_start(schedule, index) if exact else unarchived_start(context, index)) if index is not None else None
+        closure = context.get("closure") if exact else None
+        _, _, backlog, _ = queue_timing(context, index, start, closure)
+        # The next sweep will read this again. Never infer absence across
+        # a historical tail, a cleared closure, or an intentional range.
+        idle = (exact and index is not None and detector["execution_state"] == "running"
+                and detector["state"] == "ready" and detector["kind"] == "general"
+                and context["aggregate"]["execution_mode"] == "current"
+                and not historical_index(context, index) and closure is None
+                and not context["point_without_closure"] and not context["aggregate"]["skipped_ranges"])
+        return {**context, "diagnostics": {"backlog": backlog or 0, "waiting_for_point": idle}}
 
     @transaction
     def state(self, detector_id):
+        plan = None
         with self.uow.read_snapshot():
             context = self.repository.read_context(detector_id)
             attempt_id = context["detector"]["active_attempt_id"]
@@ -896,14 +990,22 @@ class DetectorService:
                 "next_point": point,
                 "last_consumed": self.repository.last_result(detector_id, detector["consumed_index"]),
                 "last_evaluated": self.repository.last_result(detector_id, detector["evaluated_index"], evaluated=True)}
+            if (detector["state"] == "ready" and detector["checkpoint"] is not None
+                    and detector["config"].get("adaptation_mode") != "fixed"
+                    and getattr(self.models, "transport", None) is not None):
+                head = self.repository.replay_head(detector_id)
+                if head and head.sequence != head.snapshot_sequence:
+                    plan = self.repository.replay_plan(detector, head)
+        if plan and plan[1]:
+            detector["checkpoint"] = self.models.recover(detector, plan)
         return context
 
     @transaction
     def prepare_warmup(self, detector_id):
-        if self.repository.read_context(detector_id)["detector"].get("kind") == "entity":
-            return self._prepare_entity_warmup(detector_id)
         deadline = time.monotonic() + 30
         context = self._execution(self.repository.read_context(detector_id))
+        if context["detector"].get("kind") == "entity":
+            return self._prepare_entity_warmup(detector_id, context, deadline)
         active(context)
         detector = context["detector"]
         if detector["checkpoint"] is not None or detector["state"] == "stopped":
@@ -1020,9 +1122,7 @@ class DetectorService:
         self._commit_candidate()
         return {"state": "prepared", "reason": None, "attempt_id": identity, "inputs": len(inputs), "plan": plan}
 
-    def _prepare_entity_warmup(self, detector_id):
-        deadline = time.monotonic() + 30
-        context = self._execution(self.repository.read_context(detector_id))
+    def _prepare_entity_warmup(self, detector_id, context, deadline):
         active(context)
         detector = context["detector"]
         if detector["checkpoint"] is not None or detector["state"] == "stopped":
@@ -1067,8 +1167,7 @@ class DetectorService:
         return {"state": "prepared", "attempt_id": attempt["id"],
                 "inputs": len(inputs), "plan": plan}
 
-    def _warmup_entity(self, detector_id):
-        context = self._execution(self.repository.read_context(detector_id))
+    def _warmup_entity(self, context):
         active(context)
         detector = context["detector"]
         if detector["checkpoint"] is not None or detector["active_attempt_id"] is None:
@@ -1100,9 +1199,9 @@ class DetectorService:
 
     @transaction
     def warmup(self, detector_id):
-        if self.repository.read_context(detector_id)["detector"].get("kind") == "entity":
-            return self._warmup_entity(detector_id)
         context = self._execution(self.repository.read_context(detector_id))
+        if context["detector"].get("kind") == "entity":
+            return self._warmup_entity(context)
         active(context)
         detector = context["detector"]
         if detector["checkpoint"] is not None:
@@ -1182,31 +1281,67 @@ class DetectorService:
         else:
             return {"state": "waiting", "reason": missing_reason(context, index)}
         self.repository.save_range_skip(current, index, last, start, end, reason)
-        self._commit_candidate()
+        self._commit_transition(current)
         return {"state": "skipped", "reason": reason, "point_id": None, "finding": None}
+
+    def _working_input(self, detector_id):
+        """Read ownership, head, cursor and removable payload in a single RR snapshot."""
+        with self.uow.read_snapshot():
+            resident = getattr(self.models, "resident", False)
+            if resident:
+                require_owner(self.owner)
+                context = self.repository.read_context(detector_id, working=True, owner=self.owner)
+                head = context.pop("head")
+                point = context.pop("point")
+            else:
+                context = self.repository.read_context(detector_id)
+                head = self.repository.working_head(detector_id, self.owner)
+            detector, schedule, aggregate = context["detector"], context["schedule"], context["aggregate"]
+            context["ownership"] = self.owner
+            if detector["execution_state"] != "running":
+                raise DetectionError("execution_not_authorized")
+            if (aggregate["state"] != "active" or detector["state"] != "ready" or schedule["paused"]
+                    or schedule["active_cleanup_id"] or aggregate["execution_mode"] == "retired"):
+                return None
+            try:
+                verify_head(head, detector)
+            except DetectionError as error:
+                # The read-only snapshot must be closed before a diagnosis.
+                return context, error
+            context["replay_checksum"] = head.checksum
+            context["evaluations"] = head.evaluations
+            index = next_detector_index(detector)
+            if index is None:
+                raise DetectionError("checkpoint_cursor_unavailable")
+            if detector.get("kind") == "entity":
+                window = self.repository.entity_window(schedule["id"], index)
+                points = (self.repository.entity_points(aggregate["id"], index,
+                          detector.get("consumed_entity_key"), 2)
+                          if window is not None and window["payload_state"] == "present" else [])
+                return context, (index, window, points)
+            exact = detector["evaluation_mode"] != "legacy"
+            if not resident or not exact:
+                point = self.repository.next_working_point(schedule["id"], detector["consumed_index"],
+                                                           detector["evaluation_start_index"], exact=exact)
+            closure = self.repository.working_closure(schedule["id"], index) if exact and point is None else None
+            return context, (index, point, closure)
 
     @transaction
     def advance_one(self, detector_id):
-        if self.repository.read_context(detector_id)["detector"].get("kind") == "entity":
-            return self._advance_entity_one(detector_id)
         started = time.monotonic()
         self.transition_timings = None
-        context = self._execution(self.repository.read_context(detector_id))
-        detector, schedule, aggregate = context["detector"], context["schedule"], context["aggregate"]
-        if detector["execution_state"] != "running":
-            raise DetectionError("execution_not_authorized")
-        if (aggregate["state"] != "active" or detector["state"] != "ready" or schedule["paused"]
-                or schedule["active_cleanup_id"] or aggregate["execution_mode"] == "retired"):
-            self.uow.rollback()
+        candidate = self._working_input(detector_id)
+        if candidate is None:
             return {"state": "waiting", "reason": "inactive_or_not_ready"}
+        context, payload = candidate
+        if isinstance(payload, DetectionError):
+            self._model_error(context, payload)
+            raise payload
+        if context["detector"].get("kind") == "entity":
+            return self._advance_entity_one(detector_id, context, started, *payload)
+        detector, aggregate = context["detector"], context["aggregate"]
         exact = detector["evaluation_mode"] != "legacy"
-        expected = (detector["consumed_index"] + 1 if detector["consumed_index"] is not None
-                    else detector["evaluation_start_index"])
-        with self.uow.read_snapshot():
-            self.repository.validate_working_context(context)
-            point = self.repository.next_working_point(schedule["id"], detector["consumed_index"],
-                                                       detector["evaluation_start_index"], exact=exact)
-            closure = self.repository.working_closure(schedule["id"], expected) if exact and point is None else None
+        expected, point, closure = payload
         skip_reason = None
         if closure is not None and closure["payload_state"] == "cleared":
             skip_reason = "working_point_cleared"
@@ -1238,7 +1373,7 @@ class DetectorService:
                           "actual_started_at": context["now"].isoformat(),
                           "actual_completed_at": current["now"].isoformat(),
                           "features": None, "result": None}}, None)
-            self._commit_candidate()
+            self._commit_transition(current)
             self.transition_timings = {"read_seconds": model_started - started, "model_seconds": 0,
                 "final_lock_seconds": lock_completed - model_started,
                 "commit_seconds": time.monotonic() - lock_completed}
@@ -1248,8 +1383,7 @@ class DetectorService:
                                     point["evidence_refs"],
                                     include_empty_windows=detector.get("include_empty_windows", True),
                                     allow_empty_incomplete=detector.get("allow_empty_incomplete", False))
-            # Always restore a fresh model; never reuse a process-mutated instance.
-            model = self.models.restore(checkpoint, detector["config"], detector["feature_keys"], detector["rule_hash"])
+            model = self._candidate(context, point)
             result = model.process(values)
             if detector["config"].get("adaptation_mode") != "fixed":
                 checkpoint = model.checkpoint(str(point["id"]))
@@ -1286,6 +1420,8 @@ class DetectorService:
         model_completed = time.monotonic()
         current = self._lock(context)
         lock_completed = time.monotonic()
+        if result is not None:
+            current["replay_input"] = values
         self.repository.save_transition(current, point, checkpoint,
             {"kind": "skipped" if reason else "evaluated", "reason": reason,
              "data": {"start": point["start_utc"].isoformat(), "end": point["end_utc"].isoformat(),
@@ -1296,37 +1432,19 @@ class DetectorService:
                       "zeroed_features": zeroed_features if reason is None else [],
                       "completeness_reason": point["completeness_reason"]
                           if point["completeness"] != "complete" else None}}, finding)
-        self._commit_candidate()
+        self._commit_transition(current)
         self.transition_timings = {"read_seconds": model_started - started,
             "model_seconds": model_completed - model_started,
             "final_lock_seconds": lock_completed - model_completed,
             "commit_seconds": time.monotonic() - lock_completed}
         transport = getattr(self.models, "transport", None)
         if reason is None and transport is not None:
-            self.transition_timings["runtime"] = transport.last_timings
+            self.transition_timings["runtime"] = getattr(self, "_model_timings", transport.last_timings)
         return {"state": "skipped" if reason else "evaluated", "reason": reason,
                 "point_id": point["id"], "finding": finding}
 
-    def _advance_entity_one(self, detector_id):
-        started = time.monotonic()
-        self.transition_timings = None
-        context = self._execution(self.repository.read_context(detector_id))
+    def _advance_entity_one(self, detector_id, context, started, index, window, points):
         detector, schedule, aggregate = context["detector"], context["schedule"], context["aggregate"]
-        if detector["execution_state"] != "running":
-            raise DetectionError("execution_not_authorized")
-        if (aggregate["state"] != "active" or detector["state"] != "ready" or schedule["paused"]
-                or schedule["active_cleanup_id"] or aggregate["execution_mode"] == "retired"):
-            self.uow.rollback()
-            return {"state": "waiting", "reason": "inactive_or_not_ready"}
-        index = next_detector_index(detector)
-        if index is None:
-            raise DetectionError("checkpoint_cursor_unavailable")
-        with self.uow.read_snapshot():
-            self.repository.validate_working_context(context)
-            window = self.repository.entity_window(schedule["id"], index)
-            after_key = detector.get("consumed_entity_key")
-            points = (self.repository.entity_points(aggregate["id"], index, after_key, 2)
-                      if window is not None and window["payload_state"] == "present" else [])
         if window is None:
             return self._missing_window(context, index)
         if window["end_utc"] > context["now"]:
@@ -1336,10 +1454,10 @@ class DetectorService:
         if window["calculation_status"] != "computed" or not points:
             current = self._lock(context)
             reason = ("execution_budget_exceeded" if window["calculation_status"] != "computed"
-                      else "window_complete" if after_key is not None else "no_entities")
+                      else "window_complete" if detector.get("consumed_entity_key") is not None else "no_entities")
             self.repository.save_entity_transition(current, {**window, "skip_reason": reason},
                 None, detector["checkpoint"], None, None, None, complete_window=True)
-            self._commit_candidate()
+            self._commit_transition(current)
             return {"state": "skipped", "reason": reason, "point_id": None, "finding": None}
         point = points[0]
         if point["features"] is None or point["event_count"] is None:
@@ -1367,8 +1485,7 @@ class DetectorService:
         model_started = time.monotonic()
         if step.prepared is not None:
             try:
-                model = self.models.restore(checkpoint, detector["config"], detector["feature_keys"],
-                                            detector["rule_hash"])
+                model = self._candidate(context, point, None if len(points) == 1 else point["entity_key"])
                 result = model.process([str(value) for value in step.prepared])
                 if detector["config"].get("adaptation_mode") != "fixed":
                     checkpoint = model.checkpoint(str(point["id"]))
@@ -1439,6 +1556,8 @@ class DetectorService:
                     "reason": window["completeness_reason"], "snapshot": window["evidence_refs"]},
                 "aggregate_rule": aggregate["rule"], "model_config": detector["config"],
                 "accelerated_used": detector["accelerated_used"]}
+            if "attribution_unavailable" in result:
+                finding["attribution_unavailable"] = result["attribution_unavailable"]
         outcome = {"kind": "evaluated" if result is not None else "skipped", "reason": reason,
             "data": {"start": window["start_utc"].isoformat(), "end": window["end_utc"].isoformat(),
                 "actual_started_at": context["now"].isoformat(),
@@ -1449,11 +1568,12 @@ class DetectorService:
                 "time_coordinates": time_coordinates,
                 "completeness_reason": window["completeness_reason"]}}
         current = self._lock(context)
+        current["replay_input"] = prepared
         outcome["data"]["actual_completed_at"] = current["now"].isoformat()
         self.repository.save_entity_transition(current, window, point, checkpoint,
             new_state.to_dict() if new_state else None, outcome, finding,
             complete_window=len(points) == 1)
-        self._commit_candidate()
+        self._commit_transition(current)
         self.transition_timings = {"read_seconds": model_started - started,
             "model_seconds": time.monotonic() - model_started}
         return {"state": "evaluated" if result is not None else "skipped", "reason": reason,

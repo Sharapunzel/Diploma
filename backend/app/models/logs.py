@@ -45,6 +45,9 @@ class ParsedLog(Base):
         ),
         Index("ix_parsed_logs_source_processed", "source_id", "backend_processed_at"),
         Index("ix_parsed_logs_source_identity", "source_identity"),
+        Index("ix_parsed_logs_history_uuid", "source_identity", "id",
+              postgresql_include=["event_time_utc", "backend_processed_at", "kafka_partition", "kafka_offset"]),
+        Index("ix_parsed_logs_archive_order", "source_identity", "created_at", "id"),
         Index("ix_parsed_logs_source_event_time", "source_id", "event_time_utc", "id",
             postgresql_where=text("event_time_reason IS NULL")),
         Index("ix_parsed_logs_connection_id", "connection_id"),
@@ -136,6 +139,8 @@ class ProcessedKafkaRecord(Base):
         CheckConstraint("backend_processed_at >= backend_received_at", name="processing_after_receipt"),
         Index("ix_processed_kafka_records_source_received", "source_id", "backend_received_at"),
         Index("ix_processed_kafka_records_source_topic_identity", "source_id", "kafka_topic_identity"),
+        Index("ix_history_processing_failures", "source_id", "backend_processed_at",
+              postgresql_where=text("result_status = 'failed'")),
         {"schema": "logs"},
     )
     id: Mapped[UUID] = mapped_column(

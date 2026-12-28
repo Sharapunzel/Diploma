@@ -100,12 +100,16 @@ class ModelRuntime:
                 raise DetectionError("model_process_failed")
             result = response["response"]
             expected = {"warmup": {"checkpoint"}, "advance": {"result", "checkpoint"},
-                        "score": {"result"}}.get(request["action"])
-            if expected is None or set(result) not in (expected, {"error"}, {"numeric_error", "coordinate"}):
+                        "recover": {"checkpoint"}, "load": {"accepted"}, "skip": {"accepted"},
+                        "confirm": {"accepted"}, "discard": {"accepted"}, "score": {"result"}}.get(request["action"])
+            miss = "expected" in request and "checkpoint" not in request and result == {"miss": True}
+            if expected is None or not miss and set(result) not in (
+                    expected, {"error"}, {"numeric_error", "coordinate"}):
                 raise DetectionError("model_process_failed")
             timings = response.get("timings")
             if (not isinstance(timings, dict) or not set(timings) <= {
-                    "init_seconds", "warmup_seconds", "restore_seconds", "process_seconds", "checkpoint_seconds"}
+                    "init_seconds", "warmup_seconds", "restore_seconds", "process_seconds", "checkpoint_seconds",
+                    "previous_prepare_seconds", "reuse"}
                     or any(type(v) not in (float, int) or not math.isfinite(v) or v < 0 for v in timings.values())):
                 raise DetectionError("model_process_failed")
             self.last_timings = {"pid": process.pid, "spawn_seconds": spawned - started,

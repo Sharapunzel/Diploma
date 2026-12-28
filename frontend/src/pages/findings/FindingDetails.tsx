@@ -7,7 +7,7 @@ import { useCallback, useMemo, useState } from "react";
 import { FindingsApi } from "../../app/api/findings";
 import { useStores } from "../../app/providers/StoresProvider";
 import { useRead } from "../../shared/hooks/useRead";
-import { Activity, PersonalComparison } from "./Investigation";
+import { Activity, FeatureWeight, PersonalComparison } from "./Investigation";
 import { ArrowRightOutlined } from "@ant-design/icons";
 import { Button, Modal, Spin, Table, Tag } from "antd";
 import { Link } from "react-router-dom";
@@ -307,9 +307,12 @@ function Details({ finding }: { finding: FindingCard }) {
       <h3>Объяснение аномалии</h3>
       <section className={styles.tile}>
         <h3>Вклад признаков</h3>
-        <p className={styles.description}>
-          Доля каждого признака в сумме вкладов RCF для этой находки.
-        </p>
+        {finding.features.length > 0 &&
+          finding.features.every((feature) => feature.attribution !== null) && (
+            <p className={styles.description}>
+              Доля каждого признака в сумме вкладов RCF для этой находки.
+            </p>
+          )}
         <Attribution features={finding.features} />
       </section>
 
@@ -391,7 +394,7 @@ function Details({ finding }: { finding: FindingCard }) {
                 title: "Вклад",
                 dataIndex: "attribution",
                 sorter: (a, b) => compareValues(a.attribution, b.attribution),
-                render: measurement,
+                render: (_, feature) => <FeatureWeight feature={feature} />,
               },
             ]}
           />

@@ -50,7 +50,7 @@ def _feature_attribution(value):
 
 def _top_contributions(keys, names, attributions):
     if (not isinstance(keys, list) or not isinstance(attributions, list)
-            or len(attributions) < len(keys)):
+            or len(attributions) != len(keys)):
         return []
     entries = []
     for index, (key, value) in enumerate(zip(keys, attributions)):
@@ -95,6 +95,8 @@ def _features(data):
     weights = _weights(data)
     for index, key in enumerate(data.get("feature_keys") or []):
         attribution = _at(weights, index)
+        reason = (_coordinate(data, "attribution_unavailable", key).get("reason")
+                  if attribution is None else None)
         reference = _coordinate(data, "expected_model_coordinates", key)
         yield FindingFeature(
             key=key,
@@ -104,6 +106,7 @@ def _features(data):
             expected_origin=reference.get("origin") if entity else data.get("expected_origin"),
             expected=_exact(reference.get("value") if entity else _at(data.get("expected"), index)),
             attribution=_feature_attribution(attribution),
+            attribution_reason=reason if reason == "rcf_small_negative_sum" else None,
         )
 
 

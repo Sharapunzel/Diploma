@@ -170,7 +170,8 @@ def test_snapshot_known_count_avoids_terminal_empty_fetch(context, monkeypatch, 
     pages = (count + 499) // 500
     assert cursor.requests == [500] * pages, "Known RR count must not require a terminal empty fetch"
     assert cursor.lengths == [min(500, count - offset) for offset in range(0, count, 500)]
-    assert len(probe.timeouts) == 4 + pages, "Keep every real-read checkpoint; omit only the empty-fetch checkpoint"
+    assert len(probe.timeouts) == 3 + pages, "Count, bounded grouping, manifest and every page"
+    assert sum("GROUP BY" in str(query) for query in probe.reads) == 1
     assert all(0 < timeout <= 10000 for timeout in probe.timeouts)
 
 
@@ -210,7 +211,8 @@ def test_snapshot_short_pages_continue_until_exact_known_count(context, monkeypa
     assert cursor.closed == 1
     assert cursor.requests == [500, 500, 500]
     assert cursor.lengths == [249, 249, 3]
-    assert len(probe.timeouts) == 7
+    assert len(probe.timeouts) == 6
+    assert sum("GROUP BY" in str(query) for query in probe.reads) == 1
 
 
 @pytest.mark.parametrize("stop_after", [0, 500], ids=["before-first", "after-500"])
@@ -238,8 +240,9 @@ def test_snapshot_preview_keeps_count_without_materializing_membership(context, 
     seed_members(context, 501)
     manifest, rows, probe = read_manifest(context, monkeypatch, preview=True)
     assert rows == 501 and manifest == []
-    assert probe.cursors == [] and len(probe.timeouts) == 3
-    assert len(probe.reads) == 3 and len(probe.cohorts) == 1 and probe.width > 64
+    assert probe.cursors == [] and len(probe.timeouts) == 2
+    assert len(probe.reads) == 2 and len(probe.cohorts) == 1 and probe.width > 64
+    assert "GROUP BY" in str(probe.reads[1]) and "OVER" in str(probe.reads[1])
 
 
 def assert_empty_values(result, quality, reason):

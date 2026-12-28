@@ -10,13 +10,59 @@ from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
 
-from .checkpoint import MAX_BYTES, validate_execution_checkpoint
+from .checkpoint import seal_checkpoint, validate_execution_checkpoint
 from .contracts import DetectionError, canonical, digest, validate_persisted_config
 from .numeric import Affine, variable_history
 from .runtime_identity import validate_runtime
 
 _lock = threading.Lock()
 _pid = None
+_codecs = threading.local()
+_ATTRIBUTION_COMPONENT_LIMIT = 1e-12
+
+
+def _finite(value, reason):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DetectionError(reason)
+    try:
+        value = float(value)
+    except OverflowError as error:
+        raise DetectionError(reason) from error
+    if not math.isfinite(value):
+        raise DetectionError(reason)
+    return value
+
+
+def _attribution(vector, keys):
+    high, low = getattr(vector, "high", None), getattr(vector, "low", None)
+    if high is None or low is None:
+        raise DetectionError("attribution_missing")
+    try:
+        if len(high) != len(keys) or len(low) != len(keys):
+            raise DetectionError("invalid_explanation")
+    except TypeError as error:
+        raise DetectionError("invalid_explanation") from error
+    weights, unavailable = [], []
+    for key, hi, lo in zip(keys, high, low, strict=True):
+        hi = _finite(hi, "invalid_explanation")
+        lo = _finite(lo, "invalid_explanation")
+        total = _finite(hi + lo, "invalid_explanation")
+        if total >= 0:
+            weights.append(total)
+            continue
+        # A small residual after cancelling large components is not admissible.
+        if abs(hi) > _ATTRIBUTION_COMPONENT_LIMIT or abs(lo) > _ATTRIBUTION_COMPONENT_LIMIT:
+            raise DetectionError("invalid_explanation")
+        weights.append(None)
+        unavailable.append({"key": key, "high": hi, "low": lo, "reason": "rcf_small_negative_sum"})
+    return weights, unavailable
+
+
+def _codec(jpype):
+    # Jackson's configured type metadata is scoped to the current thread.
+    if not hasattr(_codecs, "json"):
+        _codecs.json = jpype.JClass("com.fasterxml.jackson.databind.ObjectMapper")()
+    return _codecs.json
 
 
 def runtime():
@@ -62,12 +108,16 @@ class AwsModel:
         ml = self.affine.convert(exact_values, prior)
         descriptor = self.model.process(jpype.JArray(jpype.JDouble)(ml),
                                        jpype.JLong(self.model.getForest().getTotalUpdates()))
-        score, grade, confidence = (float(descriptor.getRCFScore()),
-            float(descriptor.getAnomalyGrade()), float(descriptor.getDataConfidence()))
-        if (not all(math.isfinite(x) for x in (score, grade, confidence)) or score < 0
-                or not 0 <= grade <= 1 or not 0 <= confidence <= 1):
+        return self._result(descriptor, exact_values, ml)
+
+    def _result(self, descriptor, exact_values, ml):
+        """Validate the entire AWS response before updating explanation history."""
+        score, grade, confidence = (_finite(v, "invalid_model_output") for v in (
+            descriptor.getRCFScore(), descriptor.getAnomalyGrade(), descriptor.getDataConfidence()))
+        if score < 0 or not 0 <= grade <= 1 or not 0 <= confidence <= 1:
             raise DetectionError("invalid_model_output")
         expected, attribution, origin = None, None, None
+        unavailable = []
         if grade > 0:
             aws_expected = descriptor.getExpectedValuesList()
             if (aws_expected is not None and len(aws_expected) and aws_expected[0] is not None
@@ -85,26 +135,24 @@ class AwsModel:
                 expected = [str(statistics.median([Decimal(row["exact"][i])
                     for row in self.history])) for i in range(len(self.keys))]
                 origin = "preceding_median"
-            vector = descriptor.getAttribution()
-            if vector is None or len(vector.high) != len(self.keys):
-                raise DetectionError("attribution_missing")
-            attribution = [float(vector.high[i] + vector.low[i]) for i in range(len(self.keys))]
-            if (not all(math.isfinite(x) and x >= 0 for x in attribution)
-                    or not all(Decimal(x).is_finite() for x in expected)):
+            if not all(Decimal(x).is_finite() for x in expected):
                 raise DetectionError("invalid_explanation")
+            attribution, unavailable = _attribution(descriptor.getAttribution(), self.keys)
         self.history = [*self.history, {"exact": [str(x) for x in exact_values], "ml": list(ml)}][
             -self.config.sample_size:]
         return {"score": score, "grade": grade, "confidence": confidence,
                 "ml_input": list(ml), "expected": expected, "expected_origin": origin,
                 "attribution": attribution, "attribution_origin": "aws_rcf",
-                "explanation_version": 1}
+                "explanation_version": 1,
+                **({"attribution_unavailable": unavailable} if unavailable else {})}
 
-    def checkpoint(self, boundary):
+    def checkpoint(self, boundary, *, continue_in_memory=False):
         import jpype
 
         mapper = jpype.JClass(
             "com.amazon.randomcutforest.parkservices.state.ThresholdedRandomCutForestMapper")()
-        codec = jpype.JClass("com.fasterxml.jackson.databind.ObjectMapper")()
+        codec = _codec(jpype)
+        state = mapper.toState(self.model)
         body = {"runtime": self.identity, "config": asdict(self.config),
             "settings": self.config.settings, "keys": self.keys,
             "rule_hash": self.rule_hash, "affine": {
@@ -112,11 +160,36 @@ class AwsModel:
                 "center": [str(x) for x in self.affine.center],
                 "scale": [str(x) for x in self.affine.scale]}, "history": self.history,
             "updates": int(self.model.getForest().getTotalUpdates()), "boundary": boundary,
-            "mapper": json.loads(str(codec.writeValueAsString(mapper.toState(self.model))))}
-        result = {"body": body, "sha256": digest(body)}
-        if len(canonical(result).encode()) > MAX_BYTES:
-            raise DetectionError("resource_budget:checkpoint_bytes")
-        return result
+            "mapper": json.loads(str(codec.writeValueAsString(state)))}
+        if continue_in_memory:
+            self.normalize(mapper, state)
+        return seal_checkpoint(body)
+
+    def reusable_state(self):
+        """Freeze this result before it can be proposed for persistence."""
+        import jpype
+
+        mapper = jpype.JClass(
+            "com.amazon.randomcutforest.parkservices.state.ThresholdedRandomCutForestMapper")()
+        state = mapper.toState(self.model)
+        if state.getForestState().getTotalUpdates() != self.model.getForest().getTotalUpdates():
+            raise DetectionError("checkpoint_updates")
+        return mapper, state
+
+    def normalize(self, mapper=None, state=None):
+        """Retain the exact AWS restore semantics, including point-store ordering.
+
+        A continuously mutated Java forest can diverge from the saved one.
+        Keep the mapper boundary even for a resident model, without JSON or RPC.
+        """
+        import jpype
+
+        if mapper is None:
+            mapper, state = self.reusable_state()
+        updates = self.model.getForest().getTotalUpdates()
+        self.model = mapper.toModel(state, jpype.JLong(self.config.seed))
+        if self.model.getForest().getTotalUpdates() != updates:
+            raise DetectionError("checkpoint_updates")
 
 
 class AwsModelFactory:
@@ -164,7 +237,7 @@ class AwsModelFactory:
                 raise DetectionError("checkpoint_runtime_mismatch")
             state_cls = jpype.JClass(
                 "com.amazon.randomcutforest.parkservices.state.ThresholdedRandomCutForestState")
-            codec = jpype.JClass("com.fasterxml.jackson.databind.ObjectMapper")()
+            codec = _codec(jpype)
             mapper = jpype.JClass(
                 "com.amazon.randomcutforest.parkservices.state.ThresholdedRandomCutForestMapper")()
             model = mapper.toModel(codec.readValue(canonical(body["mapper"]), state_cls.class_),

@@ -420,6 +420,54 @@ it("describes filter fields with keyboard help and keeps their values editable a
   ).toBeTruthy();
 });
 
+it.each(["general", "entity"] as const)(
+  "keeps absolute values and identifies one unavailable %s coordinate",
+  async (kind) => {
+    const features = fixture.features.map((feature, i) => ({
+      ...feature,
+      key: kind === "entity" ? "entity:current:" + feature.key : feature.key,
+      ...(i === 1
+        ? {
+            attribution: null,
+            attribution_reason: "rcf_small_negative_sum" as const,
+          }
+        : {}),
+    }));
+    await act(async () => {
+      setup(
+        {
+          ...fixture,
+          kind,
+          features,
+          ...(kind === "entity"
+            ? {
+                entity_field: "user.name",
+                entity_value_json: '"demo"',
+                original_features: fixture.features,
+              }
+            : {}),
+        },
+        false,
+      );
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: fixture.detector_name! }),
+    );
+    const dialog = within(await screen.findByRole("dialog"));
+    const note = await dialog.findByText(
+      /RCF вернула малую отрицательную сумму/,
+    );
+    expect(note.closest("tr")?.textContent).toContain("Второй");
+    const table = within(note.closest("table")!);
+    expect(table.getByText("3")).toBeTruthy();
+    expect(table.getAllByText("0").length).toBeGreaterThan(0);
+    expect(
+      dialog.queryByRole("list", { name: "Доли вкладов признаков" }),
+    ).toBeNull();
+    expect(dialog.queryByText("Все вклады признаков")).toBeNull();
+  },
+);
+
 it.each([
   [null, "В снимке нет полного набора вкладов RCF."],
   [0, "Все сохранённые вклады равны нулю."],
@@ -450,6 +498,9 @@ it.each([
       name: "Подробности находки",
     });
     expect(await within(dialog).findByText(label)).toBeTruthy();
+    expect(
+      within(dialog).queryByText(/RCF вернула малую отрицательную сумму/),
+    ).toBeNull();
     expect(
       within(dialog).queryByRole("list", { name: "Доли вкладов признаков" }),
     ).toBeNull();

@@ -109,7 +109,13 @@ class ArchiveFileStore:
         for day_directory in source_directory.iterdir():
             if day_directory.is_symlink() or not day_directory.is_dir():
                 raise ArchiveFileError("archive_path_invalid")
+            prefix = f"{source_identity}/{day_directory.name}/"
             for candidate in day_directory.iterdir():
+                # A catalogued final file is never a cleanup target. Avoid
+                # stat and UUID parsing for it, without trusting the name of
+                # any file we might open or remove.
+                if candidate.name.endswith(".eca") and prefix + candidate.name in known_paths:
+                    continue
                 if candidate.is_symlink() or candidate.suffix not in {".tmp", ".eca"}:
                     continue
                 try:

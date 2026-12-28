@@ -2,9 +2,9 @@ import hashlib
 from collections.abc import Sequence
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, text, tuple_, update
-from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import Session
+from sqlalchemy import bindparam, func, select, text, true, update
+from sqlalchemy.dialects.postgresql import ARRAY, insert
+from sqlalchemy.orm import Session, aliased
 
 from ...models import (
     AgentDelivery,
@@ -64,6 +64,44 @@ _CLAIM_DELIVERIES = insert(AgentDelivery.__table__).on_conflict_do_nothing().ret
 )
 
 
+def _delivery_history_query():
+    # Pair each complete key with at most one receipt. A tuple IN can scan all
+    # deliveries of a new source when PostgreSQL only knows the older sources.
+    keys = func.unnest(
+        bindparam("agents", type_=ARRAY(AgentDelivery.agent_id.type)),
+        bindparam("sources", type_=ARRAY(AgentDelivery.source_id.type)),
+        bindparam("deliveries", type_=ARRAY(AgentDelivery.delivery_id.type)),
+    ).table_valued("agent", "source", "delivery").render_derived()
+    receipt = aliased(AgentDelivery, select(
+        AgentDelivery.agent_id, AgentDelivery.source_id, AgentDelivery.delivery_id,
+        AgentDelivery.processed_record_id, AgentDelivery.result_status,
+    ).where(
+        AgentDelivery.agent_id == keys.c.agent,
+        AgentDelivery.source_id == keys.c.source,
+        AgentDelivery.delivery_id == keys.c.delivery,
+    ).correlate(keys).limit(1).lateral())
+    return select(
+        receipt.agent_id, receipt.source_id, receipt.delivery_id,
+        receipt.processed_record_id, receipt.result_status,
+    ).select_from(keys).join(receipt, true())
+
+
+_DELIVERY_HISTORY = _delivery_history_query()
+
+# These keys are already known before the position claim takes the source
+# version lock. Only warm the three indexes used later in this transaction.
+# The result is deliberately ignored: the INSERTs still decide every claim.
+_PREFETCH_KEYS = text("""
+    SELECT
+        (SELECT count(*) FROM logs.agent_deliveries
+         WHERE processed_record_id = ANY(CAST(:deliveries AS uuid[]))),
+        (SELECT count(*) FROM logs.parsed_logs
+         WHERE processed_record_id = ANY(CAST(:events AS uuid[]))),
+        (SELECT count(*) FROM logs.parsed_logs
+         WHERE deduplication_key = ANY(CAST(:keys AS text[])))
+""")
+
+
 class SqlAlchemyProcessingRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
@@ -81,11 +119,10 @@ class SqlAlchemyProcessingRepository:
         )
         history = BatchHistory(set(offsets), dict.fromkeys(deliveries))
         if deliveries:
-            keys = (AgentDelivery.agent_id, AgentDelivery.source_id, AgentDelivery.delivery_id)
-            rows = self.session.execute(
-                select(*keys, AgentDelivery.processed_record_id, AgentDelivery.result_status)
-                .where(tuple_(*keys).in_(deliveries))
-            )
+            agents, sources, ids = zip(*deliveries, strict=True)
+            rows = self.session.execute(_DELIVERY_HISTORY, {
+                "agents": list(agents), "sources": list(sources), "deliveries": list(ids),
+            })
             for agent, source, delivery, record, status in rows:
                 history.deliveries[agent, source, delivery] = (record, status)
         return history
@@ -213,6 +250,12 @@ class SqlAlchemyProcessingRepository:
         """Claim each position first, then its optional delivery, in the caller's transaction."""
         if self.session.autoflush:
             self.session.flush()
+        if len(items) > 1:
+            self.session.execute(_PREFETCH_KEYS, {
+                "deliveries": [item.record.id for item in items if item.delivery is not None],
+                "events": [item.record.id for item in items if isinstance(item.result, ParsedLog)],
+                "keys": [item.result.deduplication_key for item in items if isinstance(item.result, ParsedLog)],
+            }).one()
         stored = set(self.session.scalars(
             _CLAIM_POSITIONS, [self._position_values(item.record) for item in items],
         ))

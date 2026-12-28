@@ -14,6 +14,15 @@ from confluent_kafka import KafkaError, KafkaException
 from scripts import agent_test_profiles as profiles
 
 
+def test_profile_avoids_kafka_listeners_and_repeated_ports(monkeypatch):
+    proposed = iter((9092, 9093, 9094, 9094, 9095, 9096, 9097))
+    monkeypatch.setattr(profiles, "free_port", lambda: next(proposed))
+    assert profiles._profile_ports() == [9094, 9095, 9096, 9097]
+    monkeypatch.setattr(profiles, "free_port", lambda: 9093)
+    with pytest.raises(RuntimeError, match="distinct test ports"):
+        profiles._profile_ports()
+
+
 def test_volume_inventory_survives_down_and_cleans_only_proven_mounts(tmp_path, monkeypatch):
     project = "diploma_t21_volume_test"
     current = "first"

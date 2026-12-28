@@ -47,14 +47,22 @@ class FixedModels:
         self.trained_rows = []
         self.restores = 0
 
-    def warmup(self, _config, _keys, _rule_hash, rows):
+    def warmup(self, config, keys, rule_hash, rows):
+        from checkpoint_fixtures import checkpoint_body
+
+        from app.detection.checkpoint import seal_checkpoint
+        from app.detection.contracts import validate_persisted_config
         from app.detection.numeric import Affine
 
         self.trained_rows = [list(row) for row in rows]
         affine = Affine.fit([[Decimal(value) for value in row] for row in rows])
-        return {"body": {"affine": {"algorithm": "min_range_decimal_float32_v1",
+        body = checkpoint_body({"config": config, "feature_keys": keys, "rule_hash": rule_hash},
+                               validate_persisted_config(config))
+        body["affine"] = {"algorithm": "min_range_decimal_float32_v1",
             "center": [str(value) for value in affine.center],
-            "scale": [str(value) for value in affine.scale]}}}
+            "scale": [str(value) for value in affine.scale]}
+        body["history"] = [{"exact": body["affine"]["center"], "ml": [0.] * len(keys)}]
+        return seal_checkpoint(body)
 
     def restore(self, _checkpoint, _config, _keys, _rule_hash):
         self.restores += 1

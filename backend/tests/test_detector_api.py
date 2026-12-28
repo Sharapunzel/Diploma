@@ -142,6 +142,11 @@ def test_create_without_start_requires_explicit_aggregate_start(database, catalo
 
 @pytest.mark.parametrize(("index", "delay"), [(1, 0), (2, 300)])
 def test_queue_agrees_at_exact_history_and_online_deadlines(database, catalog, index, delay):
+    from checkpoint_fixtures import checkpoint_body
+
+    from app.detection.checkpoint import seal_checkpoint
+    from app.detection.contracts import validate_persisted_config
+
     aggregate = _create_aggregate(database, duration=300, online=2, elapsed=660)
     lock = DetectorSessionLock(os.environ["TEST_DATABASE_URL"])
     try:
@@ -157,6 +162,10 @@ def test_queue_agrees_at_exact_history_and_online_deadlines(database, catalog, i
             detector.state, detector.execution_state = "ready", "running"
             detector.revision += 1
             detector.evaluation_start_index = index
+            detector.checkpoint = seal_checkpoint(checkpoint_body({
+                "config": detector.config, "feature_keys": detector.feature_keys,
+                "rule_hash": detector.rule_hash}, validate_persisted_config(detector.config)))
+            api.repository._initialize_replay(detector)
             session.commit()
             for name in ("read_context", "public_context", "worker_context", "lock_context"):
                 read = getattr(api.repository, name)
@@ -186,7 +195,9 @@ def test_queue_agrees_at_exact_history_and_online_deadlines(database, catalog, i
                 diag = api.state(identity)["diagnostics"]
                 assert card.next_close_not_before_at == diag["next_close_not_before_at"] == deadline
                 assert card.backlog == summary.backlog == diag["backlog"] == expected
-                assert api.worker_state(identity)["diagnostics"]["backlog"] == expected
+                dispatch = api.worker_state(identity)["diagnostics"]
+                assert dispatch["backlog"] == expected
+                assert dispatch["waiting_for_point"] == (index >= schedule.online_start_index)
                 assert card.lag_seconds == summary.lag_seconds == diag["lag_seconds"] == max(0, delta)
                 assert (card.reason.code == "waiting_close_deadline") == (delta < 0)
                 assert_recovery(expected)
@@ -203,7 +214,9 @@ def test_queue_agrees_at_exact_history_and_online_deadlines(database, catalog, i
                 card = api.public_card(identity)
                 diag = api.state(identity)["diagnostics"]
                 assert card.next_close_not_before_at == diag["next_close_not_before_at"] == saved
-                assert card.backlog == diag["backlog"] == api.worker_state(identity)["diagnostics"]["backlog"] == expected
+                dispatch = api.worker_state(identity)["diagnostics"]
+                assert card.backlog == diag["backlog"] == dispatch["backlog"] == expected
+                assert not dispatch["waiting_for_point"]
                 assert_recovery(expected)
     finally:
         lock.close()

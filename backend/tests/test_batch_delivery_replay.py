@@ -63,6 +63,7 @@ def test_batch_looks_up_positions_and_delivery_ids_once(
     with processing_database.session_factory() as session:
         lookups = []
         inserts = []
+        prefetches = []
 
         @event.listens_for(session, "do_orm_execute")
         def count_lookups(state):
@@ -72,6 +73,9 @@ def test_batch_looks_up_positions_and_delivery_ids_once(
                     lookups.append(model)
 
         def count_inserts(connection, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith("SELECT") and "deduplication_key = ANY" in statement:
+                assert not inserts
+                prefetches.append(context.compiled_parameters[0])
             if statement.lstrip().upper().startswith("INSERT "):
                 # One DBAPI executemany callback can hide N single-row writes.
                 # Require the actual multi-VALUES path for every table.
@@ -83,6 +87,7 @@ def test_batch_looks_up_positions_and_delivery_ids_once(
         for replay in (False, True):
             lookups.clear()
             inserts.clear()
+            prefetches.clear()
             event.listen(session.connection(), "before_cursor_execute", count_inserts)
             results = service.process_batch(source, batch)
             assert [r.outcome for r in results] == [
@@ -91,15 +96,21 @@ def test_batch_looks_up_positions_and_delivery_ids_once(
             ]
             assert lookups == [ProcessedKafkaRecord, AgentDelivery]
             assert guard.checks == count
+            assert len(prefetches) == (0 if replay else 1)
+            if not replay:
+                warmed = prefetches[0]
             assert inserts == ([] if replay else [
                 (table, size, ExecuteStyle.INSERTMANYVALUES) for table, size in expected_writes
             ])
         rows = {r.kafka_offset: r.id for r in session.scalars(select(ProcessedKafkaRecord))}
         assert set(rows) == set(range(64))
+        assert warmed["deliveries"] == [rows[i] for i in range(64)]
+        assert warmed["events"] == [rows[i] for i in range(64) if i not in errors]
         assert {r.delivery_id: r.processed_record_id for r in session.scalars(select(AgentDelivery))} == {
             item.delivery.delivery_id: rows[index] for index, item in enumerate(batch)
         }
         events = session.scalars(select(ParsedLog)).all()
+        assert sorted(warmed["keys"]) == sorted(e.deduplication_key for e in events)
         assert {e.processed_record_id: e.raw for e in events} == {
             record: f"ok {offset}" for offset, record in rows.items() if offset not in errors
         }
@@ -111,6 +122,29 @@ def test_batch_looks_up_positions_and_delivery_ids_once(
                 for r in session.scalars(select(ProcessingError))} == {
             rows[offset]: (b"\xff", None, [{"code": "invalid_utf8"}]) for offset in errors
         }
+
+
+def test_history_pairs_agent_source_and_delivery(processing_database, clean_processing_data):
+    a, b, shared, other = (uuid4() for _ in range(4))
+    first, source, _ = _context(processing_database)
+    second, another, _ = _context(processing_database)
+    with processing_database.session_factory() as session:
+        service = _service(session)
+        for connection, origin, agent, log in (
+            (first, source, a, "ok one"), (second, another, b, "bad"),
+        ):
+            service.process_batch(origin, (ProcessingInput(
+                _coordinates(connection), _payload(log), RECEIVED_AT,
+                delivery=AgentDeliveryIdentity(agent, origin, shared),
+            ),))
+        repo = SqlAlchemyProcessingRepository(session)
+        present = {(a, source, shared), (b, another, shared)}
+        missing = {(b, source, shared), (a, another, shared), (a, source, other)}
+        history = repo.find_batch_history(_coordinates(first), 1, present | missing)
+        expected = {key: repo.find_delivery(AgentDeliveryIdentity(*key)) for key in present}
+        assert {row[1] for row in expected.values()} == {"complete", "failed"}
+        assert history.deliveries == expected | dict.fromkeys(missing)
+        assert repo.find_batch_history(_coordinates(first), 1, missing).deliveries == dict.fromkeys(missing)
 
 
 def test_fresh_batches_race_for_both_position_and_delivery(processing_database, clean_processing_data):

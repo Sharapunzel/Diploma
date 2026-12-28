@@ -128,6 +128,7 @@ class FindingFeature(BaseModel):
     actual: str | None
     expected: str | None
     attribution: float | None
+    attribution_reason: Literal["rcf_small_negative_sum"] | None = None
 
 
 class FindingEventRange(BaseModel):

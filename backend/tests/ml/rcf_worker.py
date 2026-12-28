@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+
 from app import detector_health
 
 
@@ -242,11 +243,11 @@ def test_coordinator_releases_runtime_before_waiting_for_pending_job(tmp_path, r
             return False
         worker.owner = object()
         return True
-    worker = DetectorWorker(Session, lambda *_: SimpleNamespace(candidates=lambda *_: [uuid4()]),
+    worker = DetectorWorker(Session, lambda *_: SimpleNamespace(dispatch=lambda *_: [{"detector": {"id": uuid4()}}]),
         None, stop, SimpleNamespace(ping=owner_alive.is_set, close=lambda: None),
         tmp_path / "heartbeat.json", release_runtime=released.set)
     worker._acquire = acquire
-    def step(_):
+    def step(_, selection):
         entered.set()
         assert released.wait(3), "runtime must be cancelled before executor shutdown waits"
         assert worker.cancel.is_set()
@@ -278,7 +279,7 @@ def test_failed_future_is_discarded_before_reconnect(tmp_path, failure):
     class Session:
         def __enter__(self): return self
         def __exit__(self, *_): pass
-    service = SimpleNamespace(candidates=lambda *_: [uuid4()])
+    service = SimpleNamespace(dispatch=lambda *_: [{"detector": {"id": uuid4()}}])
     leadership = SimpleNamespace(ping=lambda: True, close=lambda: None)
     worker = DetectorWorker(Session, lambda *_: service, None, stop, leadership, tmp_path / "heartbeat.json")
     attempts = []
@@ -287,7 +288,7 @@ def test_failed_future_is_discarded_before_reconnect(tmp_path, failure):
         acquisitions.append(1)
         worker.owner = object()
         return True
-    def step(_):
+    def step(_, selection):
         attempts.append(1)
         if len(attempts) == 1:
             if failure == "exception":
@@ -308,13 +309,14 @@ def test_failed_future_is_discarded_before_reconnect(tmp_path, failure):
 
 
 @pytest.mark.parametrize("outcome", ["evaluated", "waiting"])
-def test_three_detectors_dispatch_on_completion_and_wrap_without_idle(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize("count", [3, 4, 9])
+def test_three_detectors_dispatch_on_completion_and_wrap_without_idle(tmp_path, monkeypatch, outcome, count):
     """Controlled completions expose scheduler delay without wall-clock flakes."""
     from concurrent.futures import Future
 
     from app.services.implementations import detector_worker as module
 
-    identities = sorted([uuid4() for _ in range(3)])
+    identities = sorted([uuid4() for _ in range(count)])
     clock, calls, queued = [0.0], [], []
 
     class Executor:
@@ -322,16 +324,16 @@ def test_three_detectors_dispatch_on_completion_and_wrap_without_idle(tmp_path, 
             assert kwargs["max_workers"] == 1
         def __enter__(self): return self
         def __exit__(self, *_): pass
-        def submit(self, fn, identity):
+        def submit(self, fn, identity, selection):
             assert not queued  # one candidate at a time, including wraparound
             future = Future()
-            queued.append((future, fn, identity))
+            queued.append((future, fn, identity, selection))
             return future
 
     def complete():
         if queued:
-            future, fn, identity = queued.pop()
-            future.set_result(fn(identity))
+            future, fn, identity, selection = queued.pop()
+            future.set_result(fn(identity, selection))
 
     class Stop:
         stopped = False
@@ -351,14 +353,21 @@ def test_three_detectors_dispatch_on_completion_and_wrap_without_idle(tmp_path, 
         def __exit__(self, *_): pass
 
     stop = Stop()
-    service = SimpleNamespace(candidates=lambda after, limit: [i for i in identities if after is None or i > after][:limit])
+    selections = []
+    def dispatch(after, limit):
+        selections.append(after)
+        return [{"detector": {"id": i, "execution_state": "running"}}
+                for i in identities if after is None or i > after][:limit]
+
+    service = SimpleNamespace(dispatch=dispatch)
     worker = module.DetectorWorker(Session, lambda *_: service, None, stop,
         SimpleNamespace(ping=lambda: True, close=lambda: None), tmp_path / "heartbeat.json")
     worker.owner = object()
 
-    def step(identity):
+    def step(identity, selection):
+        assert identity == selection["detector"]["id"]
         calls.append((identity, clock[0]))
-        if len(calls) == 6:
+        if len(calls) == 2 * count:
             stop.set()
         return {"state": outcome}
 
@@ -367,8 +376,10 @@ def test_three_detectors_dispatch_on_completion_and_wrap_without_idle(tmp_path, 
     monkeypatch.setattr(module, "wait", completion_wait)
     worker.run()
     assert [i for i, _ in calls] == identities * 2
+    pages = [None, *identities[3::4]]
+    assert selections == pages + (pages[:-1] if count % 4 == 0 else pages)
     if outcome == "evaluated":
-        assert calls[-1][1] <= .061  # no poll/wrap delay while making progress
+        assert calls[-1][1] <= 2 * count * .01 + .001  # no extra wait while progressing
     else:
-        assert .25 <= calls[-1][1] <= .4  # bounded idle backoff, never a busy loop
+        assert .25 <= calls[-1][1] <= .25 + 2 * count * .01 + .001
     assert not queued

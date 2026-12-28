@@ -18,6 +18,37 @@ PATH = "/api/v1/findings"
 PASSWORD = "findings-test-password"
 
 
+def test_partial_explanation_after_clear(legacy_database):
+    from findings_attribution import clear_points, examples, verify_api
+
+    _, url, migrate = legacy_database
+    migrate("upgrade", "head")
+    db = Database(url)
+    try:
+        with db.session_factory.begin() as session:
+            actor = uuid4()
+            session.add(User(id=actor, username="admin", display_name="admin", role_id=ADMIN,
+                             password_hash=hash_password(PASSWORD)))
+            fixture = seed_findings(session, actor, browser=True, allow_points=True)
+            cases = examples(session, actor, fixture)
+        settings = Settings(environment="test", database_url=url)
+        with TestClient(create_app(settings, database=db)) as client:
+            response = client.post("/api/v1/auth/local/login",
+                                   json={"username": "admin", "password": PASSWORD})
+            assert response.status_code == 200
+
+            def get(path):
+                result = client.get("/api/v1" + path)
+                assert result.status_code == 200, result.text
+                return result.json()
+
+            before = verify_api(get, cases)
+            clear_points(db, cases)
+            assert verify_api(get, cases) == before
+    finally:
+        db.dispose()
+
+
 def test_findings_permission_migration(legacy_database):
     engine, _, migrate = legacy_database
     migrate("upgrade", "0024_aggregate_execution_budget")

@@ -143,6 +143,20 @@ function Clock({ finding: f }: { finding: FindingCard }) {
   );
 }
 
+export function FeatureWeight({ feature }: { feature: FindingFeature }) {
+  if (
+    feature.attribution === null &&
+    feature.attribution_reason === "rcf_small_negative_sum"
+  )
+    return (
+      <span className={styles.missingWeight}>
+        Вклад недоступен
+        <small>RCF вернула малую отрицательную сумму компонентов.</small>
+      </span>
+    );
+  return <>{measurement(feature.attribution)}</>;
+}
+
 export function PersonalComparison({ finding }: { finding: FindingCard }) {
   const norms = [finding.initial_norm, finding.current_norm_before];
   const titles = ["Ожидаемое по начальной норме", "Ожидаемое по текущей норме"];
@@ -165,6 +179,8 @@ export function PersonalComparison({ finding }: { finding: FindingCard }) {
             compareValues(input(a)?.[field], input(b)?.[field]),
           render: (_: unknown, row: FindingFeature) => {
             const value = input(row);
+            if (field === "attribution" && value)
+              return <FeatureWeight feature={value} />;
             if (value?.[field] == null)
               return field === "expected"
                 ? "Ориентир не сохранён"
@@ -268,7 +284,12 @@ export function PersonalComparison({ finding }: { finding: FindingCard }) {
             .map((f) => (
               <p key={f.key}>
                 {f.name} · факт {measurement(f.actual)} · ожидаемое{" "}
-                {measurement(f.expected)} · вклад {measurement(f.attribution)}
+                {measurement(f.expected)} ·{" "}
+                {f.attribution === null ? (
+                  <FeatureWeight feature={f} />
+                ) : (
+                  <>вклад {measurement(f.attribution)}</>
+                )}
               </p>
             ))}
         </>

@@ -12,6 +12,7 @@ from uuid import uuid4
 from ...detection.contracts import DetectionError, StaleCandidate
 
 LOGGER = logging.getLogger(__name__)
+DISPATCH_PAGE = 4
 
 
 class DetectorWorker:
@@ -75,11 +76,11 @@ class DetectorWorker:
             after = ids[-1]
         return True
 
-    def _step(self, identity):
+    def _step(self, identity, selection=None):
         started = time.monotonic()
         observation = {"detector_id": str(identity), "started_at": time.time()}
         try:
-            result = self._execute_step(identity, observation)
+            result = self._execute_step(identity, observation, selection)
             observation["result"] = result.get("state")
             return result
         finally:
@@ -89,7 +90,7 @@ class DetectorWorker:
                 if observation.get("execution_state") in {"requested", "starting"}:
                     self.startup_steps.append(observation)
 
-    def _execute_step(self, identity, observation):
+    def _execute_step(self, identity, observation, selection):
         if self.stop.is_set():
             return {"state": "cancelled"}
         with self.sessions() as session:
@@ -97,8 +98,8 @@ class DetectorWorker:
             expected = None
             try:
                 reading = time.monotonic()
-                context = service.worker_state(identity)
-                observation["state_seconds"] = time.monotonic() - reading
+                context = selection if selection is not None else service.worker_state(identity)
+                observation["state_seconds"] = context.get("selection_seconds", time.monotonic() - reading)
                 expected = context
                 detector = context["detector"]
                 observation.update(execution_state=detector["execution_state"],
@@ -121,6 +122,8 @@ class DetectorWorker:
                     self._phase("preparing", 35)
                     return service.prepare_warmup(identity)
                 if detector["execution_state"] == "running":
+                    if context["diagnostics"].get("waiting_for_point"):
+                        return {"state": "waiting", "reason": "working_point_pending"}
                     self._phase("evaluating", 125)
                     result = service.advance_one(identity)
                     timings = getattr(service, "transition_timings", None)
@@ -153,14 +156,24 @@ class DetectorWorker:
     def run(self):
         pending = None
         cycle_progress = False
+        next_report = 0.0
+        choices = deque()
+        page_end, expires = False, 0.0
         try:
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="detector") as executor:
                 while not self.stop.is_set():
                     try:
-                        self._heartbeat()
+                        # The coordinator can make several turns during one
+                        # heartbeat period. Keep each step in the ring, but
+                        # write it once per poll period, even during long RPCs.
+                        now = time.monotonic()
+                        if now >= next_report:
+                            self._heartbeat()
+                            next_report = now + .2
                         if self.owner is not None and not self.leadership.ping():
                             self._cancel()
                             self.owner = None
+                            next_report = 0.0
                         if pending is not None:
                             if not pending.done():
                                 # Completion wakes dispatch immediately; the
@@ -182,10 +195,14 @@ class DetectorWorker:
                                 self._cancel()
                                 self.leadership.close()
                                 self.owner = None
+                                next_report = 0.0
                                 self._phase("backoff")
                                 self.stop.wait(1)
                         if self.owner is None:
                             cycle_progress = False
+                            choices.clear()
+                            page_end = False
+                            next_report = 0.0
                             self._phase("electing", 10)
                             if not self._acquire():
                                 self.stop.wait(.5)
@@ -193,9 +210,15 @@ class DetectorWorker:
                         if self.stop.is_set():
                             break
                         self._phase("discovery", 35)
-                        with self.sessions() as session:
-                            ids = self._service(session).candidates(self.after, 1)
-                            if not ids and self.after is not None:
+                        # Reuse only short-lived hints for the current sweep.
+                        # Every step still reads its own snapshot and owner,
+                        # and locks and verifies its candidate before writing.
+                        if choices and (time.monotonic() >= expires
+                                or choices[0]["detector"]["execution_state"] != "running"):
+                            choices.clear()
+                            page_end = False
+                        if not choices:
+                            if page_end:
                                 self.after = None
                                 if not cycle_progress:
                                     # All detectors waited: back off once per
@@ -203,20 +226,23 @@ class DetectorWorker:
                                     self._phase("waiting")
                                     self.stop.wait(.25)
                                 cycle_progress = False
-                                ids = self._service(session).candidates(None, 1)
+                            with self.sessions() as session:
+                                service = self._service(session)
+                                choices.extend(service.dispatch(self.after, DISPATCH_PAGE))
+                            page_end = len(choices) < DISPATCH_PAGE
+                            expires = time.monotonic() + .2
                         if self.stop.is_set():
                             break
-                        if not ids:
-                            self.after = None
-                            self._phase("waiting")
-                            self.stop.wait(.25)
+                        if not choices:
                             continue
-                        self.after = ids[0]
+                        selection = choices.popleft()
+                        self.after = selection["detector"]["id"]
                         self._phase("dispatching", 35)
-                        pending = executor.submit(self._step, ids[0])
+                        pending = executor.submit(self._step, self.after, selection)
                     except Exception:  # noqa: BLE001 - reconnect only from confirmed DB facts
                         LOGGER.warning("detector_coordinator_temporary_unavailable")
                         self._cancel()
+                        next_report = 0.0
                         self.leadership.close()
                         self.owner = None
                         self._phase("backoff")

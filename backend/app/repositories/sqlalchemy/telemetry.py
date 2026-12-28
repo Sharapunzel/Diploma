@@ -12,6 +12,7 @@ from sqlalchemy import (
     column,
     delete,
     func,
+    literal,
     select,
     true,
     tuple_,
@@ -52,6 +53,23 @@ def increment_storage_tally(session: Session, source_identity: UUID, **changes) 
                    if not isinstance(value, int)})
     session.execute(update(SourceStorageTally).where(
         SourceStorageTally.source_id == source_identity).values(**values))
+
+
+def _processed_interval(connection_id, topic_identity, partition, start, end):
+    # Keep ownership checks outside the generation range scan. For a newly
+    # enrolled source stale statistics can otherwise favor reading its whole
+    # history for every partition. OFFSET 0 prevents subquery flattening.
+    r = ProcessedKafkaRecord
+    return select(r.id, r.source_id, r.result_status, r.normalizer_id, r.duplicate_of_id,
+                  r.backend_processed_at).where(
+        r.connection_identity == connection_id, r.kafka_topic_identity == topic_identity,
+        r.kafka_partition == partition, r.kafka_offset >= start, r.kafka_offset < end,
+    ).offset(0).subquery()
+
+
+def _delivery_source(source_id):
+    # Avoid a one-row source estimate before the first ANALYZE of new files.
+    return AgentDelivery.source_id == select(literal(source_id).cast(AgentDelivery.source_id.type)).scalar_subquery()
 
 
 class SqlAlchemyTelemetryRepository:
@@ -142,40 +160,25 @@ class SqlAlchemyTelemetryRepository:
 
     def outcomes(self, source_id: UUID, connection_id: UUID, topic_identity: str,
                  partition: int, start: int, end: int):
-        processed_minute = func.date_trunc("minute", ProcessedKafkaRecord.backend_processed_at)
+        r = _processed_interval(connection_id, topic_identity, partition, start, end).c
+        processed_minute = func.date_trunc("minute", r.backend_processed_at)
         return self.session.execute(select(
-            ProcessedKafkaRecord.result_status,
-            ProcessedKafkaRecord.normalizer_id,
-            ProcessedKafkaRecord.duplicate_of_id.is_not(None).label("duplicate"),
-            func.count(), func.max(ProcessedKafkaRecord.backend_processed_at),
-        ).where(
-            ProcessedKafkaRecord.connection_identity == connection_id,
-            ProcessedKafkaRecord.source_id == source_id,
-            ProcessedKafkaRecord.kafka_topic_identity == topic_identity,
-            ProcessedKafkaRecord.kafka_partition == partition,
-            ProcessedKafkaRecord.kafka_offset >= start,
-            ProcessedKafkaRecord.kafka_offset < end,
-        ).group_by(ProcessedKafkaRecord.result_status,
-                   ProcessedKafkaRecord.normalizer_id,
-                   ProcessedKafkaRecord.duplicate_of_id.is_not(None),
-                   processed_minute)).all()
+            r.result_status, r.normalizer_id, r.duplicate_of_id.is_not(None).label("duplicate"),
+            func.count(), func.max(r.backend_processed_at),
+        ).where(r.source_id == source_id).group_by(
+            r.result_status, r.normalizer_id, r.duplicate_of_id.is_not(None), processed_minute,
+        )).all()
 
     def errors(self, source_id: UUID, connection_id: UUID, topic_identity: str,
                partition: int, start: int, end: int):
         code = func.coalesce(ProcessingError.diagnostics[0]["code"].astext,
                              ProcessingError.stage)
-        return self.session.execute(select(ProcessedKafkaRecord.normalizer_id,
-                                           code, func.count()).join(
-            ProcessedKafkaRecord,
-            ProcessedKafkaRecord.id == ProcessingError.processed_record_id).where(
-            ProcessedKafkaRecord.connection_identity == connection_id,
-            ProcessedKafkaRecord.source_id == source_id,
-            ProcessedKafkaRecord.kafka_topic_identity == topic_identity,
-            ProcessedKafkaRecord.kafka_partition == partition,
-            ProcessedKafkaRecord.kafka_offset >= start,
-            ProcessedKafkaRecord.kafka_offset < end,
-            ProcessedKafkaRecord.duplicate_of_id.is_(None),
-        ).group_by(ProcessedKafkaRecord.normalizer_id, code)).all()
+        interval = _processed_interval(connection_id, topic_identity, partition, start, end)
+        r = interval.c
+        return self.session.execute(select(r.normalizer_id, code, func.count()).select_from(
+            interval.join(ProcessingError, r.id == ProcessingError.processed_record_id)).where(
+            r.source_id == source_id, r.duplicate_of_id.is_(None),
+        ).group_by(r.normalizer_id, code)).all()
 
     def origin_unknown(self, source_id: UUID) -> bool:
         return self.session.scalar(select(AgentDelivery.delivery_id).where(
@@ -191,7 +194,7 @@ class SqlAlchemyTelemetryRepository:
         for path in paths[:32]:
             digest = hashlib.sha256(path.encode("utf-8")).hexdigest()
             offset = self.session.scalar(select(AgentDelivery.origin_offset).where(
-                AgentDelivery.source_id == source_id,
+                _delivery_source(source_id),
                 AgentDelivery.origin_path_hash == digest,
                 AgentDelivery.origin_path == path).order_by(
                 AgentDelivery.origin_offset.desc()).limit(1))
@@ -208,7 +211,7 @@ class SqlAlchemyTelemetryRepository:
                  for path, offset in expected]
         found = self.session.execute(select(AgentDelivery.origin_path,
                                             AgentDelivery.origin_offset).where(
-            AgentDelivery.source_id == source_id,
+            _delivery_source(source_id),
             tuple_(AgentDelivery.origin_path_hash, AgentDelivery.origin_offset).in_(pairs)
         ).distinct().limit(32)).all()
         return {path for path, offset in found if (path, offset) in expected}
@@ -217,7 +220,7 @@ class SqlAlchemyTelemetryRepository:
                             after: int, limit: int) -> list[int]:
         digest = hashlib.sha256(path.encode("utf-8")).hexdigest()
         return list(self.session.scalars(select(AgentDelivery.origin_offset).where(
-            AgentDelivery.source_id == source_id,
+            _delivery_source(source_id),
             AgentDelivery.origin_path_hash == digest,
             AgentDelivery.origin_path == path,
             AgentDelivery.origin_offset > after,

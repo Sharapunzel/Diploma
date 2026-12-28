@@ -42,9 +42,10 @@ def _browser_count_rule(keys, names):
                          for key, name in zip(keys, names, strict=True)]}
 
 
-def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0, browser: bool = False):
+def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0, browser: bool = False,
+                  anchor: datetime | None = None, allow_points: bool = False):
     now = datetime.now(UTC)
-    anchor = (now - timedelta(minutes=10)).replace(second=0, microsecond=0)
+    anchor = anchor or (now - timedelta(minutes=10)).replace(second=0, microsecond=0)
     lower = anchor + timedelta(microseconds=123456)
     upper = lower + timedelta(seconds=1)
     source, connection, schedule, aggregate = (uuid4() for _ in range(4))
@@ -83,7 +84,7 @@ def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0, brow
             anchor_utc=anchor,
             duration_seconds=60,
             semantic_basis="event_time",
-            paused=True,
+            paused=not allow_points,
         )
     )
     session.flush()
@@ -101,7 +102,7 @@ def seed_findings(session: Session, actor: UUID, *, extra_sources: int = 0, brow
             timezone="UTC",
             created_at=anchor,
             created_by=actor,
-            state="archived",
+            state="active" if allow_points else "archived",
             request_key=str(aggregate),
             request_hash="a" * 64,
             semantic_basis="event_time",
@@ -402,7 +403,7 @@ def browser_activity(session, actor, source_id):
 
 
 
-def browser_series(session, actor, source_id):
+def browser_series(session, actor, source_id, *, missing_weight=None):
     """Two typed values, 320 closed minutes and a shared pair across findings pages."""
     from app.aggregation.entities import entity_key
     from app.models import AggregateEntity, EntityAggregatePoint, WorkingWindowPoint
@@ -495,6 +496,11 @@ def browser_series(session, actor, source_id):
             evidence_refs={}, time_basis="event_time",
             features=[]))
     session.flush()
+    if missing_weight:
+        last = anomalies[-1].data
+        last["coordinate_attribution"][1]["value"] = None
+        last["attribution_unavailable"] = [dict(missing_weight, key=coordinates[1])]
+        last["ml_input"] = last["prepared_input"]
     session.add_all(results + anomalies)
     session.flush()
     session.get(AggregateSchedule, schedule).paused = True

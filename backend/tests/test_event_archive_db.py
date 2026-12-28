@@ -180,6 +180,41 @@ def test_copy_page_batches_more_than_sixteen_without_changing_release_limit(cont
         session.close()
 
 
+def test_release_candidates_use_ordered_prefix_or_complete_fallback(context, monkeypatch):
+    database, source, _, _ = context
+    stamp = datetime(2026, 1, 2, tzinfo=UTC)
+    copied = [write_event(context, stamp) for _ in range(4)]
+    with database.session_factory.begin() as writer:
+        writer.execute(update(ParsedLog).where(ParsedLog.id.in_(copied)).values(created_at=stamp))
+    expected = sorted(copied)
+    session, archive, _, _ = services(context, allow_release=True)
+    with session:
+        assert copy_all(archive, source) == 4
+        queries = []
+        original = session.scalars
+
+        def capture(statement, *args, **kwargs):
+            queries.append(statement)
+            return original(statement, *args, **kwargs)
+
+        monkeypatch.setattr(session, "scalars", capture)
+        assert archive.repository.release_candidates(source, 2) == expected[:2]
+        assert len(queries) == 1
+        session.rollback()
+        hot = write_event(context, stamp)
+        with database.session_factory.begin() as writer:
+            writer.execute(update(ParsedLog).where(ParsedLog.id == hot).values(
+                created_at=stamp - timedelta(seconds=1)))
+        queries.clear()
+        assert archive.repository.release_candidates(source, 2) == expected[:2]
+        assert len(queries) == 1
+        assert archive.release_hot(source, 2) == 2
+        queries.clear()
+        assert archive.repository.release_candidates(source, 256) == expected[2:]
+        assert len(queries) == 2
+        assert session.get(ParsedLog, hot) is not None
+
+
 def test_release_keeps_hot_row_when_archive_frame_is_damaged(context):
     _, source_id, _, root = context
     event_id = write_event(context, datetime(2026, 1, 2, tzinfo=UTC))

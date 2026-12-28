@@ -164,6 +164,19 @@ def free_port() -> int:
         return address.getsockname()[1]
 
 
+def _profile_ports() -> list[int]:
+    # KAFKA_EXTERNAL_PORT is also bound inside the container. A free
+    # loopback port can still be its internal listener or KRaft controller.
+    ports = []
+    for _ in range(32):
+        port = free_port()
+        if port not in (9092, 9093) and port not in ports:
+            ports.append(port)
+            if len(ports) == 4:
+                return ports
+    raise RuntimeError("Could not allocate distinct test ports outside Kafka listeners")
+
+
 def secret_file(run: Path, name: str, value: str) -> Path:
     path = run / name
     path.write_text(value, encoding="utf-8")
@@ -353,7 +366,8 @@ def record_compose_volumes(project: str, env: dict[str, str], run: Path) -> None
     path.write_text(json.dumps(records, indent=2), encoding="utf-8")
 
 
-def remove_recorded_volumes(project: str, env: dict[str, str], run: Path, before: dict) -> None:
+def remove_recorded_volumes(project: str, env: dict[str, str], run: Path, before: dict, *,
+                            preserve=frozenset()) -> None:
     path = run / "compose-volume-mounts.json"
     records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
     present = set(command(["docker", "volume", "ls", "--format", "{{.Name}}"], env=env, capture=True).splitlines())
@@ -361,7 +375,7 @@ def remove_recorded_volumes(project: str, env: dict[str, str], run: Path, before
         if record["project"] != project:
             raise RuntimeError("Volume ownership record belongs to another project")
         name = record["volume"]
-        if name not in present:
+        if name not in present or name in preserve:
             continue
         if name in before["volumes"]:
             raise RuntimeError("Refusing to remove a volume present before the run")
@@ -500,6 +514,71 @@ def verify_ingest_matrix_volumes(volumes: set[str], project: str,
         if (len(details) != 1 or details[0].get("Name") != name
                 or (details[0].get("Labels") or {}).get("com.docker.compose.project") != project):
             raise RuntimeError(f"Ingest matrix volume ownership differs: {name}")
+
+
+def run_pipeline_cases(compose, project, env, run, before, services, mode, seed, rate):
+    import shutil
+
+    from managed_installed_https_scenarios import run_installed_https_smoke
+
+    if mode == "finding-controls":
+        from pipeline_findings import controls
+        verify_api_metadata(compose, env)
+        smoke_http(env, False)
+        controls(env, run, command)
+        return
+    if mode == "findings":
+        from pipeline_findings import synthetic
+        verify_api_metadata(compose, env)
+        synthetic(env, run, command)
+        return
+    if mode in ("prefix-probe", "analysis"):
+        from pipeline_performance import run_history
+        verify_kafka_metadata(compose, env)
+        verify_api_metadata(compose, env)
+        run_history(env, run, compose, command, mode)
+        return
+    cases = {"matrix-probe": ("restore-probe", "joint-probe"),
+             "matrix": ("database", "archive", "mixed", "moving")}.get(mode, (mode,))
+    failures = {}
+    baseline = None
+    for index, case in enumerate(cases):
+        if index:
+            volumes = ingest_matrix_volume_names(compose, project, env)
+            verify_ingest_matrix_volumes(volumes, project, env, before)
+            pg = project + "_postgres_data"
+            if not seed or pg not in volumes:
+                raise RuntimeError("Matrix PostgreSQL volume missing")
+            record_compose_volumes(project, env, run)
+            command([*compose, "down", "--remove-orphans"], env=env)
+            remove_recorded_volumes(project, env, run, before, preserve={pg})
+            verify_ingest_matrix_volumes({pg}, project, env, before)
+            present = set(command(["docker","volume","ls","--format","{{.Name}}"],
+                                  env=env,capture=True).splitlines())
+            if (volumes-{pg}) & present:
+                raise RuntimeError("Kafka or archive volume survived reset")
+            check_config(compose, project, env, run)
+            command([*compose, "up", "--no-build", "-d", "--wait", "postgres"], env=env)
+            seed.reset()
+            command([*compose, "up", "--no-build", "-d", "--wait", *services], env=env)
+        verify_kafka_metadata(compose, env)
+        verify_api_metadata(compose, env)
+        target = run / ("pipeline-" + case)
+        target.mkdir()
+        shutil.copyfile(run / "ca.pem", target / "ca.pem")
+        print("Pipeline case", case, "events/s", rate, flush=True)
+        result = run_installed_https_smoke(env, project, target, production=False,
+            compose=compose, command=command, pipeline=case, pipeline_rate=rate)
+        if result is not None:
+            checks, signatures = result
+            if baseline is None:
+                baseline = signatures
+            if signatures != baseline:
+                checks.append("different storage, points or detector results")
+            if checks:
+                failures[case] = checks
+    if failures:
+        raise RuntimeError(f"Pipeline gates failed {failures}")
 
 
 def run_ingest_matrix(compose: list[str], project: str, env: dict[str, str], run: Path,
@@ -780,7 +859,7 @@ def wazuh_compose_overlay(run: Path, env: dict[str, str]) -> Path:
 def prepare(run: Path, profile: str, *, include_oidc=True) -> tuple[dict[str, str], list[str], str]:
     suffix = uuid4().hex[:10]
     project = f"diploma_t21_{suffix}"
-    db_port, kafka_port, proxy_port, https_port = (free_port() for _ in range(4))
+    db_port, kafka_port, proxy_port, https_port = _profile_ports()
     subnet = f"172.31.{100 + int(suffix[:2], 16) % 100}.0/24"
     db_password = secrets.token_urlsafe(24)
     wal_password = secrets.token_urlsafe(24)
@@ -2124,6 +2203,11 @@ def main() -> None:
                         help="Register installed 0.1.11 and verify file, glob and journald samples and delivery")
     parser.add_argument("--stage2-merged-path-e2e", action="store_true",
                         help="Installed Tail event through archive, aggregate, detector, and finding")
+    parser.add_argument("--pipeline-performance", choices=("control", "restore-probe", "joint-probe", "live-probe",
+                        "database", "analysis", "archive", "mixed", "moving", "prefix-probe",
+                        "matrix", "matrix-probe", "findings", "finding-controls", "calibrate"),
+                        help="Measure the managed analytical pipeline with wall-clock input")
+    parser.add_argument("--pipeline-rate", type=int, help="Fixed independent input in events per second")
     parser.add_argument("--check-only", action="store_true", help="Resolve and validate Compose without starting containers")
     parser.add_argument("--aggregate-only", action="store_true", help="Run the aggregate end-to-end scenario without unrelated UI scenarios")
     parser.add_argument("--aggregate-performance", action="store_true", help="Measure controlled aggregate load using the same isolated smoke services")
@@ -2177,6 +2261,15 @@ def main() -> None:
     parser.add_argument("--browser-only", action="store_true", help="Run the standard browser group in the selected smoke mode")
     parser.add_argument("--browser-spec", nargs="+", help="Select named specs from that smoke mode's browser group")
     args = parser.parse_args()
+    if args.pipeline_performance and (args.profile != "managed-development" or any(
+            value != parser.get_default(key) for key, value in vars(args).items()
+            if key not in {"profile", "pipeline_performance", "pipeline_rate", "check_only"})):
+        parser.error("--pipeline-performance requires managed-development alone")
+    if args.pipeline_performance not in (None, "findings", "finding-controls", "prefix-probe", "analysis"):
+        if args.pipeline_rate is None or args.pipeline_rate <= 0:
+            parser.error("Live input requires an explicit positive --pipeline-rate")
+    elif args.pipeline_rate is not None:
+        parser.error("--pipeline-rate requires a pipeline with live input")
     from aggregate_performance import validate_performance_arguments
     from browser_test_scenarios import validate_browser_arguments
     from event_time_test_scenarios import validate_runtime_arguments
@@ -2331,7 +2424,7 @@ def main() -> None:
             env, compose, project = prepare(run, args.profile, include_oidc=False)
         else:
             env, compose, project = prepare(run, args.profile)
-        if args.managed_archive_e2e or args.stage2_merged_path_e2e:
+        if args.managed_archive_e2e or args.stage2_merged_path_e2e or args.pipeline_performance:
             env["OIDC_STATE_SECRET"] = secrets.token_urlsafe(40)
         if args.aggregate_performance or args.browser_only and "detectors.live.spec.ts" in selected_browsers:
             from aggregate_performance import controlled_clock_overlay
@@ -2344,7 +2437,13 @@ def main() -> None:
                 + (f"  frontend:\n    environment:\n      HMR_CLIENT_PORT: '{env['PROXY_BIND'].split(':')[1]}'\n"
                    if args.profile == "smoke-development" else ""), encoding="utf-8")
             compose += ["-f", str(overlay)]
-        if args.ingest_detailed:
+        if args.pipeline_performance:
+            overlay = run / "pipeline-browser.yml"
+            port = env["PROXY_BIND"].split(":")[1]
+            overlay.write_text(f"services:\n  frontend:\n    environment:\n      HMR_CLIENT_PORT: '{port}'\n",
+                               encoding="utf-8")
+            compose += ["-f", str(overlay)]
+        if args.ingest_detailed or args.pipeline_performance == "live-probe":
             overlay = run / "ingest-timing.yml"
             overlay.write_text("services:\n  api:\n    environment:\n      DIPLOMA_INGEST_TIMING: '1'\n",
                                encoding="utf-8")
@@ -2352,6 +2451,8 @@ def main() -> None:
         if args.ingest_baseline in {"archive-pair", "archive-compare", "archive-diagnostic",
                                     "archive-storage-pair"} or args.archive_performance:
             env["INGEST_ARCHIVE_COMPARE"] = "1"
+            compose += ["--profile", "archive"]
+        if args.pipeline_performance in ("joint-probe", "archive", "mixed", "moving", "matrix", "matrix-probe"):
             compose += ["--profile", "archive"]
         if args.managed_ingest_performance:
             compose += ["--profile", "archive"]
@@ -2449,13 +2550,35 @@ def main() -> None:
                          (ROOT / "scripts/wal_bootstrap_scenarios.py").read_text(encoding="utf-8")], env=env, timeout=120)
             elif args.rcf:
                 command([*compose, "build", "ml-verification"], env=env)
-                command([*compose, "run", "--rm", "--no-deps", "ml-verification",
-                         "python", "scripts/run_tests.py", "--temporary", "--pytest",
-                         *(args.pytest or ["tests/ml/rcf_gate.py", "tests/ml/rcf_service.py",
-                                          "tests/ml/test_rcf_entity_behaviour.py",
-                                          "tests/test_detector_numeric.py", "tests/test_detector_rules.py",
-                                          "tests/ml/rcf_worker.py", "tests/test_model_runtime.py", "tests/ml/event_time.py",
-                                          "tests/ml/rcf_migrations.py"])], env=env, timeout=600)
+                nodes = args.pytest or ["tests/ml/rcf_gate.py", "tests/ml/rcf_service.py",
+                    "tests/ml/test_rcf_entity_behaviour.py", "tests/test_detector_numeric.py",
+                    "tests/test_detector_rules.py", "tests/ml/rcf_worker.py", "tests/test_model_runtime.py",
+                    "tests/ml/event_time.py", "tests/ml/rcf_migrations.py"]
+
+                def verify_rcf(selected, mounts=()):
+                    command([*compose, "run", "--rm", "--no-deps", *mounts, "ml-verification",
+                             "python", "scripts/run_tests.py", "--temporary", "--pytest", *selected],
+                            env=env, timeout=600)
+
+                series = [node for node in nodes if node.split("::")[0] == "tests/ml/rcf_history.py"]
+                if ordinary := [node for node in nodes if node not in series]:
+                    verify_rcf(ordinary)
+                if series:
+                    sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "backend/tests")]
+                    from pipeline_vectors import prepare as prepare_vectors
+                    coordinates = run / "coordinates.json"
+                    count = prepare_vectors(coordinates)
+                    progress = run / "vector-checkpoints"
+                    progress.mkdir(mode=0o700)
+                    user = []
+                    if sys.platform.startswith("linux") and os.getuid() != 0:
+                        user = ["--user", f"{os.getuid()}:{os.getgid()}"]
+                    elif sys.platform.startswith("linux"):
+                        os.chown(progress, 10001, 10001)
+                    for first in range(0, count, 256):
+                        verify_rcf(series, [*user, "-v", f"{coordinates.resolve()}:/tmp/coordinates.json:ro",
+                            "-v", f"{progress.resolve()}:/tmp/vector-checkpoints",
+                            "-e", f"VECTOR_OFFSET={first}"])
             elif args.pytest:
                 command([sys.executable, "-m", "pytest", "-q", "--tb=line", *args.pytest],
                         env=env, cwd=ROOT / "backend")
@@ -2472,6 +2595,22 @@ def main() -> None:
         elif args.profile in {"managed-development", "managed-production"}:
             services = ["postgres", "kafka", "kafka-acls", "migrate", "api",
                         "provisioner", "agent-ingest", "ingest-telemetry-worker", "proxy"]
+            if args.pipeline_performance:
+                seed = None
+                services.extend(("frontend", "aggregate-worker", "detector-worker"))
+                if args.pipeline_performance not in ("control", "findings"):
+                    from pipeline_restore import restore
+                    # Finish network-dependent builds before importing the history.
+                    images = [*services, "wal-bootstrap", "wal-decoder"]
+                    if args.pipeline_performance in ("joint-probe", "archive", "mixed", "moving", "matrix", "matrix-probe"):
+                        images.append("archive-worker")
+                    command([*compose, "build", *images], env=env)
+                    if args.pipeline_performance == "finding-controls":
+                        sys.path.insert(0, str(ROOT / "backend"))
+                        from pipeline_findings import load_controls
+                        load_controls(compose, env, command)
+                    else:
+                        seed = restore(compose, env, command, diagnostic=args.pipeline_performance)
             if args.managed_ingest_performance or args.managed_archive_e2e or args.stage2_merged_path_e2e:
                 command([*compose, "build", "archive-worker"], env=env)
             if windows_ingest:
@@ -2479,8 +2618,12 @@ def main() -> None:
             if args.stage2_merged_path_e2e:
                 command([*compose, "build", "aggregate-worker", "detector-worker"], env=env)
                 services.append("archive-worker")
-            command([*compose, "up", "--build", "-d", "--wait", *services], env=env)
-            if args.managed_archive_e2e or args.stage2_merged_path_e2e:
+            build = "--no-build" if args.pipeline_performance not in (None, "control", "findings") else "--build"
+            command([*compose, "up", build, "-d", "--wait", *services], env=env)
+            if args.pipeline_performance:
+                run_pipeline_cases(compose, project, env, run, before, services,
+                                   args.pipeline_performance, seed, args.pipeline_rate)
+            elif args.managed_archive_e2e or args.stage2_merged_path_e2e:
                 verify_kafka_metadata(compose, env)
                 verify_api_metadata(compose, env)
                 from managed_installed_https_scenarios import run_installed_https_smoke
@@ -2754,7 +2897,7 @@ def main() -> None:
                             remove_owned_ingest_agents(project, env)
                         except (RuntimeError, ValueError) as exc:
                             agent_cleanup_error = exc
-                    if not successful and args.profile in {"backend-db", "kafka-integration", "smoke-development", "smoke-production", "end-to-end", "external-end-to-end", "managed-development", "managed-production"}:
+                    if not successful and not args.pipeline_performance and args.profile in {"backend-db", "kafka-integration", "smoke-development", "smoke-production", "end-to-end", "external-end-to-end", "managed-development", "managed-production"}:
                         logs = subprocess.run([*compose, "logs", "--no-color", "--tail=100", "postgres", "kafka", "api", "agent-ingest", "proxy"], cwd=ROOT, env=env, check=False, text=True, capture_output=True)
                         selected = [line for line in logs.stdout.splitlines() if any(
                             token in line for token in ("ERROR", "Exception", "Caused by", "SSL", "TLS", "certificate", "unhealthy", "connect() failed", "host not found", "no resolver")
@@ -2766,7 +2909,7 @@ def main() -> None:
                                        or args.stage2_merged_path_e2e else compose)
                     command([*cleanup_compose, "down", "--volumes", "--remove-orphans"], env=env)
                     remove_recorded_volumes(project, env, run, before)
-                    for service in ("kafka", "kafka-acls", "migrate", "api", "agent-ingest", "archive-worker", "provisioner", "wal-bootstrap", "wal-decoder", "aggregate-worker", "detector-worker", "frontend", "proxy", "browser", "oidc-browser", "oidc-idp", "ml-verification"):
+                    for service in ("kafka", "kafka-acls", "migrate", "api", "agent-ingest", "ingest-telemetry-worker", "archive-worker", "provisioner", "wal-bootstrap", "wal-decoder", "aggregate-worker", "detector-worker", "frontend", "proxy", "browser", "oidc-browser", "oidc-idp", "ml-verification"):
                         image = f"{project}-{service}"
                         matches = command(["docker", "image", "ls", "--filter", f"reference={image}", "--format", "{{.Repository}}"], env=env, capture=True).splitlines()
                         if image in matches:

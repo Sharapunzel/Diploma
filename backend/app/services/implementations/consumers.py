@@ -1097,10 +1097,6 @@ class _SourceWorker:
 
     def _drain_buffered(self) -> bool:
         for partition, messages in tuple(self.buffered.items()):
-            if (self.fast_mode and (partition in self.fast_flights
-                                    or self.fast_queues.get(partition)
-                                    or partition in self.fast_retry_due)):
-                continue
             if partition in self.stopped_partitions:
                 del self.buffered[partition]
                 continue
@@ -1113,6 +1109,16 @@ class _SourceWorker:
                 for old_offset in tuple(messages):
                     if old_offset < expected:
                         del messages[old_offset]
+            if (self.fast_mode and (partition in self.fast_flights
+                                    or self.fast_queues.get(partition)
+                                    or partition in self.fast_retry_due)):
+                # A continuous stream may never go idle. Already confirmed
+                # prefetch must not suppress checkpoints for the entire source.
+                # Keep the buffer sentinel when seek/resume is still required.
+                if (expected is not None and not messages and partition not in self.gap_paused
+                        and partition not in self.buffer_reseek):
+                    del self.buffered[partition]
+                continue
             if not messages:
                 if partition in self.gap_paused and expected is not None:
                     if partition in self.buffer_reseek:

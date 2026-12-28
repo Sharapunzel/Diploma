@@ -835,6 +835,20 @@ def test_durable_offsets_unique_outcomes_and_minute_hour_series(isolated_migrati
             backend_received_at=now, backend_processed_at=now))
         session.commit()
         repository = SqlAlchemyTelemetryRepository(session)
+        identity = (source.id, source.connection_id, source.kafka_topic_identity, 0)
+        assert {tuple(row[:4]) for row in repository.outcomes(*identity, 1, 3)} == {
+            ("partial", normalizer.id, False, 1), ("complete", normalizer.id, True, 1),
+        }
+        assert repository.errors(*identity, 1, 3) == []
+        assert repository.errors(*identity, 3, 4) == [(normalizer.id, "mapping_failed", 1)]
+        for other in ((uuid4(), *identity[1:]), (source.id, uuid4(), *identity[2:]),
+                      (*identity[:2], "other", 0), (*identity[:3], 1)):
+            assert repository.outcomes(*other, 0, 4) == []
+            assert repository.errors(*other, 0, 4) == []
+        assert repository.file_results(source.id, ["/var/log/a"]) == [("/var/log/a", 0, None)]
+        assert repository.file_results(uuid4(), ["/var/log/a"]) == []
+        assert repository.file_result_offsets(source.id, "/var/log/a", 3, -1, 1) == [0]
+        assert repository.file_result_offsets(source.id, "/var/log/a", 3, 0, 1) == []
         assert repository.file_boundary_results(source.id, [{
             "path": "/var/log/a", "size": 3, "last_record_start": 0}]) == {"/var/log/a"}
         assert repository.file_boundary_results(source.id, [{
