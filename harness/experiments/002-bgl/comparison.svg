@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="510" viewBox="0 0 1120 510" role="img" aria-labelledby="title description" xml:lang="ru">
+  <title id="title">Сколько окон с предупреждениями BGL попало в первые 378</title>
+  <desc id="description">Из 7552 проверяемых окон в 767 были предупреждения. При шести признаках результат RCF 116, MAD 95. При двенадцати признаках результат RCF 96, MAD 117. Для случайного выбора ожидание 38,39.</desc>
+  <rect width="1120" height="510" fill="#ffffff"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#172c46">
+    <text x="34" y="46" font-size="29" font-weight="bold">Сколько из 378 проверенных окон содержат предупреждения BGL?</text>
+    <text x="35" y="81" font-size="20" fill="#47586d">Период проверки охватывает 7 552 непустых окна. В 767 из них есть предупреждения.</text>
+    <path d="M280 144V416 M460 144V416 M640 144V416 M820 144V416 M1000 144V416" stroke="#d8e0e9"/>
+    <path d="M34 281H1086" stroke="#d8e0e9"/>
+    <g font-size="22" font-weight="bold">
+      <text x="34" y="187">2А</text>
+      <text x="34" y="333">2Б</text>
+    </g>
+    <g fill="#47586d" font-size="19">
+      <text x="34" y="216">6 признаков</text>
+      <text x="34" y="362">12 признаков</text>
+    </g>
+    <g fill="#2157a5">
+      <rect x="280" y="153" width="696" height="40"/>
+      <rect x="280" y="299" width="576" height="40"/>
+    </g>
+    <g fill="#08786a">
+      <rect x="280" y="209" width="570" height="40"/>
+      <rect x="280" y="355" width="702" height="40"/>
+    </g>
+    <g font-size="21" font-weight="bold" text-anchor="end">
+      <text x="258" y="180">RCF</text>
+      <text x="258" y="236">MAD</text>
+      <text x="258" y="326">RCF</text>
+      <text x="258" y="382">MAD</text>
+    </g>
+    <g font-size="24" font-weight="bold">
+      <text x="989" y="181">116</text>
+      <text x="863" y="237">95</text>
+      <text x="869" y="327">96</text>
+      <text x="995" y="383">117</text>
+    </g>
+    <path d="M510.34375 136V416" stroke="#ffffff" stroke-width="5"/>
+    <path d="M510.34375 136V416" stroke="#9e4b10" stroke-width="2.5" stroke-dasharray="7 5"/>
+    <text x="510.34375" y="124" text-anchor="middle" fill="#8d400b" font-size="19">Случайный отбор в среднем — 38,39</text>
+    <g text-anchor="middle" font-size="18" fill="#47586d">
+      <text x="280" y="441">0</text>
+      <text x="460" y="441">30</text>
+      <text x="640" y="441">60</text>
+      <text x="820" y="441">90</text>
+      <text x="1000" y="441">120</text>
+    </g>
+    <text x="34" y="485" font-size="19" fill="#47586d">RCF оценивает сочетание признаков. MAD выбирает самое сильное отклонение отдельного признака.</text>
+  </g>
+</svg>

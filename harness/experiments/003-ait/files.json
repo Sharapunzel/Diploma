@@ -1,0 +1,152 @@
+[
+  {
+    "stand": "fox",
+    "source": "apache",
+    "file": "gather/intranet_server/logs/apache2/intranet.price.fox.org-access.log.5",
+    "offset": 15090328610,
+    "compressed": 35360,
+    "size": 725675,
+    "rows": 2685,
+    "sha256": "3b44cb390a107c05bc82e07ae377201c389a843518832422e1cc44222e921b8c"
+  },
+  {
+    "stand": "fox",
+    "source": "apache",
+    "file": "gather/intranet_server/logs/apache2/intranet.price.fox.org-access.log.4",
+    "offset": 15090388125,
+    "compressed": 29306,
+    "size": 546544,
+    "rows": 2017,
+    "sha256": "75ea93fabdfd49ec0199e05d65789761504509c8c150caf79a053707be094362"
+  },
+  {
+    "stand": "fox",
+    "source": "apache",
+    "file": "gather/intranet_server/logs/apache2/intranet.price.fox.org-access.log.3",
+    "offset": 15092476507,
+    "compressed": 44634,
+    "size": 924311,
+    "rows": 3471,
+    "sha256": "65fb3d750b7b5ac8a28d64574c0e046e453cd14258734395573eaff2d37c0099"
+  },
+  {
+    "stand": "fox",
+    "source": "apache",
+    "file": "gather/intranet_server/logs/apache2/intranet.price.fox.org-access.log.2",
+    "offset": 15090444925,
+    "compressed": 2030741,
+    "size": 67238407,
+    "rows": 412922,
+    "sha256": "ccdf27896c74e9e435fce0e4abbacae47511634e4ee195e07599f70687d009de"
+  },
+  {
+    "stand": "fox",
+    "source": "apache",
+    "file": "gather/intranet_server/logs/apache2/intranet.price.fox.org-access.log.1",
+    "offset": 15090417664,
+    "compressed": 27132,
+    "size": 522074,
+    "rows": 1911,
+    "sha256": "6f973b89bd6047c6e999c71df22fda6e5671f44ed755b8966ea8faab45aee34a"
+  },
+  {
+    "stand": "fox",
+    "source": "audit",
+    "file": "gather/intranet_server/logs/audit/audit.log",
+    "offset": 15092542511,
+    "compressed": 31752,
+    "size": 524022,
+    "rows": 2887,
+    "sha256": "a78734b020a9fa7566bdcb2921f9ec8dfc3627f3cb19b72abfef07e3dbccfb13"
+  },
+  {
+    "stand": "fox",
+    "source": "dns",
+    "file": "gather/inet-firewall/logs/dnsmasq.log",
+    "offset": 79865741,
+    "compressed": 3683426,
+    "size": 28833002,
+    "rows": 240582,
+    "sha256": "6068d052ebd72bdea61616bf2dd15ab403b8cea236c265e890d38906fc7a26d6"
+  },
+  {
+    "stand": "fox",
+    "source": "vpn",
+    "file": "gather/vpn/logs/openvpn.log",
+    "offset": 9226844300,
+    "compressed": 41546,
+    "size": 722895,
+    "rows": 7299,
+    "sha256": "dc8357ad1a2a4ce9e8963f1eb5eaccdfc106d32de5ae720d052956cedc618722"
+  },
+  {
+    "stand": "russellmitchell",
+    "source": "apache",
+    "file": "gather/intranet_server/logs/apache2/intranet.smith.russellmitchell.com-access.log.4",
+    "offset": 6818887535,
+    "compressed": 9404,
+    "size": 289482,
+    "rows": 1120,
+    "sha256": "9efe17b91cd03b1a5a0032611eeda6be8a4ea8ceb71b77a58abd61e209492352"
+  },
+  {
+    "stand": "russellmitchell",
+    "source": "apache",
+    "file": "gather/intranet_server/logs/apache2/intranet.smith.russellmitchell.com-access.log.3",
+    "offset": 6818854761,
+    "compressed": 7679,
+    "size": 256115,
+    "rows": 933,
+    "sha256": "7e3144f380a12db73cd4c9f53f3cbb48b33a8757485533508b955d1a6a2203b3"
+  },
+  {
+    "stand": "russellmitchell",
+    "source": "apache",
+    "file": "gather/intranet_server/logs/apache2/intranet.smith.russellmitchell.com-access.log.2",
+    "offset": 6818903803,
+    "compressed": 49076,
+    "size": 1565078,
+    "rows": 8530,
+    "sha256": "4d3d700f50c6dde5295ebc57a00701b7c3049812c6f6709b3f809e36be362153"
+  },
+  {
+    "stand": "russellmitchell",
+    "source": "apache",
+    "file": "gather/intranet_server/logs/apache2/intranet.smith.russellmitchell.com-access.log.1",
+    "offset": 6818898234,
+    "compressed": 5428,
+    "size": 149432,
+    "rows": 601,
+    "sha256": "d43f56bbe787107208221453a42b1c3eb0619795071d4ef76183da34d3275e99"
+  },
+  {
+    "stand": "russellmitchell",
+    "source": "audit",
+    "file": "gather/intranet_server/logs/audit/audit.log",
+    "offset": 6818954350,
+    "compressed": 25576,
+    "size": 420842,
+    "rows": 2316,
+    "sha256": "8dbee7a1f2d998c4bee99748b3be2cc16479f1e81fe30a71b1f9197f53f2601c"
+  },
+  {
+    "stand": "russellmitchell",
+    "source": "dns",
+    "file": "gather/inet-firewall/logs/dnsmasq.log",
+    "offset": 79863867,
+    "compressed": 3692715,
+    "size": 32228543,
+    "rows": 275900,
+    "sha256": "3b26c8774eab02ea72c46e7c3eead9e7a3601c6f169ce83b3bd4cafd7674888b"
+  },
+  {
+    "stand": "russellmitchell",
+    "source": "vpn",
+    "file": "gather/vpn/logs/openvpn.log",
+    "offset": 4928372475,
+    "compressed": 31708,
+    "size": 543478,
+    "rows": 5537,
+    "sha256": "08042e1ad03874326960ef3eef91a50305009cb2e7afe88827750dd839701bb1"
+  }
+]

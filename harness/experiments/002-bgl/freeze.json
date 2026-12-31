@@ -1,0 +1,34 @@
+{
+  "experiment": "002",
+  "k": 378,
+  "phases": {
+    "calibration": 557,
+    "test": 7552,
+    "warmup": 512
+  },
+  "sha256": {
+    "observations.csv": "3a83373bf8b0f6d3d4cae1d313e7252fec23cdbbc8229163d942de944691e1b2",
+    "ranking.csv": "ee3a6e7904c0f956a294412327cc6e8585af6fab7a9499c05f697f1498f68166"
+  },
+  "thresholds": {
+    "mad_a": {
+      "calibration_count": 28,
+      "minimum": "694.0509915014164305949008499"
+    },
+    "mad_b": {
+      "calibration_count": 28,
+      "minimum": "768"
+    },
+    "rcf_a": {
+      "calibration_count": 28,
+      "minimum": "1.276028939501981"
+    },
+    "rcf_b": {
+      "calibration_count": 28,
+      "minimum": "1.5347597934459625"
+    }
+  },
+  "unavailable_attribution_windows": {
+    "b": 1
+  }
+}

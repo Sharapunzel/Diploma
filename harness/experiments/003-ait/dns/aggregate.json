@@ -1,0 +1,105 @@
+{
+  "where": {
+    "op": "all",
+    "args": [
+      {
+        "op": "eq",
+        "field": "event.dataset",
+        "value": "ait.dns"
+      },
+      {
+        "op": "any",
+        "args": [
+          {
+            "op": "eq",
+            "field": "event.action",
+            "value": "query"
+          },
+          {
+            "op": "eq",
+            "field": "dns.response_code",
+            "value": "NXDOMAIN"
+          }
+        ]
+      }
+    ]
+  },
+  "features": [
+    {
+      "key": "queries",
+      "name": "Запросы к DNS",
+      "op": "count",
+      "where": {
+        "op": "eq",
+        "field": "event.action",
+        "value": "query"
+      }
+    },
+    {
+      "key": "clients",
+      "name": "Разные адреса клиентов",
+      "op": "distinct_count",
+      "field": "source.ip",
+      "where": {
+        "op": "eq",
+        "field": "event.action",
+        "value": "query"
+      }
+    },
+    {
+      "key": "names",
+      "name": "Разные написания запрошенных имён",
+      "op": "distinct_count",
+      "field": "dns.question.name",
+      "where": {
+        "op": "eq",
+        "field": "event.action",
+        "value": "query"
+      }
+    },
+    {
+      "key": "types",
+      "name": "Разные типы запросов",
+      "op": "distinct_count",
+      "field": "dns.question.type",
+      "where": {
+        "op": "eq",
+        "field": "event.action",
+        "value": "query"
+      }
+    },
+    {
+      "key": "other_types",
+      "name": "Запросы всех типов, кроме A и AAAA",
+      "op": "count",
+      "where": {
+        "op": "all",
+        "args": [
+          {
+            "op": "eq",
+            "field": "event.action",
+            "value": "query"
+          },
+          {
+            "op": "not_in",
+            "field": "dns.question.type",
+            "value": [
+              "A",
+              "AAAA"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "key": "nxdomain",
+      "name": "Сообщения NXDOMAIN от сервера и из кеша",
+      "op": "count",
+      "where": {
+        "op": "eq",
+        "field": "dns.response_code",
+        "value": "NXDOMAIN"
+      }
+    }
+  ]
+}

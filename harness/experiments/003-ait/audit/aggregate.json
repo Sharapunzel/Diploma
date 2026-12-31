@@ -1,0 +1,57 @@
+{
+  "where": {
+    "op": "eq",
+    "field": "event.dataset",
+    "value": "ait.audit"
+  },
+  "features": [
+    {
+      "key": "events",
+      "name": "События аудита по полному идентификатору",
+      "op": "distinct_count",
+      "field": "event.id"
+    },
+    {
+      "key": "kinds",
+      "name": "Разные типы записей аудита",
+      "op": "distinct_count",
+      "field": "event.action"
+    },
+    {
+      "key": "executables",
+      "name": "Разные пути к исполняемым файлам",
+      "op": "distinct_count",
+      "field": "process.executable"
+    },
+    {
+      "key": "sessions",
+      "name": "Открытия сеансов, включая автоматические",
+      "op": "count",
+      "where": {
+        "op": "eq",
+        "field": "event.action",
+        "value": "USER_START"
+      }
+    },
+    {
+      "key": "logins",
+      "name": "Записи о входе пользователей",
+      "op": "count",
+      "where": {
+        "op": "eq",
+        "field": "event.action",
+        "value": "USER_LOGIN"
+      }
+    },
+    {
+      "key": "service_changes",
+      "name": "Запуски и остановки служб",
+      "op": "count",
+      "where": {
+        "op": "in",
+        "field": "event.action",
+        "value": ["SERVICE_START", "SERVICE_STOP"]
+      }
+    }
+  ]
+}

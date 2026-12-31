@@ -1,0 +1,271 @@
+{
+  "format_version": 1,
+  "variants": [
+    {
+      "key": "service",
+      "priority": 10,
+      "when": {"kind":"regex","value":"(?: |')unit="},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"service","kind":"regex","candidates":[{"pattern":"(?: |')unit=(?P<unit>[^ ']+)"}]},
+        {"key":"unit","kind":"map_ecs","target":"service.name","source":{"ref":"service.unit"},"required":true},
+        {"key":"program","kind":"regex","candidates":[{"pattern":" exe=\"(?P<exe>[^\"]+)\""}]},
+        {"key":"exe","kind":"map_ecs","target":"process.executable","source":{"ref":"program.exe"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "account_peer",
+      "priority": 20,
+      "when": {"kind":"regex","value":" ses=(?:4294967295|unset|-1) (?:.* )?acct=\".* addr=[0-9a-fA-F:.]+(?: |$)"},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"account","kind":"regex","candidates":[{"pattern":" acct=\"(?P<name>[^\"]+)\""}]},
+        {"key":"name","kind":"map_ecs","target":"user.target.name","source":{"ref":"account.name"},"required":true},
+        {"key":"program","kind":"regex","candidates":[{"pattern":" exe=\"(?P<exe>[^\"]+)\""}]},
+        {"key":"exe","kind":"map_ecs","target":"process.executable","source":{"ref":"program.exe"},"required":true},
+        {"key":"peer","kind":"regex","candidates":[{"pattern":" addr=(?P<addr>(?P<ip>[0-9a-fA-F:.]+))(?: |$)"}]},
+        {"key":"address","kind":"map_ecs","target":"source.address","source":{"ref":"peer.addr"},"required":true},
+        {"key":"ip","kind":"map_ecs","target":"source.ip","source":{"ref":"peer.ip"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "account_local",
+      "priority": 30,
+      "when": {"kind":"regex","value":" ses=(?:4294967295|unset|-1) (?:.* )?acct=\""},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"account","kind":"regex","candidates":[{"pattern":" acct=\"(?P<name>[^\"]+)\""}]},
+        {"key":"name","kind":"map_ecs","target":"user.target.name","source":{"ref":"account.name"},"required":true},
+        {"key":"program","kind":"regex","candidates":[{"pattern":" exe=\"(?P<exe>[^\"]+)\""}]},
+        {"key":"exe","kind":"map_ecs","target":"process.executable","source":{"ref":"program.exe"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "session_account_peer",
+      "priority": 40,
+      "when": {"kind":"regex","value":" ses=[0-9]+ (?:.* )?acct=\".* addr=[0-9a-fA-F:.]+(?: |$)"},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"account","kind":"regex","candidates":[{"pattern":" acct=\"(?P<name>[^\"]+)\""}]},
+        {"key":"name","kind":"map_ecs","target":"user.target.name","source":{"ref":"account.name"},"required":true},
+        {"key":"program","kind":"regex","candidates":[{"pattern":" exe=\"(?P<exe>[^\"]+)\""}]},
+        {"key":"exe","kind":"map_ecs","target":"process.executable","source":{"ref":"program.exe"},"required":true},
+        {"key":"audit_session","kind":"regex","candidates":[{"pattern":" (?P<tag>ses=[0-9]+)(?: |$)"}]},
+        {"key":"session","kind":"map_ecs","target":"tags","source":{"ref":"audit_session.tag"},"required":true},
+        {"key":"peer","kind":"regex","candidates":[{"pattern":" addr=(?P<addr>(?P<ip>[0-9a-fA-F:.]+))(?: |$)"}]},
+        {"key":"address","kind":"map_ecs","target":"source.address","source":{"ref":"peer.addr"},"required":true},
+        {"key":"ip","kind":"map_ecs","target":"source.ip","source":{"ref":"peer.ip"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "session_account_local",
+      "priority": 50,
+      "when": {"kind":"regex","value":" ses=[0-9]+ (?:.* )?acct=\""},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"account","kind":"regex","candidates":[{"pattern":" acct=\"(?P<name>[^\"]+)\""}]},
+        {"key":"name","kind":"map_ecs","target":"user.target.name","source":{"ref":"account.name"},"required":true},
+        {"key":"program","kind":"regex","candidates":[{"pattern":" exe=\"(?P<exe>[^\"]+)\""}]},
+        {"key":"exe","kind":"map_ecs","target":"process.executable","source":{"ref":"program.exe"},"required":true},
+        {"key":"audit_session","kind":"regex","candidates":[{"pattern":" (?P<tag>ses=[0-9]+)(?: |$)"}]},
+        {"key":"session","kind":"map_ecs","target":"tags","source":{"ref":"audit_session.tag"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "account_without_session_peer",
+      "priority": 60,
+      "when": {"kind":"regex","value":" acct=\".* addr=[0-9a-fA-F:.]+(?: |$)"},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"account","kind":"regex","candidates":[{"pattern":" acct=\"(?P<name>[^\"]+)\""}]},
+        {"key":"name","kind":"map_ecs","target":"user.target.name","source":{"ref":"account.name"},"required":true},
+        {"key":"program","kind":"regex","candidates":[{"pattern":" exe=\"(?P<exe>[^\"]+)\""}]},
+        {"key":"exe","kind":"map_ecs","target":"process.executable","source":{"ref":"program.exe"},"required":true},
+        {"key":"peer","kind":"regex","candidates":[{"pattern":" addr=(?P<addr>(?P<ip>[0-9a-fA-F:.]+))(?: |$)"}]},
+        {"key":"address","kind":"map_ecs","target":"source.address","source":{"ref":"peer.addr"},"required":true},
+        {"key":"ip","kind":"map_ecs","target":"source.ip","source":{"ref":"peer.ip"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "account_without_session",
+      "priority": 70,
+      "when": {"kind":"regex","value":" acct=\""},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"account","kind":"regex","candidates":[{"pattern":" acct=\"(?P<name>[^\"]+)\""}]},
+        {"key":"name","kind":"map_ecs","target":"user.target.name","source":{"ref":"account.name"},"required":true},
+        {"key":"program","kind":"regex","candidates":[{"pattern":" exe=\"(?P<exe>[^\"]+)\""}]},
+        {"key":"exe","kind":"map_ecs","target":"process.executable","source":{"ref":"program.exe"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "program_without_session",
+      "priority": 80,
+      "when": {"kind":"regex","value":" ses=(?:4294967295|unset|-1) (?:.* )?exe=\""},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"program","kind":"regex","candidates":[{"pattern":" exe=\"(?P<exe>[^\"]+)\""}]},
+        {"key":"exe","kind":"map_ecs","target":"process.executable","source":{"ref":"program.exe"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "outcome_without_session",
+      "priority": 90,
+      "when": {"kind":"regex","value":" ses=(?:4294967295|unset|-1) (?:.* )?(?:res|success)="},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "session_program_peer",
+      "priority": 100,
+      "when": {"kind":"regex","value":" ses=[0-9]+ (?:.* )?exe=\".* addr=[0-9a-fA-F:.]+(?: |$)"},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"program","kind":"regex","candidates":[{"pattern":" exe=\"(?P<exe>[^\"]+)\""}]},
+        {"key":"exe","kind":"map_ecs","target":"process.executable","source":{"ref":"program.exe"},"required":true},
+        {"key":"audit_session","kind":"regex","candidates":[{"pattern":" (?P<tag>ses=[0-9]+)(?: |$)"}]},
+        {"key":"session","kind":"map_ecs","target":"tags","source":{"ref":"audit_session.tag"},"required":true},
+        {"key":"peer","kind":"regex","candidates":[{"pattern":" addr=(?P<addr>(?P<ip>[0-9a-fA-F:.]+))(?: |$)"}]},
+        {"key":"address","kind":"map_ecs","target":"source.address","source":{"ref":"peer.addr"},"required":true},
+        {"key":"ip","kind":"map_ecs","target":"source.ip","source":{"ref":"peer.ip"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "session_program",
+      "priority": 110,
+      "when": {"kind":"regex","value":" ses=[0-9]+ (?:.* )?exe=\""},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"program","kind":"regex","candidates":[{"pattern":" exe=\"(?P<exe>[^\"]+)\""}]},
+        {"key":"exe","kind":"map_ecs","target":"process.executable","source":{"ref":"program.exe"},"required":true},
+        {"key":"audit_session","kind":"regex","candidates":[{"pattern":" (?P<tag>ses=[0-9]+)(?: |$)"}]},
+        {"key":"session","kind":"map_ecs","target":"tags","source":{"ref":"audit_session.tag"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "session_result",
+      "priority": 120,
+      "when": {"kind":"regex","value":" ses=[0-9]+ (?:.* )?(?:res|success)="},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"audit_session","kind":"regex","candidates":[{"pattern":" (?P<tag>ses=[0-9]+)(?: |$)"}]},
+        {"key":"session","kind":"map_ecs","target":"tags","source":{"ref":"audit_session.tag"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "program_result",
+      "priority": 130,
+      "when": {"kind":"regex","value":" exe=\""},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"program","kind":"regex","candidates":[{"pattern":" exe=\"(?P<exe>[^\"]+)\""}]},
+        {"key":"exe","kind":"map_ecs","target":"process.executable","source":{"ref":"program.exe"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "outcome",
+      "priority": 140,
+      "when": {"kind":"regex","value":" (?:res|success)="},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true},
+        {"key":"result","kind":"regex","candidates":[{"pattern":" (?:res=(?:success|1)|success=yes)(?: |'|$)","set":{"outcome":"success"}},{"pattern":" (?:res=(?:failed|failure|0)|success=no)(?: |'|$)","set":{"outcome":"failure"}},{"pattern":" (?:res|success)=[^ ']+","set":{"outcome":"unknown"}}]},
+        {"key":"outcome","kind":"map_ecs","target":"event.outcome","source":{"ref":"result.outcome"},"required":false}
+      ]
+    },
+    {
+      "key": "record",
+      "priority": 150,
+      "when": {"kind":"regex","value":" msg=audit\\("},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[^ ]+) type=(?P<action>[^ ]+) msg=audit\\((?P<id>[0-9]+\\.[0-9]+:[0-9]+)\\):"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.audit"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"ref":"row.action"},"required":true},
+        {"key":"id","kind":"map_ecs","target":"event.id","source":{"ref":"row.id"},"required":true}
+      ]
+    }
+  ]
+}

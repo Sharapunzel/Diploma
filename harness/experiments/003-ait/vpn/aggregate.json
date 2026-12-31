@@ -1,0 +1,74 @@
+{
+  "where": {
+    "op": "all",
+    "args": [
+      {
+        "op": "eq",
+        "field": "event.dataset",
+        "value": "ait.openvpn"
+      },
+      {
+        "op": "in",
+        "field": "event.action",
+        "value": [
+          "initiated",
+          "timeout",
+          "tls_reset"
+        ]
+      }
+    ]
+  },
+  "features": [
+    {
+      "key": "initiated",
+      "name": "Начала подключений",
+      "op": "count",
+      "where": {
+        "op": "eq",
+        "field": "event.action",
+        "value": "initiated"
+      }
+    },
+    {
+      "key": "timeouts",
+      "name": "Тайм-ауты бездействия",
+      "op": "count",
+      "where": {
+        "op": "eq",
+        "field": "event.action",
+        "value": "timeout"
+      }
+    },
+    {
+      "key": "resets",
+      "name": "Сообщения об обновлении TLS",
+      "op": "count",
+      "where": {
+        "op": "eq",
+        "field": "event.action",
+        "value": "tls_reset"
+      }
+    },
+    {
+      "key": "repeated",
+      "name": "Повторные упоминания имён клиентов",
+      "op": "formula",
+      "expr": {
+        "op": "subtract",
+        "args": [
+          {
+            "aggregate": {
+              "op": "count"
+            }
+          },
+          {
+            "aggregate": {
+              "op": "distinct_count",
+              "field": "user.name"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

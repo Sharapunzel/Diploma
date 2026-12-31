@@ -1,0 +1,49 @@
+{
+  "format_version": 1,
+  "variants": [
+    {
+      "key": "no_request",
+      "priority": 10,
+      "when": {"kind":"contains","value":"] \"-\" "},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ip>\\S+) \\S+ \\S+ \\[(?P<ts>[^\\]]+)\\] \"-\" (?P<status>[0-9]{3}) (?P<bytes>[0-9]+) \""}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true,"transform":{"date_format":"%d/%b/%Y:%H:%M:%S %z"}},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.apache"},"required":true},
+        {"key":"ip","kind":"map_ecs","target":"source.ip","source":{"ref":"row.ip"},"required":true},
+        {"key":"status","kind":"map_ecs","target":"http.response.status_code","source":{"ref":"row.status"},"required":true},
+        {"key":"bytes","kind":"map_ecs","target":"http.response.bytes","source":{"ref":"row.bytes"},"required":true}
+      ]
+    },
+    {
+      "key": "asterisk",
+      "priority": 20,
+      "when": {"kind":"regex","value":"] \"[^ ]+ [*] HTTP/"},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ip>\\S+) \\S+ \\S+ \\[(?P<ts>[^\\]]+)\\] \"(?P<method>[^ ]+) (?P<uri>[*]) HTTP/[0-9.]+\" (?P<status>[0-9]{3}) (?P<bytes>[0-9]+) \""}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true,"transform":{"date_format":"%d/%b/%Y:%H:%M:%S %z"}},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.apache"},"required":true},
+        {"key":"ip","kind":"map_ecs","target":"source.ip","source":{"ref":"row.ip"},"required":true},
+        {"key":"status","kind":"map_ecs","target":"http.response.status_code","source":{"ref":"row.status"},"required":true},
+        {"key":"bytes","kind":"map_ecs","target":"http.response.bytes","source":{"ref":"row.bytes"},"required":true},
+        {"key":"method","kind":"map_ecs","target":"http.request.method","source":{"ref":"row.method"},"required":true},
+        {"key":"uri","kind":"map_ecs","target":"url.original","source":{"ref":"row.uri"},"required":true}
+      ]
+    },
+    {
+      "key": "path",
+      "priority": 30,
+      "when": {"kind":"contains","value":"] \""},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ip>\\S+) \\S+ \\S+ \\[(?P<ts>[^\\]]+)\\] \"(?P<method>[^ ]+) (?P<uri>(?P<path>/[^ ?#]*)(?:[?#][^ ]*)?) HTTP/[0-9.]+\" (?P<status>[0-9]{3}) (?P<bytes>[0-9]+) \""}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true,"transform":{"date_format":"%d/%b/%Y:%H:%M:%S %z"}},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.apache"},"required":true},
+        {"key":"ip","kind":"map_ecs","target":"source.ip","source":{"ref":"row.ip"},"required":true},
+        {"key":"status","kind":"map_ecs","target":"http.response.status_code","source":{"ref":"row.status"},"required":true},
+        {"key":"bytes","kind":"map_ecs","target":"http.response.bytes","source":{"ref":"row.bytes"},"required":true},
+        {"key":"method","kind":"map_ecs","target":"http.request.method","source":{"ref":"row.method"},"required":true},
+        {"key":"uri","kind":"map_ecs","target":"url.original","source":{"ref":"row.uri"},"required":true},
+        {"key":"path","kind":"map_ecs","target":"url.path","source":{"ref":"row.path"},"required":true}
+      ]
+    }
+  ]
+}

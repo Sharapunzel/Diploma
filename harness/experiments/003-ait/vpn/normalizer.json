@@ -1,0 +1,76 @@
+{
+  "format_version": 1,
+  "variants": [
+    {
+      "key": "initiated",
+      "priority": 10,
+      "when": {"kind":"contains","value":"Peer Connection Initiated"},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[0-9-]{10} [0-9:]{8}) (?P<ip>[0-9.]+):(?P<port>[0-9]+) \\[(?P<user>[^\\]]+)\\] Peer Connection Initiated"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true,"transform":{"date_format":"%Y-%m-%d %H:%M:%S","timezone":"UTC"}},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.openvpn"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"literal":"initiated"},"required":true},
+        {"key":"ip","kind":"map_ecs","target":"source.ip","source":{"ref":"row.ip"},"required":true},
+        {"key":"user","kind":"map_ecs","target":"user.name","source":{"ref":"row.user"},"required":true},
+        {"key":"port","kind":"map_ecs","target":"source.port","source":{"ref":"row.port"},"required":true}
+      ]
+    },
+    {
+      "key": "timeout",
+      "priority": 20,
+      "when": {"kind":"contains","value":"Inactivity timeout"},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[0-9-]{10} [0-9:]{8}) (?P<user>[^ /]+)/(?P<ip>[0-9.]+):(?P<port>[0-9]+) \\[[^\\]]+\\] Inactivity timeout \\((?P<reason>[^)]+)\\)"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true,"transform":{"date_format":"%Y-%m-%d %H:%M:%S","timezone":"UTC"}},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.openvpn"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"literal":"timeout"},"required":true},
+        {"key":"ip","kind":"map_ecs","target":"source.ip","source":{"ref":"row.ip"},"required":true},
+        {"key":"user","kind":"map_ecs","target":"user.name","source":{"ref":"row.user"},"required":true},
+        {"key":"port","kind":"map_ecs","target":"source.port","source":{"ref":"row.port"},"required":true},
+        {"key":"reason","kind":"map_ecs","target":"event.reason","source":{"ref":"row.reason"},"required":true}
+      ]
+    },
+    {
+      "key": "tls_reset",
+      "priority": 30,
+      "when": {"kind":"contains","value":"TLS: soft reset"},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[0-9-]{10} [0-9:]{8}) (?P<user>[^ /]+)/(?P<ip>[0-9.]+):(?P<port>[0-9]+) TLS: soft reset .*?bytes=(?P<bytes>[0-9]+)/-?[0-9]+ pkts=(?P<packets>[0-9]+)/"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true,"transform":{"date_format":"%Y-%m-%d %H:%M:%S","timezone":"UTC"}},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.openvpn"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"literal":"tls_reset"},"required":true},
+        {"key":"ip","kind":"map_ecs","target":"source.ip","source":{"ref":"row.ip"},"required":true},
+        {"key":"user","kind":"map_ecs","target":"user.name","source":{"ref":"row.user"},"required":true},
+        {"key":"bytes","kind":"map_ecs","target":"network.bytes","source":{"ref":"row.bytes"},"required":true},
+        {"key":"port","kind":"map_ecs","target":"source.port","source":{"ref":"row.port"},"required":true},
+        {"key":"packets","kind":"map_ecs","target":"network.packets","source":{"ref":"row.packets"},"required":true}
+      ]
+    },
+    {
+      "key": "assigned",
+      "priority": 35,
+      "when": {"kind":"contains","value":"MULTI: primary virtual IP for"},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[0-9-]{10} [0-9:]{8}) (?P<user>[^ /]+)/(?P<ip>[0-9.]+):(?P<port>[0-9]+) MULTI: primary virtual IP for \\S+: (?P<vip>[0-9.]+)$"}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true,"transform":{"date_format":"%Y-%m-%d %H:%M:%S","timezone":"UTC"}},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.openvpn"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"literal":"assigned"},"required":true},
+        {"key":"ip","kind":"map_ecs","target":"source.ip","source":{"ref":"row.ip"},"required":true},
+        {"key":"user","kind":"map_ecs","target":"user.name","source":{"ref":"row.user"},"required":true},
+        {"key":"port","kind":"map_ecs","target":"source.port","source":{"ref":"row.port"},"required":true},
+        {"key":"vip","kind":"map_ecs","target":"related.ip","source":{"ref":"row.vip"},"required":true}
+      ]
+    },
+    {
+      "key": "other",
+      "priority": 40,
+      "when": {"kind":"prefix","value":"2022-"},
+      "blocks": [
+        {"key":"row","kind":"regex","candidates":[{"pattern":"^(?P<ts>[0-9-]{10} [0-9:]{8}) "}]},
+        {"key":"ts","kind":"map_ecs","target":"@timestamp","source":{"ref":"row.ts"},"required":true,"transform":{"date_format":"%Y-%m-%d %H:%M:%S","timezone":"UTC"}},
+        {"key":"dataset","kind":"map_ecs","target":"event.dataset","source":{"literal":"ait.openvpn"},"required":true},
+        {"key":"action","kind":"map_ecs","target":"event.action","source":{"literal":"other"},"required":true}
+      ]
+    }
+  ]
+}

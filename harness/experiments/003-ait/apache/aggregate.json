@@ -1,0 +1,69 @@
+{
+  "where": {
+    "op": "eq",
+    "field": "event.dataset",
+    "value": "ait.apache"
+  },
+  "features": [
+    {
+      "key": "requests",
+      "name": "Записи журнала доступа",
+      "op": "count"
+    },
+    {
+      "key": "clients",
+      "name": "Разные IP-адреса клиентов",
+      "op": "distinct_count",
+      "field": "source.ip"
+    },
+    {
+      "key": "paths",
+      "name": "Разные пути без параметров",
+      "op": "distinct_count",
+      "field": "url.path"
+    },
+    {
+      "key": "post",
+      "name": "Запросы POST",
+      "op": "count",
+      "where": {
+        "op": "eq",
+        "field": "http.request.method",
+        "value": "POST"
+      }
+    },
+    {
+      "key": "client_errors",
+      "name": "Ответы с кодом 4xx",
+      "op": "count",
+      "where": {
+        "op": "between",
+        "field": "http.response.status_code",
+        "value": [
+          400,
+          499
+        ]
+      }
+    },
+    {
+      "key": "query_requests",
+      "name": "Запросы со знаком вопроса в адресе",
+      "op": "count",
+      "where": {
+        "op": "contains",
+        "field": "url.original",
+        "value": "?"
+      }
+    },
+    {
+      "key": "large_responses",
+      "name": "Ответы размером от 64 КиБ",
+      "op": "count",
+      "where": {
+        "op": "gte",
+        "field": "http.response.bytes",
+        "value": 65536
+      }
+    }
+  ]
+}
